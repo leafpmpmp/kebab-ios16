@@ -1,0 +1,39 @@
+{
+  "image": "/Users/uclab/kebab/work/apfs/userdata.work.raw",
+  "verify_exit": 0,
+  "verify_output": [
+    "The volume Preboot was formatted by storagekitd (3288.41.1) and last modified by apfs_kext (3288.41.1)",
+    "Checking the object map",
+    "Checking the snapshot metadata tree",
+    "Checking the snapshot metadata",
+    "Checking the fsroot tree",
+    "Checking the extent ref tree",
+    "Verifying volume object map space",
+    "The volume /dev/rdisk9s3 with UUID 0E972CAD-7F22-48C0-A452-553486BFC5BF appears to be OK",
+    "Verifying allocated space",
+    "The container /dev/rdisk9 appears to be OK",
+    "Storage system check exit code is 0",
+    "Finished file system verification on disk9 (AppleAPFSMedia)"
+  ],
+  "volumes": [
+    {
+      "device": "disk9s1",
+      "name": "SydneyUpdate20H392.D22D221OS",
+      "uuid": "DADD93F8-DBBF-4B17-A1DF-0F11E64172F7",
+      "roles": [
+        "System"
+      ],
+      "used": 5259272192
+    },
+    {
+      "device": "disk9s3",
+      "name": "Preboot",
+      "uuid": "0E972CAD-7F22-48C0-A452-553486BFC5BF",
+      "roles": [
+        "Preboot"
+      ],
+      "used": 2743095296
+    }
+  ],
+  "allocated_bytes": 8053948416
+}

@@ -1,0 +1,276 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 0417112..84f8828 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -12,13 +12,20 @@
+ #include <Protocol/LoadedImage.h>
+ #include <Protocol/GraphicsOutput.h>
+ #include <Protocol/SimpleFileSystem.h>
++#include <Protocol/DevicePath.h>
++#include <Library/DevicePathLib.h>
++#include <Protocol/ComponentName.h>
++#include <Protocol/ComponentName2.h>
+ #include "BootArgs.h"
+ #include "BootVideo.h"
+ #include "PackedRamdisk.h"
+ #include "WindowSize.h"
+ 
+ #define WINDOW_SIZE  SIZE_256MB
+-#define BLOCK_SIZE   SIZE_2MB
++// kebab: 16 KiB XNU maps itself with 32 MiB L2 blocks, so the physical load
++// address must match the link address modulo 32 MiB (0xfffffe0006004000 ->
++// PA = n*32MiB + 0x4000). 2 MiB only suits 4 KiB kernels.
++#define BLOCK_SIZE   SIZE_32MB
+ // The largest kernel file read: the default window. A macOS kernel collection is about 137 MiB; the window check
+ // below still bounds the kernel with everything placed after it.
+ #define KERNEL_LIMIT SIZE_256MB
+@@ -519,9 +526,30 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
+   Status = GetMap (&Map, &Capacity, &Size, &Key, &Stride);
+   if (EFI_ERROR (Status)) { if (Map != NULL) { FreePool (Map); } return Status; }
+   Status = EFI_OUT_OF_RESOURCES;
++  //
++  // Prefer the base of DRAM: the kernel runs at this physical address with the
++  // MMU off, and XNU's early mapping assumes it sits where the bootloader puts
++  // a normal kernel. The generic lowest-fit allocation lands in low SRAM-like
++  // memory (0x7D000 on this board) and the kernel faults during relocation.
++  //
++  {
++    STATIC CONST UINT64  Preferred[] = { 0x80000000ULL, 0x81000000ULL, 0x88000000ULL, 0x90000000ULL, 0xA0000000ULL };
++    UINTN                Index;
++    for (Index = 0; Index < ARRAY_SIZE (Preferred); Index++) {
++      Candidate = ALIGN_VALUE (Preferred[Index], BLOCK_SIZE) + (Kernel->Base & (BLOCK_SIZE - 1));
++      if (!EFI_ERROR (gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (WindowSize), &Candidate))) {
++        *Address = Candidate;
++        FreePool (Map);
++        return EFI_SUCCESS;
++      }
++    }
++  }
+   for (Offset = 0; Offset + Stride <= Size; Offset += Stride) {
+     Descriptor = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Offset);
+     if ((Descriptor->Type != EfiConventionalMemory) || (Descriptor->NumberOfPages == 0)) { continue; }
++    // XNU must run from DRAM: skip the low controller/ATF memory so the first fit
++    // does not land at 0x7D000, where the early relocation loop faults.
++    if (Descriptor->PhysicalStart < 0x40000000ULL) { continue; }
+     End = RunEnd (Map, Size, Stride, Descriptor->PhysicalStart,
+                   Descriptor->PhysicalStart + EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages));
+     RunBytes = End - Descriptor->PhysicalStart;
+@@ -549,6 +577,127 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
+   return Status;
+ }
+ 
++
++typedef struct {
++  EFI_DEVICE_PATH_PROTOCOL    Header;
++  EFI_GUID                    NameGuid;
++  CHAR16                      Name[1];
++} FV_FILEPATH_NODE;
++
++STATIC
++VOID
++PrintLoadedImages (
++  VOID
++  )
++{
++  EFI_STATUS                    Status;
++  EFI_HANDLE                    *Handles;
++  UINTN                         Count;
++  UINTN                         Index;
++
++  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiLoadedImageProtocolGuid, NULL, &Count, &Handles);
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  DEBUG ((DEBUG_ERROR, "--- images in the firmware volume ---\n"));
++  for (Index = 0; Index < Count; Index++) {
++    EFI_LOADED_IMAGE_PROTOCOL     *Loaded;
++    EFI_COMPONENT_NAME2_PROTOCOL  *Name2;
++    EFI_COMPONENT_NAME_PROTOCOL   *Name1;
++    CHAR16                        *DriverName;
++    CHAR16                        *DriverName8;
++    EFI_DEVICE_PATH_PROTOCOL      *Node;
++    CONST CHAR16                  *Name = NULL;
++
++    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiLoadedImageProtocolGuid, (VOID **)&Loaded))) {
++      continue;
++    }
++
++    if ((UINTN)Loaded->ImageBase < 0x0000B0000000ULL) {
++      continue;
++    }
++
++    Node = Loaded->FilePath;
++    while ((Node != NULL) && !IsDevicePathEnd (Node)) {
++      if ((DevicePathType (Node) == MEDIA_DEVICE_PATH) && (DevicePathSubType (Node) == 0x06)) {
++        Name = ((FV_FILEPATH_NODE *)Node)->Name;
++        break;
++      }
++
++      Node = NextDevicePathNode (Node);
++    }
++
++    if ((Name != NULL) && (Name[0] != L'\0')) {
++      DEBUG ((DEBUG_ERROR, "%lx %lx %s\n", (UINT64)(UINTN)Loaded->ImageBase, (UINT64)Loaded->ImageSize, Name));
++      continue;
++    }
++
++    if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiComponentName2ProtocolGuid, (VOID **)&Name2)) &&
++        (Name2->GetDriverName != NULL) &&
++        !EFI_ERROR (Name2->GetDriverName (Name2, "en", &DriverName)) && (DriverName != NULL)) {
++      DEBUG ((DEBUG_ERROR, "%lx %lx %s\n", (UINT64)(UINTN)Loaded->ImageBase, (UINT64)Loaded->ImageSize, DriverName));
++      continue;
++    }
++
++    if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiComponentNameProtocolGuid, (VOID **)&Name1)) &&
++        (Name1->GetDriverName != NULL) &&
++        !EFI_ERROR (Name1->GetDriverName (Name1, "eng", &DriverName8)) && (DriverName8 != NULL)) {
++      DEBUG ((DEBUG_ERROR, "%lx %lx %s\n", (UINT64)(UINTN)Loaded->ImageBase, (UINT64)Loaded->ImageSize, DriverName8));
++      continue;
++    }
++
++    DEBUG ((DEBUG_ERROR, "%lx %lx ?\n", (UINT64)(UINTN)Loaded->ImageBase, (UINT64)Loaded->ImageSize));
++  }
++
++  FreePool (Handles);
++}
++
++//
++// kebab: the XNU UFS driver (bsd/dev/kebab_ufs.c) reuses the link the bootloader
++// left up, but its first DMA faults (SError, then a Qualcomm crash dump) unless the
++// vendor HALIOMMU has given the UFS streams a domain: otherwise S2CR stays at
++// TRANSLATE with a context bank whose stage 1 is disabled. These are the calls of
++// GFander's kebab-UEFI XnuUfsIommuSetup (SiliciumPkg BootManagerLib/BootManager.c):
++// create a domain, configure mode 0, attach \_SB_.UFS0 ARIDs 0x00 and 0x10.
++// Results stay in mKebabIommu (0xDEAD = step not reached) for the HANDOFF lines.
++//
++STATIC EFI_GUID  mKebabHalIommuGuid = { 0x54B6D3B4, 0x5D33, 0x4F91, { 0x86, 0x00, 0x6C, 0x41, 0xD5, 0xDE, 0xB1, 0x9A } };
++
++typedef EFI_STATUS (EFIAPI *KEBAB_HAL_GET_OPS)(VOID ***Ops);
++typedef EFI_STATUS (EFIAPI *KEBAB_HAL_CREATE)(VOID **Dom);
++typedef EFI_STATUS (EFIAPI *KEBAB_HAL_CONFIG)(VOID *Dom, UINT32 Mode);
++typedef EFI_STATUS (EFIAPI *KEBAB_HAL_ATTACH)(VOID *Dom, CHAR8 *Name, UINT32 Arid, UINT32 Arg);
++
++STATIC EFI_STATUS  mKebabIommu[6] = { 0xDEAD, 0xDEAD, 0xDEAD, 0xDEAD, 0xDEAD, 0xDEAD };
++
++STATIC
++VOID
++KebabUfsIommuSetup (
++  VOID
++  )
++{
++  VOID  *Iface = NULL;
++  VOID  **Ops  = NULL;
++  VOID  *Dom   = NULL;
++
++  mKebabIommu[0] = gBS->LocateProtocol (&mKebabHalIommuGuid, NULL, &Iface);
++  if (EFI_ERROR (mKebabIommu[0]) || (Iface == NULL)) {
++    return;
++  }
++  mKebabIommu[1] = ((KEBAB_HAL_GET_OPS)((VOID **)Iface)[1])(&Ops);
++  if (EFI_ERROR (mKebabIommu[1]) || (Ops == NULL)) {
++    return;
++  }
++  mKebabIommu[2] = ((KEBAB_HAL_CREATE)Ops[0])(&Dom);
++  if (EFI_ERROR (mKebabIommu[2]) || (Dom == NULL)) {
++    return;
++  }
++  mKebabIommu[3] = ((KEBAB_HAL_CONFIG)Ops[8])(Dom, 0);
++  mKebabIommu[4] = ((KEBAB_HAL_ATTACH)Ops[2])(Dom, "\\_SB_.UFS0", 0x00, 0);
++  mKebabIommu[5] = ((KEBAB_HAL_ATTACH)Ops[2])(Dom, "\\_SB_.UFS0", 0x10, 0);
++}
++
+ STATIC
+ EFI_STATUS
+ EFIAPI
+@@ -798,6 +947,11 @@ Boot (
+   // screen first. This is what stays visible if the kernel never draws.
+   //
+   DEBUG ((DEBUG_ERROR, "\fDARWINBOOT: hand-off to the kernel\n\n"));
++  // clear the console so the boot log starts at the top
++  if (gST->ConOut != NULL && gST->ConOut->SetCursorPosition != NULL) {
++    gST->ConOut->SetCursorPosition (gST->ConOut, 0, 0);
++    gST->ConOut->OutputString (gST->ConOut, L"\n\n\n");
++  }
+   DEBUG ((DEBUG_ERROR, "kernel   va 0x%lx  pa 0x%lx\n", Kernel.Base, Address));
+   DEBUG ((DEBUG_ERROR, "entry    pa 0x%lx\n", Address + Kernel.Entry - Kernel.Base));
+   DEBUG ((DEBUG_ERROR, "args     pa 0x%lx  window 0x%lx bytes\n", ArgsAddress, (UINT64)WindowSize));
+@@ -811,8 +965,37 @@ Boot (
+   DEBUG ((DEBUG_ERROR, "ID_AA64MMFR0_EL1 0x%lx  (PARange %lu, 4 KiB granule %a)\n", READ_SYSREG (id_aa64mmfr0_el1),
+           READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
+   DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
++  //
++  // Paint a yellow band over the top 1/16 of the panel while boot services are
++  // still alive. If it appears but DarwinEnter's green band does not, the
++  // problem is after ExitBootServices (a handler hanging, or writes no longer
++  // reaching DRAM), not in the firmware console.
++  //
++  if ((Video[0] != 0) && (Video[2] != 0) && (Video[4] != 0)) {
++    UINT32 *Band = (UINT32 *)(UINTN)Video[0];
++    UINTN   PixelsPerRow = Video[2] / 4;
++    UINTN   Row;
++    for (Row = 0; Row < (Video[4] / 16); Row++) {
++      UINTN Column;
++      for (Column = 0; Column < PixelsPerRow; Column++) {
++        Band[Row * PixelsPerRow + Column] = 0x00FFFF00;   // yellow, BGRA
++      }
++    }
++  }
++  PrintLoadedImages ();
++  // kebab: repeat the hand-off facts below the green band (top 1/16 of the panel).
++  // The firmware log clears instead of scrolling, so start a fresh screen and skip
++  // ten rows first; otherwise these lines land under the band.
++  KebabUfsIommuSetup ();
++  DEBUG ((DEBUG_ERROR, "\f\n\n\n\n\n\n\n\n\n\n"));
++  DEBUG ((DEBUG_ERROR, "\nHANDOFF kernel va 0x%lx pa 0x%lx entry 0x%lx\n", Kernel.Base, Address, Address + Kernel.Entry - Kernel.Base));
++  DEBUG ((DEBUG_ERROR, "HANDOFF args 0x%lx window 0x%lx end 0x%lx\n", ArgsAddress, (UINT64)WindowSize, Address + WindowSize));
++  DEBUG ((DEBUG_ERROR, "HANDOFF video 0x%lx row %lu %lux%lu\n", Video[0], Video[2], Video[3], Video[4]));
++  DEBUG ((DEBUG_ERROR, "HANDOFF ufs-iommu locate %lx ops %lx create %lx mode0 %lx arid00 %lx arid10 %lx\n",
++          (UINT64)mKebabIommu[0], (UINT64)mKebabIommu[1], (UINT64)mKebabIommu[2],
++          (UINT64)mKebabIommu[3], (UINT64)mKebabIommu[4], (UINT64)mKebabIommu[5]));
+   DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green bar across the top\nmarks the loader handoff before the kernel branch.\n"));
+-  for (Attempt = 0; Attempt < 3; Attempt++) {
++  for (Attempt = 0; Attempt < 16; Attempt++) {
+     MapSize = Capacity;
+     Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
+     if (EFI_ERROR (Status)) {
+@@ -820,6 +1003,39 @@ Boot (
+       CpuDeadLoop ();
+     }
+     Status = gBS->ExitBootServices (mImage, Key);
++    //
++    // Draw one white 24x32 mark per failed attempt straight into the frame
++    // buffer: boot services may already be gone, so no DEBUG and no gBS here.
++    // Counting the marks tells a failing ExitBootServices from a hung handler.
++    //
++    if (EFI_ERROR (Status) && (Video[0] != 0) && (Video[2] != 0)) {
++      UINT32 *Fb = (UINT32 *)(UINTN)Video[0];
++      UINTN   RowPixels = Video[2] / 4;
++      UINTN   Row;
++      UINTN   Col;
++      UINTN   X0 = 8 + (Attempt * 32);
++      for (Row = 8; Row < 40; Row++) {
++        for (Col = X0; Col < X0 + 24; Col++) {
++          Fb[Row * RowPixels + Col] = 0x00FFFFFF;
++        }
++      }
++    }
++    //
++    // ExitBootServices returned: mark the frame buffer directly, since no boot
++    // service (and therefore no DEBUG) is available any more.
++    //
++    if ((Video[0] != 0) && (Video[2] != 0)) {
++      UINT32 *Fb = (UINT32 *)(UINTN)Video[0];
++      UINTN   RowPixels = Video[2] / 4;
++      UINTN   Row;
++      UINTN   Col;
++      UINT32  Colour = EFI_ERROR (Status) ? 0x000000FF : 0x00FFFFFF;   // red on error, white on success
++      for (Row = 8; Row < 120; Row++) {
++        for (Col = 400; Col < 600; Col++) {
++          Fb[Row * RowPixels + Col] = Colour;
++        }
++      }
++    }
+     if (!EFI_ERROR (Status)) {
+       DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4]);
+       CpuDeadLoop ();

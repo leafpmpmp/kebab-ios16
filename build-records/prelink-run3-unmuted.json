@@ -1,0 +1,10 @@
+{
+  "symbol": "_kebab_console_muted",
+  "va": "0xfffffe0006d92400",
+  "file_offset": "0xd8e400",
+  "entry": "0xfffffe000665f488",
+  "kernel_sha256": "35b9f31c564e0217886727f4d1ec2c3566e6ab229fb91bb9a4453d5386f90297",
+  "source_sha256": "987634c6d190b615b591b3da9f4092b6bbf05de38951d2bc9c7ec7a80965e804",
+  "output_sha256": "ba9122ae33647f06488b5505f3cadd10e438fd26101d49e5dc6063af24c1d119",
+  "bytes_changed": 1
+}

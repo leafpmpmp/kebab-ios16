@@ -1,0 +1,22 @@
+{
+  "payload": "out/payload-p5boot0b.img",
+  "bytes": 67108864,
+  "sha256": "e03103fc43b4b9ab6757b9018943273d7cfa66aad9808ef7d7389707e211b11f",
+  "label": "KEBABESP",
+  "menu_timeout": 10,
+  "files": [
+    "::/EFI/",
+    "::/EFI/UniXNU/",
+    "::/EFI/UniXNU/Payloads/",
+    "::/EFI/UniXNU/unixnu.toml",
+    "::/EFI/UniXNU/Payloads/kernel.macho.trustcache",
+    "::/EFI/UniXNU/Payloads/kernel.macho.adt",
+    "::/EFI/UniXNU/Payloads/kernel.macho"
+  ],
+  "kernel_args": "-v keepsyms=1 debug=0x14e cpus=8 rd=ufsroot0 ufsroot=userdata kebabusb=1 kebabusb_early=1 kebab_pmgr_nub=1 kebab_pon_write=1 ufsmedia=1 ufsmedia_root=2 kebab_cs=15 kebab_qsee_utc=1796556700",
+  "kernel_args_bytes": 189,
+  "kernel_sha256": "ba9122ae33647f06488b5505f3cadd10e438fd26101d49e5dc6063af24c1d119",
+  "adt_sha256": "d0cf9f09f1dbd7ecc91484dc0e1c42d8c6d211f3149fefcb2b5adff8129d4f36",
+  "trust_cache_sha256": "eb1475f643f45a974ebd40596f6e2b1cdf40205d2ca3c6094d774886099399c3",
+  "hardware_tested": false
+}

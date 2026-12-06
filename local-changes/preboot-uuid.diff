@@ -1,0 +1,51 @@
+diff --git a/patches/xnu-8796-kebab/0191-kebab-apfs-preboot-probe.patch b/patches/xnu-8796-kebab/0191-kebab-apfs-preboot-probe.patch
+index bfc4577..135a5e2 100644
+--- a/patches/xnu-8796-kebab/0191-kebab-apfs-preboot-probe.patch
++++ b/patches/xnu-8796-kebab/0191-kebab-apfs-preboot-probe.patch
+@@ -41,7 +41,7 @@
+ + if (root_dev != makedev(system.major_number, system.minor_number)) return EINVAL;
+ + char path[64];
+ + snprintf(path, sizeof(path), "/dev/%s", data.bsd_name);
+-+ printf("KEBAB APFS PROBE: target uuid=415E540F-ABCF-4E22-A9B6-67D66E455B97 path=%s dev=%u/%u backing=%llx System=%u/%u readonly=1\n",
+++ printf("KEBAB APFS PROBE: target uuid=0E972CAD-7F22-48C0-A452-553486BFC5BF path=%s dev=%u/%u backing=%llx System=%u/%u readonly=1\n",
+ +     path, data.major_number, data.minor_number, data.backing_id, system.major_number, system.minor_number);
+ + /* Structure offsets recovered from this target's original mount_apfs.
+ +  * The descriptor is copied to the current init task's scratch page;
+@@ -207,7 +207,7 @@
+ +{
+ + if (!system || !data) return EINVAL;
+ + int error = kebab_lookup_uuid("DADD93F8-DBBF-4B17-A1DF-0F11E64172F7", system);
+-+ if (!error) error = kebab_lookup_uuid("415E540F-ABCF-4E22-A9B6-67D66E455B97", data);
+++ if (!error) error = kebab_lookup_uuid("0E972CAD-7F22-48C0-A452-553486BFC5BF", data);
+ + if (!error && (system->backing_id != data->backing_id ||
+ +     (system->major_number == data->major_number && system->minor_number == data->minor_number))) error = EINVAL;
+ + return error;
+diff --git a/patches/xnu-8796-kebab/0192-kebab-apfs-persistent-proof.patch b/patches/xnu-8796-kebab/0192-kebab-apfs-persistent-proof.patch
+index 9498cbc..92db583 100644
+--- a/patches/xnu-8796-kebab/0192-kebab-apfs-persistent-proof.patch
++++ b/patches/xnu-8796-kebab/0192-kebab-apfs-persistent-proof.patch
+@@ -161,9 +161,9 @@
+   if (root_dev != makedev(system.major_number, system.minor_number)) return EINVAL;
+   char path[64];
+   snprintf(path, sizeof(path), "/dev/%s", data.bsd_name);
+-- printf("KEBAB APFS PROBE: target uuid=415E540F-ABCF-4E22-A9B6-67D66E455B97 path=%s dev=%u/%u backing=%llx System=%u/%u readonly=1\n",
++- printf("KEBAB APFS PROBE: target uuid=0E972CAD-7F22-48C0-A452-553486BFC5BF path=%s dev=%u/%u backing=%llx System=%u/%u readonly=1\n",
+ -     path, data.major_number, data.minor_number, data.backing_id, system.major_number, system.minor_number);
+-+ printf("KEBAB APFS PROBE: target uuid=415E540F-ABCF-4E22-A9B6-67D66E455B97 path=%s dev=%u/%u backing=%llx System=%u/%u readonly=%u\n",
+++ printf("KEBAB APFS PROBE: target uuid=0E972CAD-7F22-48C0-A452-553486BFC5BF path=%s dev=%u/%u backing=%llx System=%u/%u readonly=%u\n",
+ +     path, data.major_number, data.minor_number, data.backing_id, system.major_number, system.minor_number, !write_file);
+   /* Structure offsets recovered from this target's original mount_apfs.
+    * The descriptor is copied to the current init task's scratch page;
+diff --git a/patches/xnu-8796-kebab/0256-kebab-existing-container-encrypted-data-add.patch b/patches/xnu-8796-kebab/0256-kebab-existing-container-encrypted-data-add.patch
+index 11184ac..3e72abe 100644
+--- a/patches/xnu-8796-kebab/0256-kebab-existing-container-encrypted-data-add.patch
++++ b/patches/xnu-8796-kebab/0256-kebab-existing-container-encrypted-data-add.patch
+@@ -94,7 +94,7 @@
+ +  if(strncmp(text,"disk1s",6))continue;
+ +  ++volumes;
+ +  bool known=(!strcmp(text,system->bsd_name)&&!strcmp(identity,"DADD93F8-DBBF-4B17-A1DF-0F11E64172F7"))||
+-+      (!strcmp(text,preboot->bsd_name)&&!strcmp(identity,"415E540F-ABCF-4E22-A9B6-67D66E455B97"));
+++      (!strcmp(text,preboot->bsd_name)&&!strcmp(identity,"0E972CAD-7F22-48C0-A452-553486BFC5BF"));
+ +  if(!known||media->isInactive())bad=true;
+ + }
+ + if(!iterator->isValid())bad=true;iterator->release();

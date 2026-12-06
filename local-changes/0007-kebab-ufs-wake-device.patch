@@ -1,0 +1,70 @@
+--- a/bsd/dev/kebab_ufs.c
++++ b/bsd/dev/kebab_ufs.c
+@@ -241,6 +241,9 @@
+  * One SCSI command in slot 0, data (if any) to/from the bounce buffer.
+  * Read direction only. Returns 0 or an errno.
+  */
++/* Last sense from a CHECK CONDITION; key 0xff when the last command had none. */
++static uint8_t ufs_sense_key = 0xff, ufs_sense_asc = 0xff, ufs_sense_ascq = 0xff;
++
+ static int
+ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ {
+@@ -251,6 +254,7 @@
+ 	if (su.failed) {
+ 		return EIO;
+ 	}
++	ufs_sense_key = ufs_sense_asc = ufs_sense_ascq = 0xff;
+ 	if (cdb_len > 16 || len > BOUNCE_SIZE || (len & 3)) {
+ 		return EINVAL;
+ 	}
+@@ -357,6 +361,11 @@
+ 			    fixed && sense_len >= 14 ? ucd->resp[46] : descriptor ? ucd->resp[36] : 0xff,
+ 			    fixed && sense_len >= 14 ? ucd->resp[47] : descriptor ? ucd->resp[37] : 0xff,
+ 			    sense_len);
++			if (fixed || descriptor) {
++				ufs_sense_key = (uint8_t)key;
++				ufs_sense_asc = fixed && sense_len >= 14 ? ucd->resp[46] : descriptor ? ucd->resp[36] : 0xff;
++				ufs_sense_ascq = fixed && sense_len >= 14 ? ucd->resp[47] : descriptor ? ucd->resp[37] : 0xff;
++			}
+ 		}
+ 		/* UNIT ATTENTION (6) or NOT READY (2) on TEST UNIT READY: try again. */
+ 		if (!su.failed && cdb[0] == 0 && sense_ok && (fixed || descriptor) &&
+@@ -1118,11 +1127,37 @@
+ 	if (!error) {
+ 		static const uint8_t tur[6] = { 0x00 };
+ 		/* The first command after the bootloader may report a unit attention. */
++		bool woken = false;
+ 		for (int i = 0; i < 20; i++) {
+ 			error = ufs_scsi(tur, sizeof(tur), 0, false);
+ 			if (error != EAGAIN) {
+ 				break;
+ 			}
++			/*
++			 * NOT READY, LOGICAL UNIT NOT READY, INITIALIZING COMMAND REQUIRED
++			 * (2/04/02): the bootloader left the device in a low-power mode.
++			 * Like Linux ufshcd_set_dev_pwr_mode(UFS_ACTIVE_PWR_MODE), send
++			 * START STOP UNIT with POWER CONDITION = Active to the UFS Device
++			 * well-known LU (UPIU LUN 0xD0) once, then test again.
++			 */
++			if (!woken && ufs_sense_key == 2 && ufs_sense_asc == 0x04 && ufs_sense_ascq == 0x02) {
++				static const uint8_t ssu[6] = { 0x1b, 0, 0, 0, 0x10, 0 };
++				uint8_t saved_lun = su.lun;
++				int ssu_error = EIO;
++				woken = true;
++				su.lun = 0xd0;
++				for (int j = 0; j < 4 && !su.failed; j++) {
++					ssu_error = ufs_scsi(ssu, sizeof(ssu), 0, false);
++					if (ssu_error == 0) {
++						break;
++					}
++					delay(10000);  /* 10 ms; a unit attention clears once reported */
++				}
++				su.lun = saved_lun;
++				printf("KEBAB UFS: START STOP UNIT (power condition active) to the device W-LUN: %d\n",
++				    ssu_error);
++				continue;
++			}
+ 			delay(100000);  /* 100 ms */
+ 		}
+ 		if (error == EAGAIN) {

@@ -1,0 +1,21 @@
+{
+  "image": "/Users/uclab/kebab/work/apfs/userdata.work.raw",
+  "preboot": "/dev/disk9s3",
+  "preboot_uuid": "0E972CAD-7F22-48C0-A452-553486BFC5BF",
+  "path": "/private/preboot/.hios-systemos-v1.apfs",
+  "file": {
+    "bytes": 2743074816,
+    "uid": 0,
+    "gid": 0,
+    "links": 1,
+    "mode": "0o600",
+    "flags": 0,
+    "regular": true,
+    "xattrs": []
+  },
+  "sha256": "9cd738f3b0169055549df84ad6d8d13e50a2da39af618ce0522ca4e06df86849",
+  "preboot_root": [
+    ".hios-systemos-v1.apfs"
+  ],
+  "contract": "kebab_cryptex_media.c: uid 0, gid 0, 1 link, 0600, size, SHA-256"
+}

@@ -1,0 +1,93 @@
+{
+  "source": "userdata.work.raw",
+  "target": "userdata.sparse.img",
+  "logical_bytes": 241008750592,
+  "raw_bytes": 7986839552,
+  "zero_fill_bytes": 233021911040,
+  "chunks": 490,
+  "sparse_bytes": 7986845500,
+  "sparse_sha256": "da7d7ab8883ee8b073c1bcc2adc67d35e47d74a91a1db42fe3a475e71d9b6c7c",
+  "exact_allocated_comparison": true,
+  "holes_explicit_zero_fill": true,
+  "superblocks": {
+    "container:0e25f331-6279-458a-9cfe-f39598da17aa": {
+      "kind": "NXSB",
+      "block_size": 4096,
+      "block_count": 58840027,
+      "features": [
+        0,
+        0,
+        2
+      ],
+      "offset": 0,
+      "oid": 1,
+      "xid": 265
+    },
+    "volume:dadd93f8-dbbf-4b17-a1df-0f11e64172f7": {
+      "kind": "APSB",
+      "features": [
+        18,
+        0,
+        8
+      ],
+      "role": 1,
+      "name": "SydneyUpdate20H392.D22D221OS",
+      "offset": 81575936,
+      "oid": 1026,
+      "xid": 255
+    },
+    "volume:295019fe-3036-437e-9c33-eda8c460139e": {
+      "kind": "APSB",
+      "features": [
+        2,
+        0,
+        8
+      ],
+      "role": 0,
+      "name": "KebabSlot2",
+      "offset": 5614256128,
+      "oid": 37369,
+      "xid": 257
+    },
+    "volume:0e972cad-7f22-48c0-a452-553486bfc5bf": {
+      "kind": "APSB",
+      "features": [
+        2,
+        0,
+        8
+      ],
+      "role": 16,
+      "name": "Preboot",
+      "offset": 8365854720,
+      "oid": 37372,
+      "xid": 265
+    },
+    "container:07490cba-83ee-4f50-a415-3de222723455": {
+      "kind": "NXSB",
+      "block_size": 4096,
+      "block_count": 669696,
+      "features": [
+        0,
+        0,
+        2
+      ],
+      "offset": 5614333952,
+      "oid": 1,
+      "xid": 24
+    },
+    "volume:96096b28-b6dc-4bc7-9d3a-2632a0fe53f1": {
+      "kind": "APSB",
+      "features": [
+        2,
+        0,
+        40
+      ],
+      "role": 0,
+      "name": "SydneyUpdate20H392.D22D221SystemCryptex",
+      "offset": 8277499904,
+      "oid": 1026,
+      "xid": 24
+    }
+  },
+  "device_flash": false
+}

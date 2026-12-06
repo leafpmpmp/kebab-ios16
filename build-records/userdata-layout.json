@@ -1,0 +1,28 @@
+{
+  "image": "/Users/uclab/kebab/work/apfs/userdata.work.raw",
+  "container_reference": "disk9",
+  "container_uuid": "0e25f331-6279-458a-9cfe-f39598da17aa",
+  "capacity": 241008750592,
+  "free": 235612590080,
+  "volumes": [
+    {
+      "device": "disk9s1",
+      "name": "SydneyUpdate20H392.D22D221OS",
+      "uuid": "DADD93F8-DBBF-4B17-A1DF-0F11E64172F7",
+      "roles": [
+        "System"
+      ],
+      "used": 5259272192
+    },
+    {
+      "device": "disk9s3",
+      "name": "Preboot",
+      "uuid": "0E972CAD-7F22-48C0-A452-553486BFC5BF",
+      "roles": [
+        "Preboot"
+      ],
+      "used": 20480
+    }
+  ],
+  "preboot_uuid": "0E972CAD-7F22-48C0-A452-553486BFC5BF"
+}

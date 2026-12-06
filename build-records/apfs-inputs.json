@@ -1,0 +1,57 @@
+{
+  "product_version": "16.7.16",
+  "build": "20H392",
+  "device_class": "d22ap",
+  "evidence": "host extraction and NXSB checks only; not a device mount",
+  "images": {
+    "OS": {
+      "file": "OS.apfs.raw",
+      "bytes": 5635047424,
+      "sha256": "0c638c90c6dbc7ab037dc932967f95ed97d6aee380d00e808d02e9c7260588b8",
+      "block_size": 4096,
+      "block_count": 1375744,
+      "container_uuid": "0e25f331-6279-458a-9cfe-f39598da17aa",
+      "nxsb_checksum": "PASS",
+      "volume_uuid": null,
+      "features": [
+        "0x0",
+        "0x0",
+        "0x2"
+      ],
+      "udif_partition_start_512": 34,
+      "source": "087-86698-044.dmg"
+    },
+    "SystemOS": {
+      "file": "SystemOS.apfs.raw",
+      "bytes": 2743074816,
+      "sha256": "9cd738f3b0169055549df84ad6d8d13e50a2da39af618ce0522ca4e06df86849",
+      "block_size": 4096,
+      "block_count": 669696,
+      "container_uuid": "07490cba-83ee-4f50-a415-3de222723455",
+      "nxsb_checksum": "PASS",
+      "volume_uuid": null,
+      "features": [
+        "0x0",
+        "0x0",
+        "0x2"
+      ],
+      "source": "087-86593-047.dmg"
+    },
+    "AppOS": {
+      "file": "AppOS.apfs.raw",
+      "bytes": 10485760,
+      "sha256": "391f2df322c3172b021b2874f6da5c3e78b70b3df8f502e1a4af2b1d715c4608",
+      "block_size": 4096,
+      "block_count": 2560,
+      "container_uuid": "bed6515c-1504-40fa-80e7-ddc4cba65239",
+      "nxsb_checksum": "PASS",
+      "volume_uuid": null,
+      "features": [
+        "0x0",
+        "0x0",
+        "0x2"
+      ],
+      "source": "087-86715-047.dmg"
+    }
+  }
+}

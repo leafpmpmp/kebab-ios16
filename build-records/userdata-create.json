@@ -1,0 +1,9 @@
+{
+  "image": "/Users/uclab/kebab/work/apfs/userdata.work.raw",
+  "logical_bytes": 241008750592,
+  "os_input": "inputs/OS.apfs.raw",
+  "os_bytes": 5635047424,
+  "os_sha256": "0c638c90c6dbc7ab037dc932967f95ed97d6aee380d00e808d02e9c7260588b8",
+  "bytes_written": 5284823040,
+  "allocated_bytes": 5301600256
+}

@@ -1,0 +1,63 @@
+--- a/bsd/dev/kebab_ufs.c
++++ b/bsd/dev/kebab_ufs.c
+@@ -329,8 +329,14 @@
+ 	}
+ 
+ 	uint32_t ocs = utrd->dw2 & 0xf;
++	/*
++	 * Response 01h (Target Failure) with CHECK CONDITION is how this device
++	 * reports a pending unit attention after a bare bootloader hand-off. Like
++	 * Linux ufshcd, let the SCSI status and sense data decide that case.
++	 */
++	bool check_condition = ucd->resp[6] == 1 && ucd->resp[7] == 2;
+ 	if (ocs || ucd->resp[0] != 0x21 || ucd->resp[2] != su.lun ||
+-	    ucd->resp[3] != 0 || ucd->resp[6]) {
++	    ucd->resp[3] != 0 || (ucd->resp[6] && !check_condition)) {
+ 		ufs_fail();
+ 	}
+ 	if (su.failed || ucd->resp[7]) {
+@@ -340,11 +346,21 @@
+ 		unsigned data_len = (unsigned)ucd->resp[10] << 8 | ucd->resp[11];
+ 		unsigned sense_len = (unsigned)ucd->resp[32] << 8 | ucd->resp[33];
+ 		uint8_t sense_type = ucd->resp[34] & 0x7f;
+-		if (!su.failed && cdb[0] == 0 && ucd->resp[7] == 2 &&
+-		    sense_len >= 3 && sense_len <= 18 && data_len >= sense_len + 2 &&
+-		    data_len <= sizeof(ucd->resp) - 32 &&
+-		    (((sense_type == 0x70 || sense_type == 0x71) && (ucd->resp[36] & 0xf) == 6) ||
+-		    ((sense_type == 0x72 || sense_type == 0x73) && (ucd->resp[35] & 0xf) == 6))) {
++		bool sense_ok = ucd->resp[7] == 2 && sense_len >= 3 && sense_len <= 18 &&
++		    data_len >= sense_len + 2 && data_len <= sizeof(ucd->resp) - 32;
++		bool fixed = sense_type == 0x70 || sense_type == 0x71;
++		bool descriptor = sense_type == 0x72 || sense_type == 0x73;
++		unsigned key = fixed ? (ucd->resp[36] & 0xf) : descriptor ? (ucd->resp[35] & 0xf) : 0xff;
++		if (sense_ok) {
++			printf("KEBAB UFS: sense format 0x%02x key 0x%x asc 0x%02x ascq 0x%02x (length %u)\n",
++			    sense_type, key,
++			    fixed && sense_len >= 14 ? ucd->resp[46] : descriptor ? ucd->resp[36] : 0xff,
++			    fixed && sense_len >= 14 ? ucd->resp[47] : descriptor ? ucd->resp[37] : 0xff,
++			    sense_len);
++		}
++		/* UNIT ATTENTION (6) or NOT READY (2) on TEST UNIT READY: try again. */
++		if (!su.failed && cdb[0] == 0 && sense_ok && (fixed || descriptor) &&
++		    (key == 6 || key == 2)) {
+ 			return EAGAIN;
+ 		}
+ 		return EIO;
+@@ -1102,11 +1118,16 @@
+ 	if (!error) {
+ 		static const uint8_t tur[6] = { 0x00 };
+ 		/* The first command after the bootloader may report a unit attention. */
+-		for (int i = 0; i < 3; i++) {
++		for (int i = 0; i < 20; i++) {
+ 			error = ufs_scsi(tur, sizeof(tur), 0, false);
+ 			if (error != EAGAIN) {
+ 				break;
+ 			}
++			delay(100000);  /* 100 ms */
++		}
++		if (error == EAGAIN) {
++			printf("KEBAB UFS: TEST UNIT READY still not ready after 20 tries\n");
++			error = EIO;
+ 		}
+ 	}
+ 	if (!error) {

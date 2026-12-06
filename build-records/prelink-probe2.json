@@ -1,0 +1,21 @@
+{
+  "source_sha256": "8a1a1ae9da416988091acd75d3ca227eeb7b122544e658dc15beb4cf9550b3b8",
+  "probe_sha256": "205abfcc5809a816fbc8608f06b6f164eb64e36786b4cf9936cc3dfa8901197d",
+  "caves": {
+    "entry": "0xfffffe000665f490",
+    "mmu": "0xfffffe000665f4c0",
+    "arm_init": "0xfffffe000665f540"
+  },
+  "console_unmuted": true,
+  "patched_sites": {
+    "entry": "0xfffffe000665f488",
+    "mmu_on": "0xfffffe00066613fc",
+    "arm_init": "0xfffffe0006ce3744"
+  },
+  "bands": {
+    "band 1": "rows 1100-1249",
+    "band 2": "rows 1300-1449",
+    "band 3": "rows 1500-1649",
+    "band 4": "rows 1700-1849"
+  }
+}
