@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Pack the kebab boot payload: the 64 MiB FAT volume DarwinBoot reads.
+
+Layout and mtools settings follow UniXNU scripts/unixnu/payload.py (format 1)
+and the fork's scripts/pack-fat-payload.py:
+
+  EFI/UniXNU/unixnu.toml                    boot menu config with the kernel arguments
+  EFI/UniXNU/Payloads/kernel.macho          the prelinked kernel
+  EFI/UniXNU/Payloads/kernel.macho.adt      the device tree (tools/kebab-adt.py)
+  EFI/UniXNU/Payloads/kernel.macho.trustcache   the trust-cache bundle
+
+Unlike pack-fat-payload.py it does not rebuild the ADT: the ADT is fixed once
+built (random boot nonce), so it is passed in.
+
+usage: kebab-payload.py --kernel K --adt A --trust-cache T --args "..." --out payload.img
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+EPOCH = 315532800          # 1980-01-01: reproducible FAT timestamps
+XNU_8796_ARGS_LIMIT = 608  # BOOT_LINE_LENGTH in xnu-8796; longer lines are cut silently
+SIZE_MIB = 64
+LABEL = 'KEBABESP'
+
+
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def check_args(line):
+    for value in line.split():
+        if not re.fullmatch(r'-?[A-Za-z0-9_.\-]+(=[A-Za-z0-9_.,/\-:=]+)?', value):
+            raise SystemExit(f'unsupported kernel argument: {value}')
+    if len(line) >= XNU_8796_ARGS_LIMIT:
+        raise SystemExit(f'kernel arguments are {len(line)} bytes; xnu-8796 keeps fewer than {XNU_8796_ARGS_LIMIT}')
+    return line
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--kernel', type=Path, required=True)
+    parser.add_argument('--adt', type=Path, required=True)
+    parser.add_argument('--trust-cache', type=Path, required=True)
+    parser.add_argument('--args', required=True, help='kernel arguments, one string')
+    parser.add_argument('--title', default='iOS 16.7.16 (kebab)')
+    parser.add_argument('--timeout', type=int, default=3, help='boot menu timeout in seconds')
+    parser.add_argument('--out', type=Path, required=True)
+    a = parser.parse_args()
+    if a.out.exists():
+        raise SystemExit(f'{a.out} exists; refusing to overwrite')
+    line = check_args(' '.join(a.args.split()))
+    for tool in ('mformat', 'mcopy'):
+        if shutil.which(tool) is None:
+            raise SystemExit(f'{tool} (mtools) is required')
+
+    with tempfile.TemporaryDirectory(prefix='kebab-payload-') as scratch:
+        stage = Path(scratch) / 'stage'
+        payloads = stage / 'EFI/UniXNU/Payloads'
+        payloads.mkdir(parents=True)
+        shutil.copyfile(a.kernel, payloads / 'kernel.macho')
+        shutil.copyfile(a.adt, payloads / 'kernel.macho.adt')
+        shutil.copyfile(a.trust_cache, payloads / 'kernel.macho.trustcache')
+        config = (f'version = 1\n[boot]\ntimeout = {a.timeout}\ndefault = "xnu"\n[kits]\nautoload = false\n'
+                  f'[[entry]]\nid = "xnu"\ntitle = "{a.title}"\ntype = "xnu"\npath = "Payloads/kernel.macho"\n'
+                  f'args = "{line}"\n'
+                  '[[entry]]\nid = "reset"\ntitle = "Restart"\ntype = "action"\naction = "reset"\n'
+                  '[[entry]]\nid = "shutdown"\ntitle = "Power off"\ntype = "action"\naction = "shutdown"\n')
+        (stage / 'EFI/UniXNU/unixnu.toml').write_text(config)
+        for path in [stage, *stage.rglob('*')]:
+            os.utime(path, (EPOCH, EPOCH))
+        image = Path(scratch) / 'payload.img'
+        env = dict(os.environ, MTOOLS_SKIP_CHECK='1', TZ='UTC')
+        subprocess.run(['mformat', '-C', '-F', '-T', str(SIZE_MIB * 2048), '-v', LABEL, '-N', '53484e47',
+                        '-i', str(image), '::'], env=env, check=True, capture_output=True)
+        for entry in sorted(stage.iterdir()):
+            subprocess.run(['mcopy', '-i', str(image), '-s', '-Q', '-m', str(entry), '::/'],
+                           env=env, check=True, capture_output=True)
+        listing = subprocess.run(['mdir', '-i', str(image), '-/', '-b', '::'], env=env,
+                                 check=True, capture_output=True, text=True).stdout.split()
+        a.out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(image, a.out)
+
+    report = {'payload': str(a.out), 'bytes': a.out.stat().st_size, 'sha256': sha256(a.out), 'label': LABEL,
+              'menu_timeout': a.timeout,
+              'files': listing, 'kernel_args': line, 'kernel_args_bytes': len(line),
+              'kernel_sha256': sha256(a.kernel), 'adt_sha256': sha256(a.adt),
+              'trust_cache_sha256': sha256(a.trust_cache), 'hardware_tested': False}
+    a.out.with_suffix(a.out.suffix + '.json').write_text(json.dumps(report, indent=2) + '\n')
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == '__main__':
+    main()

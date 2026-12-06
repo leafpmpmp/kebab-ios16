@@ -1,0 +1,21 @@
+{
+  "payload": "out/payload-smoke1.img",
+  "bytes": 67108864,
+  "sha256": "f48d48498dafd7339fc8d928482ff19535a4a8b566ddb36b629515c1bead107d",
+  "label": "KEBABESP",
+  "files": [
+    "::/EFI/",
+    "::/EFI/UniXNU/",
+    "::/EFI/UniXNU/Payloads/",
+    "::/EFI/UniXNU/unixnu.toml",
+    "::/EFI/UniXNU/Payloads/kernel.macho.trustcache",
+    "::/EFI/UniXNU/Payloads/kernel.macho.adt",
+    "::/EFI/UniXNU/Payloads/kernel.macho"
+  ],
+  "kernel_args": "-v keepsyms=1 debug=0x14e kebabusb_early=1 kebab_pmgr_nub=1 kebab_pon_write=1 ufsmedia=1 ufsmedia_root=2 kebab_qsee_utc=1796548477",
+  "kernel_args_bytes": 130,
+  "kernel_sha256": "8a1a1ae9da416988091acd75d3ca227eeb7b122544e658dc15beb4cf9550b3b8",
+  "adt_sha256": "c4cf61f0e855b4f1f2eaa03bd6f6455ab7f170c2d08bbf3080cda9a04bbe079d",
+  "trust_cache_sha256": "eb1475f643f45a974ebd40596f6e2b1cdf40205d2ca3c6094d774886099399c3",
+  "hardware_tested": false
+}

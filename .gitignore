@@ -1,0 +1,24 @@
+# Phone backups (IMEI and calibration data): never commit
+backup-kebab-*/
+
+# Build outputs and large inputs
+*.ipsw
+*.img
+*.raw
+build/
+.cache/
+
+# Platform seed (unique-chip-id): private, baked into every image
+owner/platform-seed.txt
+
+# Device boot logs (contain the platform seed in ADT dumps and device identifiers)
+logs/
+
+# Scratch build inputs extracted from backups
+work/
+
+# Files read from the phone (activation state, device identifiers): never commit
+captures/
+
+# Python bytecode
+__pycache__/

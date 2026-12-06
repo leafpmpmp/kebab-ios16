@@ -1,0 +1,29 @@
+{
+  "bundle": "work/payload/kernel.macho.trustcache",
+  "bytes": 67764,
+  "sha256": "eb1475f643f45a974ebd40596f6e2b1cdf40205d2ca3c6094d774886099399c3",
+  "offsets": [
+    12,
+    66276
+  ],
+  "modules": [
+    {
+      "component": "StaticTrustCache",
+      "member": "Firmware/087-86698-044.dmg.trustcache",
+      "im4p_sha256": "63e01c03b31e1532a5581a24865490673f0b5c297b0199fe0095637c6100ef4b",
+      "entries": 2760,
+      "module_bytes": 66264,
+      "module_sha256": "b7ab28e0009900326ae685a88748008a9653e6bcbd70674135dac4eb5231ad64"
+    },
+    {
+      "component": "Cryptex1,SystemTrustCache",
+      "member": "Firmware/087-86593-047.dmg.trustcache",
+      "im4p_sha256": "9cc478fe3525e2683b5b9ea1eea0851eaebebdab21d206556233400e59d2e361",
+      "entries": 61,
+      "module_bytes": 1488,
+      "module_sha256": "8aae4c42fd70770d0d211c080982b3ef9ae5cf2cf98f918fd116fadb095b3f6a"
+    }
+  ],
+  "valid_trust_caches_port": true,
+  "cdhashes_changed": false
+}

@@ -1,0 +1,19 @@
+diff --git a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+index 8d586b35..c0611910 100644
+--- a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
++++ b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+@@ -118,6 +118,14 @@ SecMain (VOID)
+     return;
+   }
+ 
++  // kebab: stop the APSS watchdog (WDOG_EN, 0x17C10008). ABL leaves it running and
++  // nothing in this firmware pets it, so the phone otherwise resets into Qualcomm
++  // crash-dump mode about 20 s after hand-off. The write is done only now, after
++  // MemoryPeim has mapped APSS_HM (0x17800000) as device memory; the earlier
++  // SEC-entry write faulted (uefi-kebab README).
++  *(volatile UINT32 *)(UINTN)0x17C10008 = 0;
++  DEBUG ((EFI_D_WARN, "kebab: APSS watchdog disabled\n"));
++
+   // Build CPU HOB
+   BuildCpuHob (ArmGetPhysicalAddressBits (), PcdGet8 (PcdPrePiCpuIoSize));
+ 

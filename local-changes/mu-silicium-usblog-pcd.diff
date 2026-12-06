@@ -1,0 +1,22 @@
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.inf b/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.inf
+index 66f5fa7c..a65b4ed5 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.inf
++++ b/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.inf
+@@ -26,3 +26,4 @@
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay
++  gSiliciumPkgTokenSpaceGuid.PcdUsbLogBufferAddress
+diff --git a/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec b/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
+index 99cd6975..cfc9d877 100644
+--- a/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
++++ b/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
+@@ -21,6 +21,8 @@
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight|0|UINT32|0x0000A001
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth|0|UINT8|0x0000A002
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay|0|UINT32|0x0000A003
++  # kebab: USB CDC log ring anchor (uefi-kebab UsbCdcConsole / FrameBufferSerialPortLib); 0 = off
++  gSiliciumPkgTokenSpaceGuid.PcdUsbLogBufferAddress|0|UINT64|0x0000A004
+ 
+   #
+   # Timer
