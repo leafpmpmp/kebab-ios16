@@ -1,0 +1,82 @@
+# kebab-ios16: stock iOS 16.7.16 on a OnePlus 8T
+
+A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a OnePlus 8T (`kebab`, KB2000, Snapdragon 865 / SM8250). It's built on the open UniXNU work for this phone and adds our own kernel patches, tools and a Wi-Fi driver port.
+
+**This repository is the work record, not a ready-made image.** Nothing here contains Apple files, phone backups or device identifiers. [`PLAN.md`](PLAN.md) is the full log, with every step, hash, boot and result.
+
+## Status (2026-12-07)
+
+| Area | State |
+|---|---|
+| Boot chain (ABL → BootShim + Mu-Silicium UEFI → DarwinBoot → XNU 8796, 16 KiB pages) | Works; boots from `boot_b`, Android stays on slot `a` |
+| Storage, Preboot, encrypted Data on the UFS userdata partition | Works |
+| Setup skipped offline, activation state, home screen | Works: the home screen, Settings and the built-in apps open |
+| Touch (Synaptics S3908), power and volume buttons | Works (volume-down needs a PMIC write that isn't enabled) |
+| Display | CPU-rendered (CoreAnimation `-cf`, no GPU): 35–52 presents/s while swiping in Setup, 7–13 frames/s for home-screen animations; blur and vibrancy materials draw wrong. The panel dims to 0 on display-off. |
+| CommCenter (no modem) | Disabled through launchd's disabled list, so Settings → About opens |
+| Wi-Fi, milestone 1: power and PCIe link | **Done.** QCA6390 `17cb:1101` on PCIe 0 at 5 GT/s |
+| Wi-Fi, milestone 2: SMMU, MSI, MHI, firmware, QRTR, QMI | **Done.** The chip runs its firmware and reports FW_INIT_DONE, with our own code |
+| Wi-Fi, milestone 3: Linux's ath11k driver on our kernel | **Done.** Unmodified ath11k runs on our kernel and scans: 53 access points on 2.4 and 5 GHz (run 16) |
+| Wi-Fi, milestone 4: iOS sees the network (en0, wifid, Settings) | Not started |
+| GPU, audio, cellular, Bluetooth | Not started (see the GPU and iPadOS 17 notes in `PLAN.md`) |
+
+## How the pieces fit
+
+- **Linux PC (this repository):** plans, tools, patch generators and the USB console capture (`tools/kebab-console.py`). Flashing goes through `fastboot`.
+- **Mac Studio (`~/kebab`):** the kernel build (yecw/UniXNU-kebab `csfix-local` plus our compat patches in `scripts/xnu-16k-compat/`), the prelink, the device tree (ADT), the FAT payload and the boot image.
+- **Phone:** `boot_b` holds the image. The kernel's USB console takes commands (`WIFIUP`, `WIFIFW`, `WIFIATH`, …) dropped into the console's send directory.
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| `PLAN.md` | The route map and the full progress log, phase by phase |
+| `tools/` | Image tools (`kebab-adt.py`, `kebab-payload.py`, `kebab-bootimg.sh`, `kebab-trust-bundle.py`, `kebab-userdata.py`, …), console and capture (`kebab-console.py`, `kebab-capture.py`), offline-Setup helpers, the compat-patch generators (`patch-kebab-*.py`) and the C sources they add (`kebab_wifi_*.c`, `kebab_lx.c`), and the ath11k build (`kebab-mk-ath11k.sh`) |
+| `local-changes/` | The generated patches: `0006`–`0014` for the kernel, plus the UEFI, DarwinBoot and Preboot diffs |
+| `build-records/` | One JSON per boot image: kernel arguments, hashes of the kernel, ADT and trust cache |
+| `owner/` | The owner-manifest (the private platform seed next to it is not committed) |
+
+### Kernel compat patches
+
+| Patch | Adds |
+|---|---|
+| 0006, 0007 | UFS: TEST UNIT READY check condition, device wake |
+| 0008 | Framebuffer: fast frame copy (table-driven scaling) |
+| 0009 | Panel: DCS brightness 0 on display off, restored on display on |
+| 0010 | A pre-launchd edit of launchd's `disabled.plist` from the ADT (CommCenter off) |
+| 0011 | Wi-Fi M1: RPMh rails, TLMM pins, GCC/GDSC, PCIe 0 PHY and link (`WIFIPCI?`, `WIFIUP`, `WIFIDOWN`) |
+| 0012 | Wi-Fi M2: the radio's apps-SMMU context, stream 0x1c01 (`WIFISMMU?`, `WIFISMMUT`), plus aligned and page-by-page mapping |
+| 0013 | Wi-Fi M2: firmware boot without a driver: BHI, MHI, BHIe, mission mode, QRTR, QMI to FW_INIT_DONE (`WIFIBHI`, `WIFIFW`, `WIFIQRTR`, `WIFIQMI`) |
+| 0014 | Wi-Fi M3: the kernel side of Linux's ath11k: 38 `lx_os_*` calls, polled MSI dispatch, QRTR/QMI helpers (`WIFIATH`) |
+
+## Not in the repository (and why)
+
+- `backup-kebab-*/`: phone partition backups, which hold IMEI and calibration data.
+- `owner/platform-seed.txt`: the private platform seed baked into every image.
+- `logs/`, `captures/`: device logs and files read from the phone (identifiers, activation state).
+- `work/`: extracted firmware, the persist-derived MAC, research copies of other projects' sources, scratch trees.
+- Apple's files (IPSW contents, kernelcache, shared cache) and built images (`*.img`).
+
+## Wi-Fi in short
+
+The QCA6390 has no driver in iOS. The route transplants the OnePlus 8 HackiOS port's stack ([Evsio0n/instantnoodle-xnu](https://github.com/Evsio0n/instantnoodle-xnu)), keeping stock iOS with real AMFI, Sandbox and encrypted Data:
+1. Our own kernel code brings up power, the PCIe link, the SMMU context and the MSI path (milestones 1–2, proven on runs 8–14).
+2. Linux's unmodified ath11k (7.0.14), built on FreeBSD 15.1's LinuxKPI headers and the port's `wifi/lx` runtime into one object (`tools/kebab-mk-ath11k.sh`), is linked into our kernel and runs on `kebab_lx.c` (milestone 3).
+3. Then iOS's side: `en0`, the Apple80211 ioctls and wifid (milestone 4).
+
+Firmware comes from linux-firmware `ath11k/QCA6390/hw2.0` (`amss.bin`, `m3.bin`) and the phone's own board file from persist (`bdwlan.elf`), passed in through `/chosen` properties of the ADT.
+
+## Credits and licences
+
+- yecw/UniXNU-kebab and GFander/UniXNU-kebab (the kernel series this builds on), UniXNU, DarwinBoot, Project Silicium / Mu-Silicium.
+- The OnePlus 8 HackiOS port (Evsio0n/instantnoodle-xnu, APSL-2.0): `wifi/lx`, `hk_qrtr_*`, `hk_qmi`, and the design `kebab_lx.c` follows.
+- Linux ath11k (BSD-3-Clause-Clear), FreeBSD LinuxKPI (BSD-2-Clause), OpenBSD qwx(4) (ISC; the QMI message layouts used by `WIFIQMI`).
+- XNU and the patches to it are under the Apple Public Source License 2.0.
+
+Apple, iOS and XNU are trademarks of Apple Inc. This project is not affiliated with Apple, OnePlus or Qualcomm.
+
+## Safety notes
+
+- Never write the modem, persist, EFS or other calibration partitions. Keep the backups off this PC as well.
+- Change one thing per flash; every image, its arguments and its log are recorded.
+- The phone has no battery or thermal management under iOS yet: watch it while it runs.

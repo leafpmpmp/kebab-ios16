@@ -1,0 +1,1060 @@
+# Plan: OnePlus 8T (kebab) to the iOS 16 home screen
+
+Written 2026-12-06 from the state of the public repos on that day.
+
+**Goal:** boot iOS 16.7.16 (build 20H392) on your 8T to a home screen you can tap through, with touch and the power and volume buttons. The built-in apps open. Graphics are drawn by the CPU.
+
+**Not in scope:** Wi-Fi, cellular, audio, GPU acceleration, Apple ID and the App Store. None of these exist on this iOS 16 route. The appendix covers the iPadOS 17 route, where they're being built.
+
+**Your hardware:** a KB2000 with 12 GB RAM and 256 GB storage, now running Nameless AOSP 14 on slot `_a`. The original developer (GFander) used the same RAM and storage. The fork's developer (yecw) used a 128 GB phone.
+
+This is a route map, not a tested recipe. Nobody has rebuilt this from public sources on a second phone. Every step below names where it came from, so you can check it. Four parts are reconstructed from code or other people's notes and have never run on a second phone. Expect to debug them:
+- the owner-manifest change (Phase 4, step 5);
+- the boot image assembly (Phase 4, step 9);
+- the IOHID prelink roots (Phase 4, step 4);
+- the one-time setup sequence (section 5.3).
+
+---
+
+## 0. Which code you're using
+
+| Piece | Source | Why |
+|---|---|---|
+| Kernel patches | [yecw/UniXNU-kebab](https://github.com/yecw/UniXNU-kebab), branch **`csfix-local`** (475 patches, through 0614) | Furthest on an 8T: Setup screen, touch and buttons (Dec 4–5). Adds 16 KiB early-boot fixes 0486–0490 and button fixes 0610–0614 on top of GFander's series. |
+| Build scripts | [yecw/UniXNU-kebab-ios16](https://github.com/yecw/UniXNU-kebab-ios16): `BUILDING.md`, `scripts/build-boot.sh` | The only clean-checkout recipe: fetch sources, kernel, donor kernelcache, prelink, payload, firmware, image. It ships 464 patches, so swap in the 475 from `csfix-local`. It has never booted a phone. |
+| UEFI firmware | **Use [yecw/uefi-kebab](https://github.com/yecw/uefi-kebab)** (Mu-Silicium `kebabPkg`: 70 MiB FD, a 3 MiB FV plus the payload region at `0x300000`) | It matches the fork's working images (74,199,040 bytes, payload spliced into the FD at `0x300000`). UniXNU's official record of yecw's kebab work (`docs/.vitepress/device-records/kebab-yecw.toml` in UniXNU/UniXNU) confirms the layout. It also confirms two requirements:<br>- the SEC-stage watchdog write must be removed;<br>- **the boot image must carry the phone's own live device tree.** Without it, ABL never hands over the framebuffer and the screen stays black.<br>[chizuki67889/UniXNU-kebab](https://github.com/chizuki67889/UniXNU-kebab) has the boot image header settings. |
+| Fallback firmware | GFander/kebab-UEFI via `build-boot.sh firmware`; or Mu-Silicium plus UniXNU/DarwinBoot with `UniXNURamDiskDxe` (what oianmol booted, unpublished) | kebab-UEFI stops at a missing `onecrypto-bin_extdep` download, and its 26 KB DarwinBoot doesn't write `memSizeActual` where XNU 8796 reads it |
+| Trust-cache bundle tool | [wh1stl3/UniXNU-nuwa](https://github.com/wh1stl3/UniXNU-nuwa) `scripts/build-ios16-system-trust-bundle.py` | The fork used it to fix the dyld shared cache signature error. |
+| Setup-skip tooling | `patches/xnu-8796-kebab/0410-kebab-add-measured-offline-setup-transactions.patch` and `scripts/tests/offline-setup/make-offline-plan.py` in the kebab repo | GFander's way past Setup, on the phone's own encrypted Data volume. |
+| Reference only | [GFander/UniXNU-kebab](https://github.com/GFander/UniXNU-kebab) (inactive since Nov 5), [UniXNU/UniXNU](https://github.com/UniXNU/UniXNU) docs | Background and contracts |
+
+The fork's day-by-day log is your main guide. It's `docs/16K-BRING-UP-20261203.md` and `docs/CHECKPOINT-16K-t12keys0615-20261205.md` on `csfix-local`, and the sections below cite it by timestamp.
+
+**Who to ask:** the fork doesn't accept issues, and the original author isn't answering. [GFander/UniXNU-kebab#17](https://github.com/GFander/UniXNU-kebab/issues/17) asks the same questions and has had no reply since 2026-11-11. Its author, oianmol, rebuilt GFander's 0609 tree on a second 8T (KB2001, 12 GB). The kernel booted and storage setup got partway, then stopped at `cryptex1 sniff: ignition failed: 8` (no shared cache). That's the wall the yecw fork got past. Your useful contact is oianmol, in that thread. This plan fills in what neither the fork nor the issue wrote down, using the kernel patch code (section 5.3).
+
+---
+
+## Phase 1: Prepare the phone (Linux PC, ~1 hour)
+
+**Done 2026-12-06, except step 4.** Measured on your phone:
+
+| Check | Result |
+|---|---|
+| Bootloader | `unlocked: yes`. Android's `locked`/`green` values are spoofed by the ROM. |
+| Active slot | `a` (Nameless AOSP 14). Slot `b` is free for the iOS boot image. |
+| userdata size | `0x381D3DB000` = **241,008,750,592 bytes** (58,840,027 × 4 KiB). **Identical to GFander's unit**, so his container size (`docs/STORAGE-PLAN.md`) applies byte for byte. |
+| boot_b / recovery_a | 96 MiB (`0x6000000`) / 100 MiB |
+| `fastboot boot` | Works for a normal recovery image: OrangeFox ran from RAM without being flashed, which gave a root shell. |
+| Backups | `backup-kebab-20261206/`: 25 partitions (541 MB) plus the live device tree. All 25 SHA-256 hashes match between phone and PC (`SHA256SUMS`). |
+| Live device tree | `kebab-live-recovery.dtb` (787,199 bytes, valid `d00dfeed` header), with `/reserved-memory/cont_splash_region@9c000000`. It was captured under OrangeFox, not Android. If the firmware needs Android's own tree, it's inside the `boot_a.img` backup. |
+
+`backup-kebab-*/` is now in `.gitignore`, because the backups hold the phone's IMEI and calibration data. Copy the folder somewhere off this PC too.
+
+**Still to do:** step 4. Download the Nameless AOSP ROM zip, and on Windows, the MSM Download Tool for KB2000.
+
+1. **Confirm the bootloader is really unlocked.** Android reports `locked` and `green`, but a custom ROM can't run on a locked 8T, so those values are spoofed.
+   ```bash
+   ./adb reboot bootloader
+   ./fastboot getvar unlocked
+   ```
+2. **Record the exact userdata size.** You need it byte-for-byte in Phase 3. Expect about 241 GB (GFander's 256 GB unit had 241,008,750,592 bytes).
+   ```bash
+   ./fastboot getvar partition-size:userdata
+   ```
+3. **Back up the partitions you can't get back.** Nothing in this plan writes to them, but a wrong command or an unbrick tool could. Boot OrangeFox (`rom/OrangeFox-R12.0-OPKONA-V34.img`, installed per OrangeFox's kebab instructions), use its backup or `dd`, and copy the results off the phone:
+   - `persist`, `modemst1`, `modemst2`, `fsg`, `fsc` (calibration and IMEI data unique to this phone)
+   - `boot_a`, `boot_b`, `dtbo_a`, `dtbo_b`, `vbmeta_a`, `vbmeta_b` (to return to Android)
+   - **the live device tree** from the recovery shell. The firmware's boot image needs it (section 0). The 8T's framebuffer node is `cont_splash_region@9c000000`; check it's in the file. You can read this file as root in recovery, but not from normal Android.
+     ```bash
+     adb pull /sys/firmware/fdt kebab-live.dtb
+     ```
+4. **Keep a way back to Android:** the Nameless ROM zip (and its `vbmeta.img`). As a last resort for a hard brick, the OnePlus MSM Download Tool for KB2000 (Windows, EDL mode) restores stock ColorOS.
+5. **Don't use the files in `rom/` except OrangeFox.** The LineageOS zip, `payload.bin`, `output/boot.img` and `magisk_patched.img` are for a Sony Xperia 10 II.
+
+---
+
+## Phase 2: Set up the Mac Studio (half a day)
+
+The Mac can run entirely over SSH (`ssh studio`, user `uclab`). It only builds. The phone stays on the Linux PC, which does all flashing and USB log capture. Copy finished images back with `rsync`.
+
+**State of the Mac on 2026-12-06** (`ssh studio`: key login works, `192.168.1.99`):
+
+| Item | Found | Needed |
+|---|---|---|
+| Hardware | Apple M5 Max, 18 cores, 128 GB RAM | Plenty |
+| macOS | 27.2 | Fine for the fork's script. GFander's original recipe (Xcode 15.4, KDK 13.5) would need an older macOS VM. |
+| Xcode | **Xcode 27.2 (27B52)**, iPhoneOS 27.2 SDK, Apple clang 21.0.0. License accepted, first launch done. A test compile for iPhone arm64 works. | `xcode-select` still points at Command Line Tools, so `~/kebab/env.sh` sets `DEVELOPER_DIR` to Xcode instead. Run `sudo xcode-select -s /Applications/Xcode.app` to make that system-wide. |
+| Repos | **Cloned 2026-12-06 into `~/kebab`:** UniXNU-kebab `csfix-local` @ `0fe8c72` (475 patches, 5 compat patches, submodules KebabCPU and KebabEarlyConsole), UniXNU-kebab-ios16 @ `15cd6d4`, uefi-kebab @ `8fee73a`, kebab-UEFI @ `5d7942b`, UniXNU-nuwa @ `45d60ee`, UniXNU @ `f383c9f` | About 350 MB; 164 GB still free |
+| Free disk | **186 GB** after you cleared space (was 45 GB) | About 50 GB at peak. Done. |
+| Build tools | **Installed 2026-12-06:** Homebrew LLVM 23.1.6 (keg-only), mtools, NASM 3.02, CMake 4.5.1, Ninja 1.13.2. A venv at `~/kebab/.venv` with Python 3.15.2 and `lzfse` 0.4.2. Already there: `unifdef`, `tmux`, `git`. | Run `. ~/kebab/env.sh` before building. It puts the venv and Homebrew LLVM first on `PATH` without touching `~/.zshrc`. The kernel build itself uses Xcode's clang through `xcrun`, so Homebrew's `clang` being first on `PATH` shouldn't affect it. |
+| Power | `sleep 0`, `womp 1` (good); `autorestart 0` | `autorestart 1` if you want it back after a power cut |
+| FileVault | On | After an unplanned reboot, someone must unlock it at the Mac |
+| Access | `~/Downloads` readable over SSH; up 37 days; `uclab` also logged in at the console | It looks like a shared lab machine, so check before installing or deleting things |
+
+The Linux PC can take over the steps that don't need macOS, which also saves Mac disk space:
+- fetching sources;
+- extracting the donor kernelcache;
+- the Mu-Silicium firmware build;
+- packing the payload and assembling the boot image.
+
+Only these need the Mac:
+- linking the kernel (Xcode);
+- building the APFS userdata image (`diskutil`, `hdiutil`).
+
+**Headless setup, once:**
+- **Keep it reachable:**
+  ```bash
+  sudo pmset -a sleep 0 disksleep 0 womp 1 autorestart 1
+  ```
+  This turns off sleep, enables wake-on-network, and restarts it after a power cut. On 2026-12-06 it didn't answer at `192.168.1.201` at all (not even ARP), so it was off, asleep or on another address.
+- **FileVault:** if it's on, an unplanned reboot stops at the unlock screen and SSH won't come back until someone types the password at the Mac. For planned restarts, use:
+  ```bash
+  sudo fdesetup authrestart
+  ```
+- **Work in `~/kebab`,** not `~/Desktop`, `~/Documents` or `~/Downloads`. macOS privacy controls block SSH sessions from those folders unless Remote Login has Full Disk Access.
+- **Xcode:** installing it needs an Apple ID download (the `xcodes` CLI works over SSH; type the Apple ID yourself). Then run:
+  ```bash
+  sudo xcodebuild -license accept
+  ```
+  ```bash
+  sudo xcodebuild -runFirstLaunch
+  ```
+  ```bash
+  sudo xcode-select -s /Applications/Xcode.app
+  ```
+- **Long jobs:** run builds inside `tmux` with `caffeinate -dims`, so a dropped SSH session doesn't kill a build.
+- **Phase 3 disk work:** `hdiutil` and `diskutil apfs` are command-line tools and work over SSH. Writing the root-owned SystemOS file into Preboot needs `sudo`.
+- **If you need macOS 13.5 for the fallback recipe:** [tart](https://github.com/cirruslabs/tart) runs macOS VMs headless on Apple Silicon.
+- **For anything that insists on a GUI prompt,** enable Screen Sharing and tunnel it:
+  ```bash
+  ssh -L 5900:localhost:5900 studio
+  ```
+
+1. **Install the toolchain:**
+   - Xcode with the iphoneos SDK, then `xcode-select` it. oianmol built GFander's original recipe with Xcode 15.4 and KDK 13.5 (22G74). If the fork's script fails on your current Xcode, that pair is known to work, in a macOS 13.5 VM if needed.
+   - Homebrew tools and `lzfse`: **done** (see the state table above).
+   - The fork's kernel script (`scripts/build-xnu-16k-kebab.sh`) builds Apple's headers from public sources and carries 5 compatibility patches for newer compilers, so you don't need the macOS 13.5 KDK that GFander pinned.
+2. **Clone everything side by side** (**done**, see the state table):
+   ```bash
+   mkdir ~/kebab && cd ~/kebab
+   git clone --recurse-submodules -b csfix-local https://github.com/yecw/UniXNU-kebab.git
+   git clone https://github.com/yecw/UniXNU-kebab-ios16.git
+   git clone https://github.com/yecw/uefi-kebab.git
+   git clone https://github.com/GFander/kebab-UEFI.git
+   git clone https://github.com/wh1stl3/UniXNU-nuwa.git
+   git clone https://github.com/UniXNU/UniXNU.git
+   ```
+3. **Merge the build recipe into the fork branch** (**done 2026-12-06** on the Mac, branch `build-ios16` from `csfix-local` @ `0fe8c72`, not committed). Copied from UniXNU-kebab-ios16:
+   - `BUILDING.md` and `feeds.toml` (which adds the libplatform, libdispatch and AvailabilityVersions pins);
+   - `firmware/bootshim/`;
+   - these scripts: `assemble-bootimg.py`, `build-boot.sh`, `build-bootshim.sh`, `build-darwinboot.sh`, `build-firehose.sh` (gitignored in the fork), `build-firmware.sh`, `check-loader.py`, `extract-donor-kernelcache.py`, `fetch-refer.sh`, `firmware-inputs.json`, `pack-fat-payload.py`, `prepare-firmware.sh`, `test-boot-image.py`.
+
+   The fork's own `build-xnu-16k-kebab.sh`, `make-kebab-adt.py` and all patches are unchanged. `fetch-refer.sh` cloned all four sources at their pinned commits (xnu `1b191cb`).
+
+   The steps as originally planned:
+   - Copy the new scripts from `UniXNU-kebab-ios16/scripts/` (`build-boot.sh`, `fetch-refer.sh`, `extract-donor-kernelcache.py`, `pack-fat-payload.py`, `assemble-bootimg.py`, `check-loader.py`, `prepare-firmware.sh`, `build-bootshim.sh`, `firmware/bootshim/`) and its `feeds.toml` into a new branch of `UniXNU-kebab`.
+   - Keep `csfix-local`'s own `patches/xnu-8796-kebab/`, `scripts/build-xnu-16k-kebab.sh` and `scripts/make-kebab-adt.py`. They carry the 0486/0489 page-table fixes and `display-scale=3`. Only `csfix-local`'s kernel script sets the large-memory flag; the copy in `UniXNU-kebab-ios16` doesn't.
+4. **Download the donor IPSW** (**done 2026-12-06**). It's at `~/kebab/ipsw/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw` on the Mac.
+   - **Verified:** 6,171,035,648 bytes, SHA-256 `ece1194f7e233e9109c5790a8d23a4564a10a254e15ec5b09978a343265568fb`. Both match ipsw.me's published values and Apple's `Content-Length`.
+   - **Contents:** its `BuildManifest.plist` says 16.7.16 / 20H392. The d22ap Erase identity lists:
+
+     | Component | File | Size |
+     |---|---|---|
+     | OS | `087-86698-044.dmg` | 4,730,814,044 bytes |
+     | Cryptex1,SystemOS | `087-86593-047.dmg` | 2,743,074,816 bytes |
+     | StaticTrustCache | `Firmware/087-86698-044.dmg.trustcache` | |
+     | Cryptex1,SystemTrustCache | `Firmware/087-86593-047.dmg.trustcache` | |
+     | KernelCache | `kernelcache.release.iphone10b` | |
+     | DeviceTree | `Firmware/all_flash/DeviceTree.d22ap.im4p` | |
+
+   The URL, from `board.toml`:
+   `https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77006/1158E502-D76D-4226-AA06-ED5E30CD1111/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw`
+
+---
+
+## Phase 3: Build the userdata image (1–2 days)
+
+This replaces the entire userdata partition. The image is an APFS container sized exactly to your partition, with the original iOS System volume and a Preboot volume. Data is **not** created here; the phone creates it in Phase 5.
+
+1. From the IPSW, extract the `OS` disk image and the `Cryptex1,SystemOS` disk image. `scripts/prepare-apfs-inputs.py` in the kebab repo prepares host files from the IPSW without touching a device; start there. Expected sizes: OS 5,635,047,424 bytes and SystemOS 2,743,074,816 bytes (`docs/STORAGE-PLAN.md`).
+2. Clone the OS container into a raw file **exactly** the size from Phase 1. Grow the container to fill it:
+   ```bash
+   diskutil apfs resizeContainer <disk> 0
+   ```
+   The fork learned this the hard way: a 5.6 GB container on the full partition fails root mount (`apfs: unable to root from devvp: 2`). See the log entry 2026-12-03 01:15.
+3. Add a **Preboot** volume (role B). Copy the raw SystemOS image to `/private/preboot/.hios-systemos-v1.apfs` with mode 0600, owner root:wheel and one link. Its SHA-256 must start `9cd738f3`. See the log entry 2026-12-03 02:50.
+4. **Don't add a Data volume on the Mac.** `diskutil apfs addVolume -role D -groupWith` fails on this container (error -69624), and the kernel's on-device formatter creates an encrypted Data volume instead.
+5. **Check the volume UUIDs.** The patches pin the container UUID `0E25F331-6279-458A-9CFE-F39598DA17AA` and the System UUID `DADD93F8-DBBF-4B17-A1DF-0F11E64172F7`. Both come from the IPSW, so a clone of its OS container keeps them. Check with `diskutil apfs list`. Your new Preboot volume gets a random UUID. oianmol had to put their own Data and Preboot UUIDs into `KebabVolumeLookup.cpp` and `kebab_apfs_probe.c`. I didn't find GFander's Preboot UUID (`EF45F98E…`) in the current patch files, but after applying the patches, grep the XNU tree for `EF45F98E` and `4C56203C` (GFander's Data UUID) and replace any hits.
+6. Convert to Android sparse format for flashing. `img2simg` is in Android's tools (Homebrew `android-platform-tools` or AOSP `simg2img`/`img2simg` builds).
+   ```bash
+   img2simg userdata.raw userdata.sparse.img
+   ```
+
+**Progress, 2026-12-06** (`tools/kebab-userdata.py`, records in `build-records/userdata-*.json` and `apfs-inputs.json`):
+- **Inputs:** the fork's `prepare-apfs-inputs.py` wrote `~/kebab/work/apfs/inputs/`. OS is 5,635,047,424 bytes (`0c638c90…`, container `0e25f331…`), and SystemOS is 2,743,074,816 bytes with SHA-256 `9cd738f3…`, exactly what `kebab_cryptex_stage.h` pins. Container and volume features are `0/0/2`, the same as the fork's.
+- **Image:** `~/kebab/work/apfs/userdata.work.raw`, a sparse 241,008,750,592-byte file (5.3 GB allocated) with the OS container at offset 0 and no GPT. `diskutil apfs resizeContainer disk9 0` grew it to the full size, and fsck passed. The IPSW's System volume is named `SydneyUpdate20H392.D22D221OS`.
+- **Slots matter.** `KebabVolumeLookup.cpp` requires the phone-made Data to be `disk1s2`, while the fork's Preboot was `disk1s3` (dev 1/4, `docs/standardization-run-20261029/RUN.md`). The phone's `newfs_apfs -A` takes the first free slot. So the tool adds a placeholder volume (s2), adds Preboot (APFSX, role B, s3), and deletes the placeholder. The result is s1 System `DADD93F8…`, s2 free, and s3 Preboot **`0E972CAD-7F22-48C0-A452-553486BFC5BF`**. macOS 27.2 kept the fork's features: System `0x12/0/8` unchanged, and Preboot `2/0/8`, which matches the fork's 14.6.1-made volumes.
+- **Kernel:** it pinned the fork's Preboot UUID `415E540F-ABCF-4E22-A9B6-67D66E455B97` in patches 0191, 0192 and 0256 (5 places). These are replaced with ours (`local-changes/preboot-uuid.diff`), and kernel run 3 is rebuilding. The run-2 kernel and prelink are kept as `*.run2`.
+- **Host-staged Preboot content is only the SystemOS file.** The kernel creates everything else itself on the phone: `Cryptexes/`, the boot-firmware tree under the owner namespace, and the proof and nonce files.
+- **SystemOS staged** (`sudo kebab-userdata.py stage`, run by the user). Read back from a fresh read-only mount, `/.hios-systemos-v1.apfs` on Preboot is a regular file of 2,743,074,816 bytes with uid 0, gid 0, 1 link, mode 0600, flags 0, no xattrs and SHA-256 `9cd738f3…`. It's the only entry in Preboot's root.
+- **fsck:** `diskutil verifyVolume disk9` passed for the container, System and Preboot. The image is detached, with 8,053,948,416 bytes allocated.
+- **Sparse image: `~/kebab/work/apfs/userdata.sparse.img`**, 7,986,845,500 bytes, SHA-256 `da7d7ab8883ee8b073c1bcc2adc67d35e47d74a91a1db42fe3a475e71d9b6c7c`, made by the fork's `export-apfs-sparse.py`. It has 490 chunks (RAW plus zero FILL, no DONT_CARE) covering all 241,008,750,592 bytes, so all 233 GB of free space is written as zeros. Every allocated byte was compared with the source. The final superblocks are container xid 265, System xid 255 (untouched) and Preboot xid 265. A stale `KebabSlot2` superblock sits in freed space; nothing references it.
+- **Kernel run 3** (patches with our Preboot UUID): `kernel.macho` `35b9f31c…`, `prelink.bin` `987634c6…`. All prelink checks passed. It has the new UUID twice and the old one nowhere. The layout matches run 2, so `_kebab_console_muted` is still at `0xfffffe0006d92400`.
+- **`tools/kebab-unmute.py`** replaces the hard-coded `--unmute` address. It finds `_kebab_console_muted` with `llvm-nm`, checks that the kernel and prelink have the same entry point, and flips 1 → 0. On run 2 it gave the same 1-byte change as probe 2.
+- **Phase 3 done 2026-12-06.** The phone reports `partition-size:userdata 0x381D3DB000` (equal to the image), `max-download-size 805306368`, unlocked, slot b. `out/userdata.sparse.img` on the PC has SHA-256 `da7d7ab8…`, the same as on the Mac.
+- **Phase 5 boot 0 image ready, not flashed:** `out/kebab-p5boot0.img` (SHA-256 `1e50a5af…`) has fw9, the 1 GiB-window ADT (`d0cf9f09…`), the trust bundle, kernel run 3 unmuted (`ba9122ae…`), and a 10 s menu. Args (160 bytes): `-v keepsyms=1 debug=0x14e cpus=8 kebabusb=1 kebabusb_early=1 kebab_pmgr_nub=1 kebab_pon_write=1 ufsmedia=1 ufsmedia_root=2 kebab_cs=15 kebab_qsee_utc=1796554814`. It leaves out touch, VRM and the setup-sequence settings, so it only reads. It checks the APFS root mount and how far userland gets before 5.3 row 1. Expected: root mounts from System `DADD93F8…`, then a stop at the keybag (`MKB_INIT`) or earlier.
+- **Flashed 2026-12-06 19:03–19:07.** `boot_b` OKAY, and userdata 11/11 pieces sent and written OKAY in 225 s. **This ABL writes in a background thread.** Each `Writing` returns in 1 ms, and the next command waits for the write to finish. The last piece's 216.7 GiB zero FILL kept a `getvar` blocked for 20 minutes. All APFS data ends at 8,365,867,008 bytes (3.47%), before that FILL, so stopping it only leaves old bytes in free space. The phone restarted at 19:27:32 during the fill.
+- **Boot 0 result: `panic: Failed to mount root device`** after `Still waiting for root device` on UUID `DADD93F8…`. The log has no UFS or IOMedia lines at all. **Cause: the args lacked `rd=ufsroot0`.** The UFS driver (`kebab_ufs_rootdev`, then `kebab_blockstorage_start` for `ufsmedia=1`) runs only when `IOFindBSDRoot` sees `rd=ufsroot0` (`IOKitBSDInit.cpp:778`). After that, `ufsmedia_root=2` hands over to the UUID root-matching. Every fork boot line has `rd=ufsroot0 ufsroot=userdata` (`docs/BRING-UP-STATE.md`).
+  - **The USB console works now** (`kebabusb=1`): `1209:0001` → `/dev/ttyACM0`, log in `logs/p5boot0.log`. It starts a little after the framebuffer, so the very first lines appear only on screen.
+  - All 8 CPUs came up (`8/8 CPUs initialized`).
+  - **SPMI registered this time** (`bus registered; 3 scoped nubs`, `KebabPmicKeys`, `KebabVrm`, `KebabPon` matched). Power and volume up work; volume down is withheld (`PM8150 GPIO7 is not an enabled input with a pull-up`, and `kebab_keys_gpio_write=0`). GENI is still `contract rejected` (touch I2C); touch is off anyway.
+  - **Panic recovery works:** writing `FASTBOOT\n` through `kebab-console.py --send-dir` made the kernel set the IMEM cookie (`read back 0x77665500 (MATCH)`) and reset into the bootloader.
+- **Boot 0b:** the same image with `rd=ufsroot0 ufsroot=userdata` added (args 189 bytes). `out/kebab-p5boot0b.img`, SHA-256 `ca2c783b…`.
+- **Boot 0b result (19:33): Qualcomm crash dump (`05c6:900e`).** The USB log (`logs/p5boot0b.log`) is identical to boot 0 up to the network interfaces, then cuts off mid-line 39 s after the console opened. It shows no panic. That's the point where `IOFindBSDRoot` now calls `kebab_ufs_rootdev` → `kebab_ufs_init`. The init maps UFSHCI and reads VER/CAP/HCE/HCS, then prints `KEBAB UFS: VER …`. Next it allocates contiguous DMA memory, prints `KEBAB UFS: DMA PA …`, and rings the doorbell. A hard reset with no panic means the bus or memory-protection hardware stopped the SoC.
+  - `kebab_ufs.c` "reuses" the UFS link "left enabled, idle, with the link up" by the bootloader. **Firmware must retain its UFS clocks, PHY, power and identity/bypass IOMMU configuration.** Our Mu build doesn't load `UFSDxe` (commented out: "vendor driver hangs/asserts"). Neither does the fork's `uefi-kebab` (8fee73a), so the link is the one Qualcomm's XBL/ABL left up.
+  - Candidates: (1) something in our firmware path gates the UFS clocks, so the first register read faults; (2) the registers are fine but the first DMA faults. Our kernel window is 1 GiB at `0xC0000000` (smoke 9 onward); the fork's was 8 GiB at `0x200000000`. Other differences from the fork's firmware: `SKIP_ALL` (skips every ExitBootServices callback), the watchdog write in Sec.c, and the DXE heap size.
+  - The panel console draws each line synchronously, so the last screen lines show which step faulted (no `KEBAB UFS: VER` line means candidate 1).
+- **Boot 0b retry (19:40), the same image: candidate 2.** The USB log (`logs/p5boot0b-retry.log`) and the user's screen photos both show `KEBAB UFS: VER 0x300 CAP 0x1587031f HCE 0x1 HCS 0x10f` (the controller is on and the link is up; the same values as the fork's notes) and `KEBAB UFS: DMA PA 0xc6494000 size 0x104000`. Two HID lines from another thread follow, then the crash dump. The registers are fine; the first DMA kills the SoC. The live DTB has no static reservation in `0xC0000000+`; the only fixed one above `0xA0000000` is `ramoops@0xB0000000`.
+  - **Root cause:** an IOMMU domain is missing. The fork's `crypto-bearssl/ufs-audit.md`: "the vendor HALIOMMU domain had to be configured/attached before UFS DMA worked, even when registers appeared to indicate bypass". GFander's own firmware (`GFander/kebab-UEFI`, `SiliciumPkg/Library/BootManagerLib/BootManager.c`) does it in `XnuUfsIommuSetup`: "Leaving S2CR at TRANSLATE with a context bank whose stage-1 is disabled makes the first transfer fault (SError)". It locates the HALIOMMU protocol `54B6D3B4-5D33-4F91-8600-6C41D5DEB19A`, gets its ops, creates a domain (ops[0]), configures mode 0 (ops[8]), and attaches `\_SB_.UFS0` ARIDs 0x00 and 0x10 (ops[2]). It then reinitialises UFS with EDK2's UfsPassThru. **yecw's `uefi-kebab`, which our firmware follows, has none of this**, and it comments out Qualcomm's `UFSDxe`, the driver that would normally attach the domain. Our firmware does load `DALSYSDxe` (which knows `UFS0`) and `HALIOMMUDxe` (which contains the protocol GUID).
+  - **Fix, firmware 10:** `tools/patch-darwinboot-ufs-iommu.py` adds the same five calls to DarwinBoot just before ExitBootServices and prints their raw results as `HANDOFF ufs-iommu locate … ops … create … mode0 … arid00 … arid10 …` (`0xDEAD` = step not reached). Diff: `local-changes/darwinboot-ufs-iommu-and-handoff.diff`. `SKIP_ALL` keeps HALIOMMU's ExitBootServices handler from undoing the attach. The link is already up from XBL/ABL, so the UFS reinitialisation isn't copied. GFander also sets `EnableUfsIOC = 0` where yecw's has 1; that isn't changed yet.
+  - **Boot 0c:** fw10 (`SILICIUM_UEFI-fw10.fd`, `e8855d1a…`) + boot 0b's payload (kernel run 3 unmuted, same args). `out/kebab-p5boot0c.img`, SHA-256 `1961796f…`.
+- **Boot 0c result (19:49): the IOMMU fix works.** There was no crash dump. `KEBAB UFS: VER 0x300 … HCS 0x10f`, then `DMA PA 0xc6394000`, then the first command completed over DMA with `ocs 0x0`. But TEST UNIT READY came back as `upiu 0x21 response 0x1 status 0x2` (CHECK CONDITION with the UPIU Response byte at 01h, Target Failure), followed by `panic: IOFindBSDRoot: KEBAB UFS root ufsroot0 unavailable: 5` (`logs/p5boot0c.log`). `ufs_scsi` latches any nonzero Response byte as fatal (`ufs_fail`), so the driver's own "first command after the bootloader may report a unit attention" retry never runs. GFander's firmware re-initialised UFS through UfsPassThru/ScsiDisk before hand-off, which consumed that condition. Ours doesn't touch UFS. Linux ufshcd ignores the Response byte; only the SCSI status and sense data count.
+  - **Fix: compat patch `scripts/xnu-16k-compat/0006-kebab-ufs-tur-check-condition.patch`** (`tools/patch-kebab-ufs-tur.py`, copy in `local-changes/`). (1) Response 01h + CHECK CONDITION is a normal SCSI result and isn't latched. (2) Every CHECK CONDITION prints `KEBAB UFS: sense format … key … asc … ascq …`. (3) TEST UNIT READY is retried up to 20 times, 100 ms apart, on UNIT ATTENTION (6) or NOT READY (2). Kernel run 4 is building; run 3 is kept as `*.run3`.
+  - FASTBOOT over the panic console worked again.
+- **Boot 0d:** kernel run 4 (`kernel.macho` `42834a96…`, `prelink.bin` `fdd92734…`, all prelink checks pass), unmuted (`2797d50e…`), boot 0b's args, fw10. `out/kebab-p5boot0d.img`, SHA-256 `f640b67c…`.
+- **Boot 0d result (20:02):** patch 0006 worked as designed. The CHECK CONDITION is no longer fatal, and the sense data is `format 0x70 key 0x2 asc 0x04 ascq 0x02`, 20 times in a row, then `TEST UNIT READY still not ready after 20 tries` and the same root panic (`logs/p5boot0d.log`). **2/04/02 is NOT READY, LOGICAL UNIT NOT READY, INITIALIZING COMMAND REQUIRED.** This is what a UFS LU reports while the device is in UFS-Sleep or PowerDown, where XBL/ABL leave it at ExitBootServices. It's not a unit attention.
+  - **Fix: compat patch `0007-kebab-ufs-wake-device.patch`** (`tools/patch-kebab-ufs-wake.py`, copy in `local-changes/`). `ufs_scsi` remembers the last sense, and the first 2/04/02 sends START STOP UNIT with POWER CONDITION = Active (CDB `1b 00 00 00 10 00`) to the UFS Device well-known LU, UPIU LUN `0xD0`. That's what Linux `ufshcd_set_dev_pwr_mode(UFS_ACTIVE_PWR_MODE)` does. It tries up to 4 times, so a unit attention on the W-LUN gets consumed, logs `KEBAB UFS: START STOP UNIT (power condition active) to the device W-LUN: <error>`, then tests again. Kernel run 5 is building; run 4 is kept as `*.run4`.
+- **Boot 0e:** kernel run 5 (`kernel.macho` `40c48d87…`, `prelink.bin` `1e1df518…`, one page larger, all prelink checks pass), unmuted (`8204c4ea…`), boot 0b's args, fw10. `out/kebab-p5boot0e.img`, SHA-256 `3e76a824…`.
+- **Boot 0e result (20:18): root mounted, launchd running.** (`logs/p5boot0e.log`)
+  - **Storage:** `START STOP UNIT (power condition active) to the device W-LUN: 0` → `"userdata" on LUN 0: first block 0x2c7420, 229843 MiB, read-only` → `block0 … nxsb 4e585342 bs 4096 blocks 58840027` → `KEBAB BLOCK: block storage up` → `UFS provider ready; selecting APFS volume through root-matching`.
+  - **APFS:** `nx_mount … checkpoint search: largest xid 265, best xid 265`, our image exactly as exported, so the interrupted zero-fill did no harm. Then `Got boot device = …/AppleAPFSContainer/SydneyUpdate20H392.D22D221OS@1`, `BSD root: disk1s1, major 1, minor 2`, and the System volume mounted (`vol-uuid: DADD93F8…`). `root volume is not sealed (error 80); continuing` is the fork's known development path. No `system-volume-auth-blob` in the ADT and `Need authenticator (81)` both come before it and are expected.
+  - **Userland:** `load_init_program` → `/sbin/launchd` exec'd (`KEBAB CS … platform=1`), pid 1 → `Darwin Ignition Sequence Version 1.0.0` → `libignition: ignition level 0x5`. Then nothing more on USB. The phone stays up (console still enumerated, no panic). AppleImage4 is waiting on `IOAESAccelerator`, which is expected before the NativeAES/keymaster setup rows. libignition's cryptex stage needs `kebab_cryptex_media=1 kebab_owner_dsc=1` and the rest of the pinned set.
+  - **Phase 5 boot 0 is done.** The required pieces beyond the fork's plan are firmware 10 (UFS IOMMU domain), compat patches 0006 + 0007 (UFS CHECK CONDITION and device wake-up), and `rd=ufsroot0`.
+- **Setup row 1 image:** boot 0e's args + `kebab_apfs_probe=2 ufsrw=1` (216 bytes). `out/kebab-p5setup1.img`, SHA-256 `f8476e3c…`. Not flashed. This is the first boot that writes to userdata: a 65,559-byte proof file `/private/preboot/.hios-apfs-proof-v1` on Preboot. Root stays read-only.
+- **Setup row 1 result (20:26): PASS.** (`logs/p5setup1.log`) UFS came up `read-write`. `KEBAB APFS PROBE: target uuid=0E972CAD… path=/dev/disk1s3 dev=1/3 … System=1/2` (our Preboot UUID patch works), then `mounted dev=1/3 readonly=0 System-readonly=1 identity=PASS`, `KEBAB APFS PROOF: write/read bytes=65559 sha256=3f2f47b4… PASS`, and `durable flush filesystem=0 UFS=0`. **Writes through the kebab UFS driver work.** The boot then stops in libignition like boot 0e. The `no static trust cache at /System/Library/Caches/com.apple.kernelcaches/static.trustcache` line appears in every boot (a fallback path; the payload's trust-cache bundle is loaded later).
+- **Setup row 2 image:** base args with a fresh `kebab_qsee_utc` + `kebab_apfs_probe=4 kebab_nonce_root=1 kebab_keymaster_version=1 kebab_qsee_time=1 ufsrw=1` (279 bytes). `out/kebab-p5setup2.img`, SHA-256 `4cd36d44…`. Mode 4 asks the phone's QSEE keymaster for a storage-wrapped nonce root, then writes the opaque 4 KiB record `/private/preboot/.hios-nonce-root-v1` (`O_EXCL`, so this row can only succeed once). Expect `KEBAB NONCE ROOT: exclusive write/read record PASS (0)`.
+- **Setup row 2 result (20:30): FAIL before anything was written.** `KEBAB APFS PROOF: reboot-read bytes=65559 sha256=3f2f47b4… PASS` (row 1's proof survived the reboot), then `panic: kebab APFS probe failed: 5`, with no QSEE lines at all (`logs/p5setup2.log`). `qsee_probe_locked` returns silently unless `kebab_qsee_probe=1` (`bsd/kern/kebab_qsee_probe.c:799`). The nonce witness is produced inside `qsee_storage_probe`, which also returns early unless `kebab_wrapped_key_probe=1`. EIO comes before the `O_EXCL` open, so no record exists and the row can be rerun.
+- **Setup row 2b image:** row 2 + `kebab_qsee_probe=1 kebab_wrapped_key_probe=1` (all four QSEE switches, as in the pinned set; args 324 bytes). `out/kebab-p5setup2b.img`, SHA-256 `5020a442…`.
+- **Setup row 2b result (20:34): PASS.** (`logs/p5setup2b.log`) The proof re-read passes. QSEE capabilities are all available, then bridge enable/create, `QSEE TIME: register status=0` with the host UTC anchor, `app=keymaster64 … found`, `keymaster reply … protocol=4.1 app=4.558`, `HiOS configure … OS_VERSION=160716 … VENDOR_PATCHLEVEL=20241005`, `key generation route=storage wrapped`, `QSEE TIME: served listener=0xb cmd=0x302` (the time listener served mid-generate), storage generate (192 bytes), export/derive twice, `hardware-wrapped repeated derivation PASS`, `NONCE ROOT: generated consistency witness PASS`, `NONCE ROOT: exclusive write/read record PASS (0)`, and `durable flush … 0`. This matches oianmol's issue #17 notes. `/private/preboot/.hios-nonce-root-v1` now exists, and it can't be recreated (`O_EXCL`).
+- **Setup row 3 image:** base + fresh UTC + `kebab_apfs_probe=5 kebab_nonce_root=2` + the four QSEE switches, without `ufsrw` (read mode; 316 bytes). `out/kebab-p5setup3.img`, SHA-256 `02d683ca…`. Expect `KEBAB NONCE ROOT: reboot restore record PASS (0)`. `kebab_hardware_nonce=1` (NativeAES publish on restore, `kebab_qsee_nonce_record_locked`) is left out; it has to be absent in the pinned set.
+- **Setup row 3 result (20:38): PASS.** (`logs/p5setup3.log`) Preboot was mounted read-only (`readonly=1`) and the proof re-read passed. Then keymaster 4.1 → `NONCE ROOT: restoring opaque keyblob; generation skipped` → storage derive ×2 → `hardware-wrapped repeated derivation PASS` → `NONCE ROOT: restored consistency witness PASS` → **`NONCE ROOT: reboot restore record PASS (0)`**. The nonce root survives a cold boot.
+- **Row 4 is different from what the table said.** Mode 6 calls `kebab_cryptex_prepare_directories` (`bsd/dev/kebab_cryptex_media.c`), which does nothing unless **`kebab_cryptex_dirs=1`** (and `ufsrw=1`). It creates `/private/preboot/Cryptexes` and `/private/preboot/Cryptexes/OS` with `kcm_mkdir_fixed`. It neither stages nor checks SystemOS; `kebab_cryptex_media=1` verifies that file (size, root:wheel 0600, 1 link, full SHA-256) whenever it runs. `kebab_cryptex_dirs` belongs only to this row and must be absent in the pinned set. Mode 6 must not set `kebab_nonce_root`, so the QSEE switches are left out.
+- **Setup row 4 image:** base + fresh UTC + `kebab_apfs_probe=6 kebab_cryptex_dirs=1 ufsrw=1` (237 bytes). `out/kebab-p5setup4.img`, SHA-256 `4f7d1bf7…`. Expect `KEBAB CRYPTEX: fixed mount directories PASS (0)`.
+- **Setup row 4 result (20:41): PASS.** `KEBAB CRYPTEX: fixed mount directories PASS (0)`, flush 0/0, then libignition as usual (`logs/p5setup4.log`).
+- **Setup row 5 image:** base + fresh UTC + `kebab_apfs_probe=7 kebab_boot_firmware=1 ufsrw=1` (238 bytes). `out/kebab-p5setup5.img`, SHA-256 `6b6c298a…`. `kebab_boot_firmware_impl.h` requires `ufsrw=1`, `kebab_boot_firmware=1` (not the pinned set's 2) and probe 7, and refuses (EPERM) if any of `rootrw`, `kebab_owner_fast`, `kebab_install`, `kebab_owner_startup/dsc/os`, `kebab_cryptex_media` or `kebab_nonce_root` is set. It copies the 30-entry, 4,522,225-byte firmware tree from System `/usr/standalone/firmware/…` to `/private/preboot/A31D1ACA…` (our owner namespace), re-reads the proof, then **panics on purpose**: `KEBAB OWNER FW: maintenance durable, original proof/nonce preserved; no userland started`.
+- **Setup row 5 result (20:45): PASS.** `KEBAB OWNER FW: provision PASS (0), nodes=30 bytes=4522225 nonce-record-preserved=1`, the proof re-read passed, flush 0/0, then the deliberate panic (`logs/p5setup5.log`).
+- **Rows 6–8b settings, from `kdr_policy` (`bsd/kern/kebab_data_root_policy.h`):** it requires `kebab_data_root` = row mode, `kebab_apfs_probe` = 8/9 (or `kebab_file_keys_test`+8 for tests 7/8), `ufsrw` = 1 only for mode 1 or key tests 2/4/6/7, and all four QSEE switches = 1. It refuses (EPERM) any of `rootrw`, the owner flags, `kebab_install`, `kebab_dsc(_map)`, `kebab_cryptex_media`, `kebab_nonce_root`, `kebab_hardware_nonce`, `kebab_boot_firmware`, `kebab_driver_test` or `kebab_aes_key_probe`. `kebab_cpx_xts` must be 1 only for key tests 5/6, `kebab_aks_fs/fv` only for 5/8, and key tests need mode 2.
+- **Setup row 6 image:** base + fresh UTC + `kebab_apfs_probe=8 kebab_data_root=1` + the four QSEE switches + `ufsrw=1` (323 bytes). `out/kebab-p5setup6.img`, SHA-256 `18e643be…`. Success is a deliberate panic: `KEBAB DATA ROOT: independent opaque record durable; no Data mount/userland started`.
+- **Setup row 6 result (20:49): PASS.** `DATA ROOT: generic QSEE probe deferred until fixed-file client is ready`, then the probe ran with keymaster 4.1 → storage generate (192 bytes) → `repeated derivation PASS` → `DATA ROOT: generated independent hardware consistency witness PASS` → `independent opaque blob differs from nonce record PASS` → `original nonce record preserved=1` → `exclusive write/read PASS (0)` → flush 0/0 → the deliberate panic (`logs/p5setup6.log`).
+- **Setup row 7 image:** base + fresh UTC + `kebab_apfs_probe=9 kebab_data_root=2` + the four QSEE switches, `ufsrw` off (315 bytes). `out/kebab-p5setup7.img`. Success is a deliberate panic: `KEBAB DATA ROOT: cold hardware restore verified; no Data mount/userland started`.
+- **Setup row 7 result (20:54): PASS.** Preboot `readonly=1` → `DATA ROOT: restoring opaque keyblob; generation skipped` → `repeated derivation PASS` → `restored hardware consistency witness PASS` → `original nonce record preserved=1` → `DATA ROOT: cold restore PASS (0)` → the deliberate panic (`logs/p5setup7.log`).
+- **Setup row 8a image:** base + fresh UTC + `kebab_apfs_probe=15 kebab_data_root=2 kebab_file_keys_test=7` + the four QSEE switches + `ufsrw=1` (`kdr_policy`: test 7 → probe 15, writable). `out/kebab-p5setup8a.img`. Mode 15 restores the Data root, commits the file keys, runs the file/metadata/volume key self-tests, writes the C/D device class bag (`kdb_file(…, true)`), and re-reads the proof. Success is a deliberate panic: `KEBAB DEVICE BAG: C/D owner bag durable; real Data still pending`. It reads no proof from the optional key tests 2–6.
+- **Setup row 8a result (20:57): PASS.** Data root cold restore PASS → `FILE KEYS: native RFC3394/AES128-XTS public KAT PASS` → `METADATA KEYS: Root-backed numeric14 volume wrap/unwrap/tamper PASS (0)` → `VOLUME KEYS: Root/UUID-backed VEK32 envelope/tamper PASS (0)` → `DEVICE BAG: original nonce/Root records preserved=1` → `DEVICE BAG: exclusive durable readback PASS (0); C/D random independent keys, factory no-passcode` → `FILE KEYS: private context erased` → flush 0/0 → the deliberate panic (`logs/p5setup8a.log`). **Key tests 2–6 were not needed.**
+- **Setup row 8b image:** base + fresh UTC + `kebab_apfs_probe=16 kebab_data_root=2 kebab_file_keys_test=8` + the four QSEE switches, `ufsrw` off (339 bytes). `out/kebab-p5setup8b.img`. Success is a deliberate panic: `KEBAB DEVICE BAG: C/D cold restore verified; real Data still pending` (`kebab_apfs_probe.c:276`).
+- **Setup row 8b result (21:00): PASS.** Data root cold restore → the three key KATs/self-tests PASS → `DEVICE BAG: cold authenticated restore PASS (0)` → the deliberate panic (`logs/p5setup8b.log`). **Rows 1–8 are complete; Preboot holds the proof, nonce root, Data root, C/D bag, cryptex folders and boot-firmware tree.**
+- **Setup row 9 image:** base + fresh UTC + the full pinned set with `kebab_apfs_tool=2` (568 bytes, under 608): `kebab_apfs_tool=2 ufsrw=1 rootrw=0 kebab_apfs_probe=17 kebab_data_root=2 kebab_file_keys_test=9 kebab_aks_fs=1 kebab_aks_fv=1 kebab_cpx_xts=1 kebab_owner_fast=1 kebab_owner_startup=1 kebab_owner_dsc=1 kebab_owner_os=1 kebab_dsc=1 kebab_dsc_map=1 kebab_cryptex_media=1 kebab_boot_firmware=2 kebab_qsee_probe=1 kebab_keymaster_version=1 kebab_wrapped_key_probe=1 kebab_qsee_time=1`. Touch/VRM args are still left out. `out/kebab-p5setup9.img`, SHA-256 `500f19ce…`. In place of launchd, pid 1 is Apple's signed `newfs_apfs -A -E -W -R d -e -v Data -w /dev/disk1` (`kebab_apfs_tool_impl.h`), gated by `kebab_lookup_apfs_empty_data_target` (exactly System + Preboot on `disk1`). Its exit is reported by `kebab_data_setup_finish`: `KEBAB DATA FORMAT: signed formatter exit=<n> UFS sync=<n> …`. **Recovery if it goes wrong:** reflash `out/userdata.sparse.img` and rerun rows 1–8; their `O_EXCL` records go away with Preboot.
+- **Setup row 9 result (21:04): PASS — the Data volume exists.** (`logs/p5setup9.log`)
+  - Pre-steps all passed: Data root restore, the C/D bag cold restore, `KEBAB AKS LIVE: original FS/FV resources published`, `KEBAB CRYPTEX MEDIA: DEVELOPMENT FAST header/RO identity PASS (0); full SHA skipped` (`kebab_owner_fast=1`), and **`KEBAB CRYPTEX: mounted fixed original SystemOS UUID/dev_t/RO PASS (0)`** (`disk3s1`, UUID `96096B28…`).
+  - `KEBAB APFS TOOL: original formatter SHA/size/RO identity PASS (0)`. `DATA INVENTORY` showed exactly `disk1`, `disk1s1` (System) and `disk1s3` (Preboot). `DATA FORMAT: … exactly System/Preboot, no Data`, then `exec signed original newfs_apfs -A -E -W -R d -e -v Data -w /dev/disk1`.
+  - **Shared cache:** `KEBAB DSC: 43 original CodeDirectory signatures installed`, `mapped 0xa2de8000 bytes at 0x180000000`, `OWNER DSC: actual mapping/RO identity PASS`.
+  - newfs_apfs: `AKS new_media_key_wrapped_by_class succeeded` for tags 8 and 7, `wrote APFS/media keybag`, `wrote APFS/container keybag`, `made key for volume 61706673-7575-6964-0040-766F6C756D01` (the Data UUID `kebab_lookup_apfs_live_data` pins). Then `pid 1 exited … (signal 0, exit 0)` and `KEBAB DATA FORMAT: signed formatter exit=0 UFS sync=0`. The coredump attempt (`/private/var/cores` doesn't exist) and `panic: initproc failed to start … exit status 0` are XNU's normal response to pid 1 exiting. **This is the expected end of profile 2.**
+- **Row 9b, a missing step: Data profile 4.** Profile 11 (template restore) calls `kdp_files(…, create = tool==4, …)`, which reads `/private/var/.hios-cp-c-v1` and `.hios-cp-d-v1` (protected classes C and D) on Data. Only profile 4 creates them (`kebab_data_files_impl.h`). Profile 4: cold read-only Data mount (`KEBAB DATA MOUNT: cold UUID61706673… /dev/disk1s2`), RW update keeping `MNT_CPROTECT`, write/read both files, sync. It ends in a deliberate panic: `KEBAB DATA FILES: original protected C/D write/read PASS (0); fsck/full regression still pending` (`kern_exec.c:7289`). Image: the pinned line with `kebab_apfs_tool=4` (568 bytes), `out/kebab-p5setup9b.img`, SHA-256 `0350b709…`.
+- **The corrected order after row 9 is profile 4 → 11 → 12.** Optional: 3 (cold read-only Data mount only), 7 (read-only fsck), 8 (rewrap), 10 (refresh proofs), 13 (template cold-verify).
+- **Setup row 9b result (21:11): PASS — Data mounts and protected I/O works.** (`logs/p5setup9b.log`) `KEBAB DATA MOUNT: cold UUID61706673… /dev/disk1s2 dev=1/2`. `handle_mount: disk1s2 … (encrypted; …)`. `mounted /private/var … readonly=1 System-readonly=1 identity=PASS`. `DATA CLASSES: … persistent factory C/D activated`. `DATA FILE: RW update … preserve-cprotect=1` → `original Data RW update error=0`. For each class: `class=3/4 … ciphertext-sha256=… differs from plaintext` and `write/read class=3/4 bytes=65559 original APFS protected IO … PASS`, then `fixed exclusive create … PASS (0)`, `durable filesystem=0 UFS=0`, `Preboot nonce/Root/device-bank preserved=1`, and the deliberate panic. One warning before the mount, `apfs_crypto_check_class_availabilty: AKS check_class failed with unexpected error = e00002d8`, didn't stop anything; watch it in later boots.
+- **Setup row 10 image (profile 11, template restore):** the pinned line with `kebab_apfs_tool=11 ufsrw=1`. `out/kebab-p5setup10.img`. The 9,624 template entries are copied from the read-only System volume (`kdi_lookup(e->source, …, kcm_system)`, table in `bsd/dev/kebab_data_template_contract.h`); no extra file is needed. Progress prints every 256 entries. Success ends in a deliberate panic: `KEBAB DATA TEMPLATE: explicit restore PASS (0); original launchd not run`.
+- **Setup row 10 result (21:15): PASS.** `KEBAB DATA TEMPLATE: restore PASS (0), entries=9624 bytes=511467595`, `final durable filesystem=0 UFS=0`, Preboot records preserved, then the deliberate panic (`logs/p5setup10.log`).
+- **Setup row 11 (profile 12, first normal boot, 21:22): userland up.** Image `out/kebab-p5setup11.img` (`3a5a53c3…`, args 569 bytes). Log `logs/p5setup11.log`: 11k lines, 1.1 MB over about 30 minutes.
+  - `KEBAB AES FAIRPLAY: … KAT PASS`, `KEBAB KEYBAG BOOT: authenticated no-passcode bootstrap result=0`, `KEBAB OWNER DSC: original launchd/dyld SHA and RO roots PASS`. The class A/B probes created and checked their files (lock/unlock events, locked reopen refused): `B PROBE: private file lifecycle PASS`, `A PROBE: private file lifecycle PASS`.
+  - **`KEBAB DATA USERLAND: genuine encrypted Data mounted; … original launchd handoff`**, then `launchd … hello` and launchd boot tasks (fsck, mount-phase-1/2, data-protection, keybag …). **`MKB_INIT: System Keybag loaded`, `DONE MKB_INIT`**, `DONE EARLYBOOT SETUP`, and **`Early boot complete. Continuing system boot.`**
+  - backboardd opens the framebuffer and creates 1125×2436 BGRA surfaces. **The user saw the Apple logo and progress bar**, with screen-console text flashing over it.
+  - Problems: CommCenter crashes repeatedly (signal 11; there's no iPhone baseband, so this is expected). **lockdownd and installcoordinationd were killed with signal 9, reason 1/0x4 (jetsam, VM page shortage).** **SpringBoard (pid 26) was killed with signal 9, reason 20/0x1, "checkin with service: SpringBoard failed to send ping message, SpringBoard watchdog request…"** About 30 minutes in, the system is alive (hardware watchdog client beating, new processes exec'ing) with no SpringBoard.
+  - **Likely cause: memory.** The win1g ADT gives iOS 1 GiB (`darwinboot-memory-size 0x3FE00000`, from smoke 9). An iPhone X has 3 GB, and the fork ran with GFander's 8 GiB window at `0x200000000`. The first thing to try is the original 8 GiB ADT (`kernel.macho.adt`, `c4cf61f0…`). Smoke 8 showed DarwinBoot hands off fine with it (`pa 0x200004000`, window `0x1FFE00000`); the kernel was muted then, so its behaviour with that window is unverified.
+- **Row 11b: the same with the 8 GiB ADT (`kernel.macho.adt`), 21:54. The memory problem is gone; SpringBoard and Setup start.** (`out/kebab-p5setup11b.img` `433da22c…`, `logs/p5setup11b.log`, 19k lines over 40 min)
+  - The kernel is fine above 4 GiB. UFS DMA is now at `0x208634000` and works (firmware 10's IOMMU domain covers it). The same userland milestones as row 11.
+  - **No jetsam kills, and SpringBoard isn't killed.** Over the whole run the only exits were one CommCenter crash (signal 11) and one bluetoothd exit.
+  - **SpringBoard draws** (its own surfaces, plus `CollectionsPoster` lock-screen/wallpaper surfaces at 1326×1326). **`com.apple.purplebuddy` (Setup, the "Hello" screen) is running** and writes its saved scene state.
+  - backboardd presented about 726 frames, then turned the panel off itself (`KEBAB FB POWER: request=0 … completed pending swap 726 before off`). That's iOS's idle screen-off with no touch input. The power key is live in the HID driver, so pressing Power should wake it. **This is probably the fork's "Hello screen" state (Dec 4)**, but nobody has seen the screen yet.
+  - **The 8 GiB window is now the default.** The win1g ADT was only a precaution from smoke 9.
+- **Row 11c: row 11b + `-cf` (573 bytes).** `-cf` is the fork's GUI mode (`KebabFramebuffer.cpp`, `kern_exec.c`): backboardd gets `CA_DISABLE_FRAMEBUFFER_COMPRESSION=1` (uncompressed BGRA, "measured CPU-framebuffer mode"), the kernel's screen console hands the panel to the first validated full GUI frame (`KEBAB FB CONSOLE: normal-screen=0 usb-tee=1 panic-screen=1`), and the MobileGestalt cache tool (`kebab_bootdiag.c`) is allowed. `out/kebab-p5setup11c.img`, SHA-256 `bb42ed89…`.
+- **Row 11c result (22:37): the same as 11b plus a clean hand-off.** (`logs/p5setup11c.log`) `KEBAB FB CONSOLE: normal-screen=0 usb-tee=1 panic-screen=1; validated full CPU frame takes GOP`. Setup (purplebuddy), SpringBoard and CollectionsPoster surfaces all come up; the only exits are one bluetoothd and one CommCenter. The display pattern is the same in 11b and 11c: on for the boot animation, a short off while SpringBoard takes over (5 swaps), on again (726 swaps in 11b, 249 in 11c), then backboardd turns the panel off (idle). This matches the fork's note: "screen goes black after the progress bar → press Power". **The phone is left running 11c overnight** (display off, USB capture still writing `logs/p5setup11c.log`). There's no charger driver in our kernel, so whether it charges over USB depends on the PMIC's own state.
+
+**Phase 5 done 2026-12-06.** The one-time setup sequence that actually worked (all with `rd=ufsroot0`, fw10, kernel run 5 = compat patches 0006 + 0007, 8 GiB ADT for userland):
+| Row | Boot settings beyond the base | Result |
+|---|---|---|
+| 1 | `kebab_apfs_probe=2 ufsrw=1` | Preboot proof written |
+| 2b | `kebab_apfs_probe=4 kebab_nonce_root=1` + 4 QSEE switches + `ufsrw=1` | nonce root generated (keymaster 4.1) |
+| 3 | `kebab_apfs_probe=5 kebab_nonce_root=2` + 4 QSEE | nonce root cold restore |
+| 4 | `kebab_apfs_probe=6 kebab_cryptex_dirs=1 ufsrw=1` | cryptex mount folders |
+| 5 | `kebab_apfs_probe=7 kebab_boot_firmware=1 ufsrw=1` | boot-firmware tree, 30 nodes (planned panic) |
+| 6 | `kebab_apfs_probe=8 kebab_data_root=1` + 4 QSEE + `ufsrw=1` | Data root generated (planned panic) |
+| 7 | `kebab_apfs_probe=9 kebab_data_root=2` + 4 QSEE | Data root cold restore (planned panic) |
+| 8a | `kebab_apfs_probe=15 kebab_data_root=2 kebab_file_keys_test=7` + 4 QSEE + `ufsrw=1` | C/D device bag (planned panic) |
+| 8b | `kebab_apfs_probe=16 kebab_data_root=2 kebab_file_keys_test=8` + 4 QSEE | C/D bag cold restore (planned panic) |
+| 9 | pinned set, `kebab_apfs_tool=2` | newfs_apfs adds encrypted Data (init exit panic) |
+| 9b | pinned set, `kebab_apfs_tool=4` | Data C/D proof files (planned panic) |
+| 10 | pinned set, `kebab_apfs_tool=11` | 9,624-entry template restore (planned panic) |
+| 11 | pinned set, `kebab_apfs_tool=12` (+ `-cf`, 8 GiB ADT) | normal boot: launchd, keybag, SpringBoard, Setup |
+
+## Phase 6 status and next steps (2026-12-06 night)
+
+- **Overnight 2026-12-06 → 07:** row 11c ran 12 hours without a panic or new crash (only on-demand daemons; pids reached 4961; 71k log lines). The display stayed off from about 22:45. The capture continues in `logs/p5setup11c-day2.log`.
+
+- **Normal boot image: `out/kebab-p7cc1.img`** (kernel run 7 + touch + activation ADT + CommCenter disabled; Setup marked done in Data, see Phase 6 below). Fallbacks: `out/kebab-p6act1.img` (run 6, same ADT without the disabled-list property), `out/kebab-p6fast1.img` (no activation values), `out/kebab-p6touch1b.img` (run 5 + touch). **Never boot `out/kebab-p6apply1.img` again** (one-time plan). Recover with `FASTBOOT\n` on the USB console; it works from a running userland too.
+- **To check first (needs a person):** press Power on the running phone. If the display comes back, it should show the Setup "Hello" screen. That's the fork's Dec 4 state.
+- **Touch works (2026-12-07, owner approved the PMIC writes): `out/kebab-p6touch1b.img`** (`8290d5ce…`, `logs/p6touch1b.log`). It's 11c + `kebab_touch=1 kebab_touch_boot=1 kebab_touch_power=1 kebab_vrm_write=1`, 604 bytes. To fit under 608 it drops `-v`, `keepsyms=1`, `ufsroot=userdata` (default) and `rootrw=0` (default). (`kebab-p6touch1.img` was the same with a stale clock and was never flashed.)
+  - **Rails:** RPMh acknowledged one ENABLE each for `ldoa13` and `ldoc1`; both read back `0x80`.
+  - **Controller:** Synaptics S3908 on QUPv3 SE13 (I2C `0x4b`, 100 kHz) identifies as `s3908-15.0.0`. App info: 1080×2400 (`max_x 1079 max_y 2399`), 10 objects, 16×36 sensor. It accepted the 40-bit report config.
+  - **Input path:** finger down/move/up events with real positions (scaled to the 1125×2436 logical screen) reach the HID layer: `KebabTouch matched S3908@4b`, `KEBAB HID EDGE … real child`, `KEBAB HID PANEL: digitizer=N display-integrated=0->1`. Two-finger input (`obj 1`) also reports.
+  - The GENI `ADT/backend resource contract rejected` line is gone this boot; it now logs `S3908@4b scoped nub; existing transport retained`. `cdev major 9, but no /dev node` is informational.
+  - Same userland as 11c: SpringBoard draws and Setup (purplebuddy) runs. backboardd turned the display on, off, then on again within the first minutes. **The owner confirmed Setup reacts to taps and swipes**, but the swipe-up animation is laggy.
+- **Lag (2026-12-07):** `DRV?` (read-only console command) printed `KEBAB FRAME: queued=2598 presented=1888`: about 27% of backboardd's frames were replaced in the one-deep swap queue before the kernel copied them. Causes:
+  1. No GPU: CoreAnimation draws every 1125×2436 frame on the CPU (`-cf`, CPU-framebuffer mode). The fork's Adreno work isn't usable.
+  2. `AppleCLCD::present()` scales each frame to the 1080×2400 panel pixel by pixel: 64-bit multiplies, a 64-bit division and four byte loads per pixel, ~2.6 M pixels per frame, on the framebuffer work loop.
+  3. CPU clocks are whatever the bootloader left; nothing in our kernel drives the SM8250 EPSS CPU frequency domains (`kebab.dts` `qcom,cpufreq-hw-epss` at `0x18591000`/`0x18592000`/`0x18593000`, cpus 0-3/4-6/7). The fork's `package/CpuFreqProbe.cpp` is for SM8550 and isn't built into this kernel.
+  - **Compat patch `0008-kebab-fb-fast-copy.patch`** (`tools/patch-kebab-fb-fastcopy.py`): the horizontal mapping once per layer into a table, then one 32-bit load + one 32-bit volatile store per pixel (bit-identical output). Prints `KEBAB FB PERF:` every 2 s of continuous presenting (presents/s, frames queued, copy avg/max) with the CPU clocks read from EPSS (`KEBAB CPU CLOCK:` lines once with each LUT). Read-only; nothing writes the EPSS registers.
+- **Screen never really turns off:** "off" was only a black frame (`AppleCLCD::blank`), so the panel stays lit and its line defects (a panel fault, per the owner) stay visible.
+  - **`DSIPROBE` (console command, owner-approved) passed on the touch boot at 14:56:** `result error=0 count=9 power=9c brightness=399/349/399 id=a5/5/1`, then `native backlight-control published after real DCS qualification`. Power mode `0x9c` = booster on, sleep out, normal mode, display on. The fork's DSI path only allows DCS 51 (brightness) writes.
+  - **Compat patch `0009-kebab-fb-panel-off.patch`** (`tools/patch-kebab-fb-panel-off.py`): the first display-on runs the same qualification once; display off then sets DCS 51 = 0 after the black frame (not while the boot logo is retained); display on restores the kept level (up to 3 tries). One `KEBAB FB PANEL:` line per change.
+  - Kernel run 6 = run 5 + 0008 + 0009 (`kernel.macho` `a59ea7a9…`, `prelink.bin` `71083309…`, all prelink checks pass; unmuted `a3fd3dfb…`, `_kebab_console_muted` now at VA `0xfffffe0006d96400`; run 5 kept as `kernel.macho.run5` / `prelink.bin.run5`).
+- **Run 6 boot (2026-12-07 15:07, owner-approved): `out/kebab-p6fast1.img`** (`bc9b58cc…`, touch args with a fresh clock, 604 bytes; `logs/p6fast1.log`). Boots to Setup like p6touch1b; touch works.
+  - **CPU clocks (read-only EPSS):** cpus 0-3 at 1516 MHz (perf_state 13, LUT 300..1804 MHz, 17 rows); **cpus 4-6 at 710 MHz** (perf_state 0, the lowest; LUT 710..2419, 18 rows); **cpu 7 at 844 MHz** (perf_state 0, the lowest; LUT 844..2841, 20 rows). The big cores run at their minimum. This is now the main lag lever: requesting a higher `perf_state` (0x320) is what Linux qcom-cpufreq-hw does. Not done; it's a hardware write with heat/battery cost and no software thermal control here, so it needs the owner's OK.
+  - **Copy cost after 0008:** 7.3–8.3 ms average, ~11 ms max per frame. During interaction the kernel presents 35–52 frames/s, and presents ≈ queued in every window (no more dropped frames).
+  - **Screen-off (0009) half works:** the first-display-on probe passed again (`error=0 … brightness=399/349/399`). The first display off set `DCS51 399 -> 0 error 0`. The next display on failed: `DCS51 0 -> 399 error 95`, three tries. Error 95 is the fork's precondition check in `kebab_dsi_pio_transfer` (`KebabDsiPioCore.h`): DSI hw version, `CTRL & 0x1f7 == 0x1f5`, `DMA 0x3c == 0x14000000`, `length 0x4c == 8`, no test pattern, and `INT_CTRL 0x110` with no bits outside `0x15500` (no IRQ enables, no stale command/BTA/error status). One of those changed during the off period. **Yet the owner saw a normal screen afterwards**, so something restored the panel's brightness (or re-initialised the panel/DSI, which would also explain the changed registers). After the failure `kebab_brightness_ready` is 0, so later offs are black-frame only and the phone stays usable; each display on retries the restore and logs error 95 (harmless).
+  - Next for screen-off: log the `KebabDsiPioObservation` fields on any failure (which register broke the precondition), and read DCS 0A/52 at each display power change to see the panel's real state.
+- **Settings → General → About freezes Settings (owner, 2026-12-07).** The kernel log shows no crash or stall, so Settings is blocked in user space. Likely cause (inference): About asks CoreTelephony for modem firmware, IMEI and carrier, and **CommCenter crash-loops all the time** — 56 distinct CommCenter pids on the 15:43 boot (`logs/p6home1.log`), about one a minute. `kebab_runtime_exit_evidence()` (`bsd/kern/kern_exit.c:1984`) prints only the first exit per daemon name, which hid this. bluetoothd also exits at boot and there's no Wi-Fi, so the Bluetooth/Wi-Fi address rows are other suspects. Fix options: keep CommCenter from launching (launchd's disabled list on Data needs a new plan target, since the offline-Setup core only allows files 0/8/13/14; or a kernel exec refusal for CommCenter), which also removes the once-a-minute restart load. Workaround: avoid About; close Settings from the app switcher.
+  - **Diagnosis refined (16:45, `PROC?`):** CommCenter wasn't running at all. Its last start was pid 778; launchd had stopped relaunching it but kept its MachServices, so a CoreTelephony request just queued. launchd's job list (from `OS.apfs.raw`, mounted read-only on the Mac) has two `com.apple.CommCenter` entries, `_LimitLoadToDeviceTree: baseband` and `_LimitLoadFromDeviceTree: baseband` (Wi-Fi-only variant), same program; our ADT has no `baseband` node, only `/product/baseband-chipset`.
+  - **Fix: kernel run 7 = run 6 + compat patch `0010-kebab-launchd-disabled.patch`** (`tools/patch-kebab-launchd-disabled.py`; `kernel.macho` `b9911a89…`, `prelink.bin` `649a9ee2…`, all prelink checks pass, unmuted `9066b3ea…`). It adds capture index 24 = `/private/var/db/com.apple.xpc.launchd/disabled.plist` and a pre-launchd one-shot driven by `/chosen/hios-launchd-disabled` (`'LDD1'`, version, old size + SHA-256 or absent, new size + SHA-256, new file). It writes only if the file matches exactly (backup `disabled.plist.hios-before-launchd-20H392`), is a no-op once applied, and never panics. Tools: `tools/kebab-launchd-disabled.py` (builds the blob, keeps format and entries), `tools/kebab-adt-chosen.py` (adds `/chosen` properties to an ADT, checked by removal).
+  - **The phone's disabled list (17:00):** XML, 459 B, root:wheel 0644, class 4; Apple's defaults disable `bootpd`, `dhcp6d`, `magicswitchd.companion`, `otpaird`, `relevanced` (and leave `ftp-proxy-embedded` enabled). Added `com.apple.CommCenter: true` (501 B).
+  - **Boot `out/kebab-p7cc1.img` (`3ef11998…`, run 7 + touch + activation ADT + the property, `logs/p7cc1.log`), 17:00:** `KEBAB LAUNCHD DISABLED: result=0 action=rewritten-with-backup existed=1 old-bytes=459 new-bytes=501`. No CommCenter process, crash or restart on the boot; `PROC?` shows only `CommCenterMobileHelper`. This image can stay the normal image: the property is a no-op from now on.
+  - **Owner, 17:10: About shows Model Number, Serial Number and Wi-Fi Address as "N/A"; every other row is fine.** Our ADT root has only `model`, `target-type`, `compatible` (no `serial-number`, `model-number` or `region-info`, which iOS reads for those rows), there is no `wlan` node, and `wifid` isn't running (`PROC?` 17:10: nfcd, seserviced and bluetoothuserd run; no wifid). So the slow row is most likely the Wi-Fi address request waiting for Wi-Fi state that never comes (inference). Serial/model could be filled with placeholder root properties, but MobileGestalt has already cached them as absent, so that would also need another MG cache reset; cosmetic, not done.
+  - **Owner, 17:08: About does open after a long freeze** on the CommCenter-off boot (it hadn't opened before the change). The delay is most likely requests to services with no hardware behind them timing out (inference).
+  - **Owner, 17:06: About still freezes.** Disabling CommCenter was worth doing anyway (no more restart churn), but About waits on something else as well. The kernel console shows nothing for this attempt (no exits, no new daemons). Remaining suspects (inference): the Bluetooth address (bluetoothd exits with status 0 at boot; no Bluetooth driver), the SEID (nfcd/seserviced with no NFC hardware) and the Wi-Fi address. Finding it for certain needs a hang diagnostic: e.g. a console command that takes an in-kernel stackshot with thread wait info (`stack_snapshot_from_kernel`, `STACKSHOT_THREAD_WAITINFO`) and streams it as a capture source, parsed on the host with XNU's `tools/lldbmacros/kcdata.py`; the wait info names the process that owns the port Settings is blocked on.
+- **Known issues, not urgent:** CommCenter crashes (no baseband); volume-down withheld (PM8150 GPIO7 pull-up, `kebab_keys_gpio_write=1` would repair it with a PMIC write); `AKS check_class … e00002d8` warning at the Data mount.
+
+---
+
+## Phase 4: Build the boot image (2–4 days the first time)
+
+The steps run in this order (`build-boot.sh` stages in brackets). Check each output against the expected value before going on.
+
+1. **[fetch-refer]** XNU `xnu-8796.141.3` @ `1b191cb`, libplatform, libdispatch and AvailabilityVersions, at the commits in `feeds.toml`.
+2. **[kernel]** Runs `scripts/build-xnu-16k-kebab.sh` with 475 board patches and 5 compatibility patches. Output: `build/xnu/kernel.macho`, linked at `0xfffffe0006004000`.
+
+   **Done 2026-12-06, first try, no source changes.** Built on the Mac Studio with Xcode 27.2 (Apple clang 21) in 9 minutes. Command:
+   ```bash
+   . ~/kebab/env.sh; XNU_NATIVE_PAN=1 JOBS=18 bash scripts/build-xnu-16k-kebab.sh
+   ```
+   The log is `~/kebab/logs/kernel-1.log`: 3.1 million lines, almost all warnings, with 0 compiler errors.
+
+   | Check | Result |
+   |---|---|
+   | File | Mach-O 64-bit arm64 executable, 22,552,504 bytes |
+   | SHA-256 | `ca54cff3685e914fb5173c6a8aba4639ebaae86a769b0ca050a462b085b4e8ad` |
+   | Version | `Darwin Kernel Version 22.6.0 … DEVELOPMENT_ARM64_KEBAB` |
+   | Layout | `__TEXT` at `0xfffffe0006004000`, `__TEXT_EXEC` at `0xfffffe00064b8000`, empty prelink segments ready for step 4 |
+   | Board code | 2,122 kebab symbols, including `kdf_policy` with its pinned boot-argument table |
+   | `scripts/check-loader.py` | Passed |
+
+   This kernel hasn't run on the phone. It has no prelinked Apple drivers yet; step 4 adds them.
+   - It needs `-DARM_LARGE_MEMORY=1` (`LARGE_MEMORY_DEFINE`). Without it, the kernel panics in `kebab_early_map_final` (log entry 2026-12-03 00:45).
+   - Only committed patches count. The script clones the **HEAD** of `refer/xnu`, so uncommitted edits in that tree never reach the build (log entry 00:16).
+3. **[donor]** `extract-donor-kernelcache.py` reads only the kernelcache out of the IPSW over HTTP ranges. Its SHA-256 must be `2ec297bac95bcba01046fd0148e97e7e5885c05a6c18827f39f534ba375c1221`.
+
+   **Done 2026-12-06** (`bash scripts/build-boot.sh donor`). It fetched `kernelcache.release.iphone10b` (18,176,350 bytes compressed) and wrote `build/donor/kernelcache.macho` (50,937,856 bytes). **Hash matches.**
+4. **[prelink]** `scripts/p1-run/prelink-fix/emit_prelink.py --slide=-0x1effcdc8000 --early-security-init AMFI=0xfffffff005703c54`. The roots must cover more than `BUILDING.md`'s three (apfs, AMFI, zlib). The fork's final image also needed:
+   - `AppleARMWatchdogTimer` and `sandbox` (roots from `scripts/boot123-20261029/package-graphics-normal.py`, then `adapt-watchdog-sandbox-policy.py`; log entry 2026-12-04 00:36);
+   - the FairPlay closure, passing `--relocation-profile scripts/data/fairplay-relocation-profile-20H392.json` (log entry 18:33). Without it, setup migration hangs on `fairplayd.H2`;
+   - the IOHID closure (log entry 18:55, "`--hid-roots` as in GFander stage 0426"). `emit_prelink.py` has no `--hid-roots` option, so that flag belongs to one of the packaging scripts. Add the IOHID bundles as extra `--root` arguments if you can't find it.
+
+   Then run `scripts/check-loader.py`.
+
+   **Done 2026-12-06** with all 9 roots: apfs, AMFI, zlib, AppleARMWatchdogTimer, sandbox, FairPlayIOKit, IOTextEncryptionFamily, IOHIDFamily, IOHIDEventDriver. The two HID bundles are what the fork's `package-graphics-normal.py --hid-roots` adds. Steps, run from `~/kebab/UniXNU-kebab` after `. ~/kebab/env.sh`:
+   1. Prelink, with the AMFI early init (`com.apple.driver.AppleMobileFileIntegrity=0xfffffff005703c54`) and the FairPlay relocation profile:
+      ```bash
+      python3 scripts/p1-run/prelink-fix/emit_prelink.py --kernel build/xnu/kernel.macho --prelinked build/donor/kernelcache.macho --root … --slide=-0x1effcdc8000 --early-security-init com.apple.driver.AppleMobileFileIntegrity=0xfffffff005703c54 --relocation-profile scripts/data/fairplay-relocation-profile-20H392.json --output build/prelink/prelink-unadapted.bin
+      ```
+   2. Map the watchdog class in the sandbox policy (21 read-only data bytes):
+      ```bash
+      python3 scripts/boot123-20261029/adapt-watchdog-sandbox-policy.py build/prelink/prelink-unadapted.bin build/prelink/prelink.bin
+      ```
+
+   Results:
+
+   | Check | Result |
+   |---|---|
+   | Output | `build/prelink/prelink.bin`, 60,551,168 bytes, SHA-256 `97bd2763f504efff1874b8681656f08ddff7fb8e99f9a878e2770d8140ef682a` |
+   | Linked components | 20: the 9 roots plus their dependencies AppleImage4, CoreTrust, corecrypto, AppleMatch, ApplePMGR, AppleARMPlatform, AppleEffaceableStorage, IOStorageFamily, IOCryptoAcceleratorFamily, IOReportFamily, CoreAnalyticsFamily and IOSlowAdaptiveClockingFamily. IOHIDEventDriver is codeless. |
+   | Original Apple executable bytes | Unchanged, as the tool reports |
+   | `check-loader.py` | Passed |
+   | Storage ABI audit (`audit-storage-abi.py`) | Passed: 10 bindings, 22 bridge slots |
+
+   For comparison, the fork's watchdog-plus-FairPlay prelink was 62,722,048 bytes. The difference is probably the native kernel itself, built with a different toolchain, but I haven't checked that. This image is **not yet tested on the phone.**
+5. **ADT** (`scripts/make-kebab-adt.py` from `csfix-local`). Each setting fixes a specific failure:
+
+   | Setting | Without it |
+   |---|---|
+   | `--dram-size 0x300000000` (12 GiB) | Required; the script won't run |
+   | `--development-boot` and `--owner-boot-manifest <json>` | AppleImage4 panics (`mix-n-match policy: 2`, `previous stage manifest hash: 2`) |
+   | `--root-match-volume-uuid DADD93F8-DBBF-4B17-A1DF-0F11E64172F7` | Root mount fails |
+   | `--unique-chip-id <your seed>` (step 8) | No stable platform identity |
+   | `--iphone-identity` (oianmol used it), optionally `--product-file` with the real D22AP `/product` node (from `ipsw dtree`) | The device is described as a generic board |
+   | `--trust-cache` | No slot for the trust-cache bundle |
+   | `/arm-io/kebab-display` node (`scripts/driver-standardization/adt-gop-display.py`) | SpringBoard's display monitor crashes |
+   | `/chosen/display-scale = 3` (already in the fork's script) | SpringBoard traps on `preferred-scale=0` |
+   | `/defaults/kebab,hid-input = 3` (`scripts/boot123-20261029/adt-hid-input.py`) | No touch or buttons |
+
+   **Owner manifest** (from the code; untested on a new phone):
+   - **What it is:** a JSON file such as `{"domain":"<any name>","components":{...}}`. The script stores it in `/chosen/owner-boot-manifest` and its SHA-384 in `/chosen/boot-manifest-hash`.
+   - **Why it matters:** patch 0236 hardcodes GFander's hash as `kebab_boot_fw_namespace[48]` (starting `0x60,0xb9,0x08,0x99`) and refuses to provision or check the Preboot firmware (`EAUTH`) unless the ADT hash matches. GFander's JSON isn't published, so on your phone:
+     1. Write your own manifest JSON once.
+     2. Compute its SHA-384 (`shasum -a 384`).
+     3. Replace the 48 bytes of `kebab_boot_fw_namespace` in patch 0236 with that hash.
+   - **Then never change the manifest.** The kernel bakes in the manifest's hash, so it can't also record the kernel's own hash. That's why the fork says not to refresh the manifest after a kernel change (`OWNER DSC FAIL (80)`).
+   - **Don't run `scripts/refresh_owner_manifest.py`.** It rewrites the manifest, and it also imports the unpublished `pack-payload.py`.
+
+   **Done 2026-12-06:**
+   - **Manifest:** `owner/owner-manifest.json` (also `~/kebab/owner-manifest.json` on the Mac), exactly these 57 bytes:
+     ```
+     {"components":{},"domain":"UniXNU.Kebab.OwnerBootSet.v1"}
+     ```
+     Its SHA-384 is `A31D1ACAF57DA9C3FA6F0A2AC7F2504A053326494DD7077FA61E1BF4B7FB82C7F43DA601C85BA13B2E9FB8E30AD9A5DB` (`owner/owner-manifest.sha384`).
+   - **Patch 0236:** two lines changed on the Mac's `build-ios16` branch (saved as `local-changes/0236-owner-namespace.diff`). One is the 48-byte `kebab_boot_fw_namespace`. The other is `KEBAB_BOOT_FW_ROOT`, the Preboot folder for the original firmware files, which is named after the same hash: `/private/preboot/A31D1ACA…A5DB`. Nothing else in the patch series uses either value.
+   - **Kernel rebuilt (run 2)** with `~/kebab/rebuild.sh 2`. That script runs the kernel build, the 9-root prelink, the watchdog policy mapping, the loader check and the storage ABI audit; all passed.
+     - `build/xnu/kernel.macho`: SHA-256 `6fa9bd6d208b3b1d5db3a447e37196b23a4f2c61767029837527789972cddc88`
+     - `build/prelink/prelink.bin`: SHA-256 `8a1a1ae9da416988091acd75d3ca227eeb7b122544e658dc15beb4cf9550b3b8`
+     - Both contain the new hash and Preboot path once each, and none of GFander's.
+     - Run 1, with GFander's value, is kept as `kernel-run1.macho` and `prelink-run1.bin`.
+   - **Trade-off:** the manifest's `components` is empty. Patches 0448 and 0471 read `adt-without-owner-manifest` and `firmware-prefix` from it, but only to measure the GPU low-DMA handoff (the `LOWDMA*` console commands). So those GPU measurements won't validate. That doesn't affect reaching the home screen; the fork's `LOWDMA*` also returned 1.
+   - **Use with `make-kebab-adt.py`:** pass exactly this file to `--owner-boot-manifest`, and never change it. Any byte change means editing 0236 again and rebuilding.
+
+   **ADT built 2026-12-06:** `~/kebab/work/payload/kernel.macho.adt` on the Mac, 20,456 bytes, SHA-256 `c4cf61f0…e079d`. The summary is in `build-records/adt.json`, with the seed left out.
+   - **Tool:** `tools/kebab-adt.py`, which also exists as `~/kebab/tools/` on the Mac. It runs the fork's `make-kebab-adt.py` and then adds the `/arm-io/kebab-display` node and `/defaults/kebab,hid-input = 3`. Those two edits are the same ones `adt-gop-display.py` and `adt-hid-input.py` make, applied to the ADT file directly because both scripts import the unpublished `pack-payload.py` and `owned-memory.py`. Each edit is checked by undoing it.
+   - **Settings passed:**
+     ```
+     --dram-size 0x300000000 --owned-memory-size 0x1FFE00000
+     --root-match-volume-uuid DADD93F8-DBBF-4B17-A1DF-0F11E64172F7
+     --unique-chip-id <seed> --chip-id 0x8015 --development-boot
+     --owner-boot-manifest owner-manifest.json --iphone-identity --trust-cache
+     ```
+   - **Readback:** model `iPhone10,3` ("iPhone X"). In `/chosen`: `boot-manifest-hash` equals the SHA-384 of the manifest, the owner domain is `UniXNU.Kebab.OwnerBootSet.v1`, `root-matching` points to the System UUID, `display-scale` is 3, `chip-id` is `0x8015`, `unique-chip-id` is set, and `boot-nonce` and `mix-n-match-prevention-status` are present. `kebab-display` and `hid-input = 3` are present.
+   - **Choices made here:**
+     - `0x1FFE00000` (8 GiB − 2 MiB) is the contiguous window GFander's status reports.
+     - `chip-id 0x8015` is the iPhone X's chip (A11), which matches `--iphone-identity` and the IPSW. The fork's old `board.toml` used `0x8250`.
+   - **Keep this ADT fixed.** `make-kebab-adt.py` writes a fresh random `random-seed` and `boot-nonce` on every run, so a rebuilt ADT is a different file. No patch reads `boot-nonce` directly, but the fork kept one ADT across kernel changes. For later changes such as the Phase 6 activation profile, edit this file rather than regenerating it.
+   - **Platform seed:** a random 64-bit value, in `owner/platform-seed.txt` (gitignored, mode 600) and `~/kebab/secrets/platform-seed` on the Mac (mode 600).
+6. **Trust-cache bundle.** Build it with nuwa's `build-ios16-system-trust-bundle.py`, combining the OS StaticTrustCache (2,760 entries) and Cryptex1,SystemTrustCache (61 entries) into a 2-module bundle. It goes in the payload as `EFI/UniXNU/Payloads/kernel.macho.trustcache`. With one module, AMFI rejects the shared cache (log entry 2026-12-03 23:40).
+
+   **Done 2026-12-06** with `tools/kebab-trust-bundle.py`. It imports nuwa's IM4P parser, module checks, pinned donor hashes and its port of DarwinBoot's `ValidTrustCaches`; nuwa's own `main()` assumes Windows/WSL paths. Output is `~/kebab/work/payload/kernel.macho.trustcache` (record in `build-records/trust-bundle.json`):
+   - **67,764 bytes, SHA-256 `eb1475f643f45a974ebd40596f6e2b1cdf40205d2ca3c6094d774886099399c3`.** That's byte-identical to the fork's bundle in its log (67,764 bytes, `eb1475f6…`).
+   - Modules at offsets 12 and 66276, with 2,760 and 61 entries. Both IM4Ps match the BuildManifest digests.
+   - It contains the shared-cache cdhash `2e6af99c…` the fork needed.
+7. **Boot arguments** (in `unixnu.toml` inside the payload). The hard limit is **608 bytes**, and anything past it is cut silently.
+
+   Once Data exists, every boot uses a pinned set. `kdf_policy()` in patches 0255, 0263, 0267 and 0269 checks these 30 values **exactly** and refuses to boot (`early profile rejected`, EPERM) if any is different, missing, or set when it should be absent:
+
+   ```
+   kebab_apfs_tool=<profile> ufsrw=1 rootrw=0 ufsmedia_root=2 cpus=8
+   kebab_apfs_probe=17 kebab_data_root=2 kebab_file_keys_test=9
+   kebab_aks_fs=1 kebab_aks_fv=1 kebab_cpx_xts=1
+   kebab_owner_fast=1 kebab_owner_startup=1 kebab_owner_dsc=1 kebab_owner_os=1
+   kebab_dsc=1 kebab_dsc_map=1 kebab_cryptex_media=1 kebab_boot_firmware=2
+   kebab_qsee_probe=1 kebab_keymaster_version=1 kebab_wrapped_key_probe=1 kebab_qsee_time=1
+   ```
+
+   - Leave these **out** (they must read as 0): `kebab_install`, `kebab_driver_test`, `kebab_nonce_root`, `kebab_hardware_nonce`, `kebab_cpx_handles`, `kebab_aes_key_probe`, `kebab_cryptex_dirs`.
+   - With read-only profiles 3, 6, 7, 9 and 13, `ufsrw` must be 0.
+   - `kebab_owner_fast` may be 0 or 1 with profile 7.
+
+   Add the fork's non-policy settings:
+
+   ```
+   ufsmedia=1 kebab_pmgr_nub=1 kebab_pon_write=1 kebab_cs=15 kebab_qsee_utc=<current epoch>
+   kebab_touch=1 kebab_touch_boot=1 kebab_touch_power=1 kebab_vrm_write=1
+   kebabusb=1 kebabusb_early=1
+   ```
+
+   - `kebabusb=1 kebabusb_early=1`: the USB CDC console. `kebabusb_early` alone does nothing (probe test 2). They add 28 bytes.
+   - **`rd=ufsroot0`** (and `ufsroot=userdata`, the default): **required**. Without it the UFS driver never starts and the root wait panics (Phase 5 boot 0). It's not part of the `kdf_policy` 30. Watch the 608-byte budget: the pinned set + fork extras + USB + `rd=` comes to about 597 bytes without `ufsroot=userdata`. Drop the `ufsroot=` default, and trim `-v`/`keepsyms`/`debug` if needed.
+   - `kebab_pmgr_nub=1`: AMFI needs it.
+   - `kebab_pon_write=1`: lets the PC send the phone back to fastboot after a panic.
+   - `kebab_qsee_utc`: without it, the time service doesn't register and Data probing panics.
+
+   With profile 12, the whole string is about 557 bytes, or about 585 with the USB console args, which still fits under 608. Leave out `kebab_apfs_tool`, `kebab_apfs_probe` and the owner flags until Phase 5's setup sequence calls for them.
+8. **[payload]** `UNIXNU_UNIQUE_CHIP_ID=<hex> scripts/build-boot.sh payload` writes a 64 MiB FAT volume labeled `KEBABESP`. The chip ID is **not read from the phone. You choose it.** UniXNU's docs call it the "platform seed": it becomes the device tree's `unique-chip-id` (Apple's ECID equivalent), which seeds `IOPlatformUUID` (`docs/porting/device-tree.md`). The docs describe it as 64-bit, though the packaging guide says 8 hex digits. Pick one value and keep it private, since images baked with it serve only that device. Use the same value for every build, because it sets the device's identity.
+
+   **Note:** `pack-fat-payload.py` builds its own ADT from the old `board.toml` settings (`chip_id 0x8250`, no owner manifest, no trust-cache slot), and the board's old boot arguments. Don't use it as-is. Pack the FAT from the files already in `~/kebab/work/payload/` (`kernel.macho` = `prelink.bin`, `kernel.macho.adt`, `kernel.macho.trustcache`) plus a `unixnu.toml` with the boot arguments from step 7.
+9. **Firmware and image.**
+   1. Build uefi-kebab.
+   2. Splice the FAT payload into the FD at `0x300000`, as the fork did.
+   3. Pack it as an Android boot image with your `kebab-live.dtb` from Phase 1. The settings from chizuki67889/UniXNU-kebab are header v2, 4096-byte pages, kernel = BootShim + FD, and `--kernel_offset 0x8000 --tags_offset 0x100 --dtb_offset 0x1f00000`.
+
+   The image must be 96 MiB or smaller. ABL rejects `fastboot boot` for these images, so always flash them.
+
+   Fallback: `build-boot.sh firmware shim image` assembles GFander's layout instead (3 MiB FV, FAT at `0x800000`).
+
+   **Done 2026-12-06 on the Mac (firmware build 2).** What went into the firmware:
+
+   | Piece | Version and changes |
+   |---|---|
+   | Mu-Silicium | `42fe563`. Applied uefi-kebab's `patches/0001-mu-silicium-kebab-base.patch`; copied in uefi-kebab's whole `Platform/kebabPkg` and the known-good prebuilt `KebabRamDisk.efi` (SHA-256 `2f22018a…`). `kebab.fdf`'s payload placeholder path pointed at the author's machine, so it now points at `~/kebab/work/empty-payload.img` (`0x4300000` zero bytes). |
+   | Mu_Basecore | `3c9c7b2` with UniXNU-kebab-4k's `docs/patches/mu-basecore-kebab.patch`. That patch only applies after converting it to CRLF line endings. Its exported `Event.c` hunk is just a debug print, so I added the `SKIP_ALL=1` guard in `CoreNotifySignalList` that the uefi-kebab README calls required. The 4K bring-up notes show the firmware never finishes `ExitBootServices` without it. Saved as `local-changes/mu-basecore-skipall.diff`. |
+   | SiliciumPkg | Declared `PcdUsbLogBufferAddress` (UINT64, token `0x0000A004`) in `SiliciumPkg.dec` and `FrameBufferSerialPortLib.inf`. The overlay uses it, but the declaration was never published. Saved as `local-changes/mu-silicium-usblog-pcd.diff`. |
+   | UniXNU core (boot menu, UniXNUPkg) | Worktree `~/kebab/UniXNU-fw` at `fc0eb17` (2026-11-10), the newest commit that pins DarwinBoot `8544957`. |
+   | DarwinBoot | `8544957` plus the 4K repo's `darwinboot-kebab.patch`, which only applies up to this commit. The fork's corrected notes (`UniXNU-kebab-ios16/docs/DARWINBOOT-YECW.md`) say every DarwinBoot writes the Darwin 23 boot-args layout, and the 8796 kernel falls back from `memSizeActual = 0` to `memSize`. |
+   | Toolchain | Homebrew LLVM 23 plus `lld` (installed for `lld-link`), linked together in `~/kebab/work/clang-bin`. BaseTools built from Mu_Basecore. |
+
+   - **Build script:** `~/kebab/build-firmware.sh N` mirrors UniXNU's `scripts/unixnu/firmware.py`, with the `[firmware]` packages and defines from UniXNU-kebab-4k's `board.toml`.
+   - **Output:** `Mu-Silicium/Build/kebabPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd`, 73,400,320 bytes (`0x4600000`): `FVMAIN_COMPACT` 3 MiB (49% full), payload region at `0x300000`.
+   - **Contents check:** `Guid.xref` lists DarwinBoot, UniXNU, UniXNUDxe, AdvancedLogDxe and KebabRamDisk.
+
+   **Payload and image tools** (in `tools/`, copied to `~/kebab/tools/`):
+   - `kebab-payload.py` packs the 64 MiB `KEBABESP` FAT (same layout and mtools settings as UniXNU's `payload.py`). It refuses kernel arguments of 608 bytes or more.
+   - `kebab-bootimg.sh` writes the FAT into the FD's payload region and packs header v2 + BootShim + FD + live DTB with UniXNU-kebab-4k's `pack-bootimg.sh`.
+
+   **Smoke-test image `out/kebab-smoke1.img`:** 74,199,040 bytes, SHA-256 `eec8694e462d43e167642ce7e6b18953121aedf6efab36b8dc24602be2f25d44`. **That's exactly the size of the fork's working `boot_b` images.**
+   - **Arguments:** `-v keepsyms=1 debug=0x14e kebabusb_early=1 kebab_pmgr_nub=1 kebab_pon_write=1 ufsmedia=1 ufsmedia_root=2 kebab_qsee_utc=<build time>`. It has no storage-setup or tool profile, and UFS stays read-only.
+   - **Parsed back:** header v2, 4 KiB pages; kernel `0x4600070` at `0x8000` (BootShim with the ARM64 magic, then the FD); payload byte-identical at FD+`0x300000` with the rest of the region zero; FAT label `KEBABESP`; DTB byte-identical to the live tree at `0x1f00000`.
+   - **Not run on the phone yet.**
+
+---
+
+## Phase 5: First boots (several evenings)
+
+### 5.0 Smoke test before userdata (no data touched)
+
+`out/kebab-smoke1.img` checks the firmware, DarwinBoot hand-off, kernel, prelink, ADT and USB console before you wipe anything.
+- **What it writes:** only `boot_b` and the `vbmeta` slots. Android stays on slot A with its data.
+- **What should happen:**
+  1. The UniXNU menu appears and boots the "kebab smoke test 1" entry.
+  2. The kernel log scrolls on the panel (`-v`) and over USB (`kebabusb_early=1`).
+  3. It gets through FIPSPOST, AppleImage4/AMFI and `bsd_init`.
+  4. It panics at root mount (`apfs: unable to root from devvp` or `cannot mount root`), because userdata is still Android.
+- **How to get back:** that panic is the end of this test. Send `FASTBOOT` on the console, or use the button combo, then run `fastboot --set-active=a` to boot Android again.
+
+**Results, 2026-12-06 (all failed the same way).** Each test flashed `boot_b` only; test 1 also flashed `vbmeta_b` with verification off and set slot b active. Logs are in `logs/smokeN-usb.log`.
+
+| Test | Image | Screen | USB |
+|---|---|---|---|
+| 1 | firmware build 2, 3 s menu | OnePlus logo, then black | Crash-dump mode (`05c6:900e`, QUSB_BULK) 18 s after `fastboot reboot`; no kernel console |
+| 2 | same, 60 s menu | entirely black | crash-dump 21 s after reboot |
+| 3 | firmware build 4 (APSS watchdog disabled after `MemoryPeim`), 3 s menu | not reported | crash-dump 21 s after reboot |
+
+What this tells us:
+- **None of our firmware's output ever reached the screen.** The 60-second menu didn't change the timing, and disabling the watchdog didn't either. So the fault is early: in our firmware build, or in how this phone's ABL handles the image.
+- **The image layout is not the problem.** It is byte-identical in layout and size to the fork's working images.
+- **The phone's memory map doesn't conflict.** Its device tree reserves nothing in `0xA0000000`–`0xA4200000`. `kboot_uboot_logmem` (`0x9FE00000`–`0xA0000000`) overlaps the standard Mu-Silicium FD base, which every kebab Mu build uses.
+- **Open difference:** the fork authors' phones ran ColorOS 14 firmware (2024; chizuki67889 notes "KB2000 12+256, ColorOS 14"). This phone's firmware base is `ro.oplus.version.base 19839.3.123.2022082613…` (August 2022), so its ABL is older.
+- **Other candidates:** our firmware differs from the fork's unpublished Nov-20 tree (Mu_Basecore patch level, the reconstructed `SKIP_ALL`, the `PcdUsbLogBufferAddress` declaration); and the live DTB was captured under OrangeFox rather than Android.
+
+**Bisect, 2026-12-06 (also failed).** Each image was flashed to `boot_b` only; every one entered crash-dump mode 16–18 s after `fastboot reboot`.
+
+| Test | What changed | Result |
+|---|---|---|
+| 4 | **Stock Mu-Silicium `42fe563`**, unmodified, 3 MiB FD (`out/SILICIUM_UEFI-stock.fd`, build script `~/kebab/build-firmware-stock.sh`), fork-style header v2 + live DTB | crash-dump |
+| 5 | Stock Mu in **Mu's own official format** (header v1, gzip kernel, appended DTB) + live DTB | crash-dump |
+| 6 | Stock Mu, header v2 + **Android's own DTB set** (9.4 MB from the `boot_a` backup) | crash-dump |
+
+Facts established:
+- **Slot b's firmware matches slot a's.** Every firmware partition hashes the same on both slots, read under OrangeFox: XBL `BOOT.XF.3.2-00358-SM8250-1`, TZ `TZ.XF.5.8-00274`, AOP `AOP.HO.2.0-00194`. Only `dtbo` and `vbmeta_system` differ, and those belong to the ROM.
+- **Linux boots fine on the same slot.** OrangeFox, started with `fastboot boot`, runs normally under slot b's firmware.
+- **There's no way to read the bootloader log here:** OrangeFox has no `/dev/mem` and no bootloader-log interface.
+
+Conclusion so far:
+- **Any Mu-Silicium firmware dies early on this phone,** whatever the overlay, packing format or DTB. The fork authors ran the same firmware layout on ColorOS 14 bootloader firmware, while this phone's firmware dates from 2022.
+- **Still untested:** whether a known-good Linux image boots when *flashed* to `boot_b` (the normal boot path, with `vbmeta_b` modified) rather than via `fastboot boot`.
+
+**Update from the user's screen observation.** Stock Mu tests 5 and 6 showed **rolling Mu debug text** after the OnePlus logo, then crash-dumped. So:
+- **The normal `boot_b` path, display hand-off and stock Mu all work.** Stock Mu is then reset about 16 s in, very likely by the APSS watchdog, which stock Mu never disables.
+- **Smoke tests 1–3 showed nothing at all,** so the overlay firmware died before its first log line. The cause found in uefi-kebab's `FrameBufferSerialPortLib` change (patch 0001): `UsbLogMirror()` reads a magic word at `PcdUsbLogBufferAddress` (`0xBAFE0000`) on every serial write, from SEC onward, before `MemoryPeim` has set up the firmware's own page tables. This phone's ABL evidently doesn't have that address mapped yet, so the read faults.
+- **Firmware 5:** `PcdUsbLogBufferAddress = 0` in `kebab.dsc` (the mirror returns immediately at 0), plus build 4's watchdog disable. Built into `out/kebab-smoke4.img` (SHA-256 `5be4ae0e…`, 10-second menu). Not yet flashed.
+- **Flashing mistake:** OrangeFox (100 MiB) doesn't fit `boot_b` (96 MiB), and the refused flash was masked by a pipe, so the phone rebooted the previous image. Flashes are now checked for `OKAY` before rebooting. The `boot_b` path question is answered by the Mu text anyway.
+
+**Smoke test 4 (firmware 5), 2026-12-06:**
+- **What it showed:** three lines, then a reset about 21 s in:
+  ```
+  Project Silicium for OnePlus 8T
+  Firmware Version 4.0 build at 06:26:51 on Oct 21 2026
+  MMU In
+  ```
+  `MMU In` is printed as `MemoryPeim` starts building page tables from the platform memory map, so the firmware got past the early fault and hung inside `MemoryPeim`.
+- **Root cause:** this phone's first DRAM bank is `0x80000000`–`0xB9900000` (921 MiB; live DTB `/memory`). The overlay grew the DXE heap to 176 MiB (`0xB0000000`–`0xBB000000`), sized for its author's phone whose bank ran to `0xBBB00000`. So the top 22 MiB of the heap, where the page tables and HOBs go, isn't RAM here. The old log-ring address `0xBAFE0000` is in that same gap, which also explains smoke tests 1–3. Both failures share this one cause.
+- **Smoke test 5 (firmware 6) result, 2026-12-06:**
+  - **The firmware now works end to end:** Mu's log, the UniXNU menu, the countdown, booting the entry.
+  - **Hand-off:** about 10 `NOTIFY … type 201` lines appeared (the ExitBootServices callbacks that `SKIP_ALL` skips). Then DarwinBoot's markers: **three white marks** (ExitBootServices succeeded) and the **green band** (DarwinBoot jumped into the kernel).
+  - **Then nothing:** no kernel text on screen, no USB console, and no crash-dump. The phone reboots by itself every 1–2 minutes and goes round the loop again. So the kernel dies before its early console.
+- **Firmware 7 changes, and why:**
+  - **DarwinBoot alignment.** DarwinBoot (`8544957` + the 4K repo's patch) aligned the kernel window to the link address modulo 2 MiB (`BLOCK_SIZE SIZE_2MB`), which suits 4K kernels. The 16K kernel maps itself with 32 MiB L2 blocks and needs PA ≡ `0x4000` (mod 32 MiB). Now `BLOCK_SIZE SIZE_32MB`, and the preferred candidates are aligned to it.
+  - **Readable hand-off text.** The Event.c `NOTIFY` debug print is removed, so DarwinBoot's large hand-off lines (`kernel va … pa …`, `args … window …`, `entry words …`) stay on screen.
+  - **Saved changes:** `local-changes/darwinboot-8544957-kebab.diff` and `mu-basecore-skipall.diff`.
+  - **Image:** `out/kebab-smoke6.img`, SHA-256 `48ccf10f…`. Not yet flashed.
+- **Smoke test 6 (firmware 7) result, from the user's photo:**
+  - **Same sequence up to the green band,** with no `NOTIFY` lines now.
+  - **DarwinBoot's last screen:** `entry words 14000719 …` (the kernel's first instruction, a branch, is in place); `CurrentEL 1`, `SCTLR_EL1 0xC0180D`; `ID_AA64MMFR0_EL1 0x101122` (16K pages supported); the firmware-volume image list; "Exiting boot services…".
+  - **New:** thin vertical green and magenta lines across the panel, typical of the display losing refresh.
+  - **Still no kernel text, no USB console, no crash-dump;** the phone reboots by itself after 1–2 min.
+  - **What it means:** the kernel's own early console maps the panel (`start.s` maps `0x9C000000`; `kebab_early.c` draws early panics), so a kernel that panicked after turning on its MMU would show text. It most likely dies before or at the MMU switch-on.
+  - **Hidden numbers:** DarwinBoot's `kernel va … pa …` / `args … window …` lines are printed at the top, under the green band, so they weren't readable.
+- **Smoke test 8 (firmware 9, hand-off lines moved below the band), from the user's photo:**
+  ```
+  HANDOFF kernel va 0xFFFFFE0006004000 pa 0x200004000 entry 0x20066F488
+  HANDOFF args 0x204E44000 window 0x1FFE00000 end 0x3FFE04000
+  HANDOFF video 0x9C000000 row 4320 1080x2400
+  ```
+  - **The PA is congruent** (32 MiB × 256 + `0x4000`).
+  - **But the 8 GiB − 2 MiB window I chose** (from GFander's status, which used GFander's own loader) only fits in the top RAM bank, so the kernel runs at 8 GiB.
+  - **Why that's suspect:** the fork's `start.s` comment says "all bring-up RAM is below 4GB". DarwinBoot's default window is 256 MiB (`WINDOW_SIZE SIZE_256MB`), and the fork's notes never set `darwinboot-memory-size`. So the fork's kernel most likely ran in a small window at `0xC0004000`.
+- **Smoke test 9:** the same firmware 9, with the existing ADT's `/chosen/darwinboot-memory-size` changed in place to `0x3FE00000` (1 GiB − 2 MiB; boot nonce kept). The window should land at `0xC0004000`–`0xFFE04000`, below 4 GiB. Files: `~/kebab/work/payload/kernel.macho-win1g.adt` and `out/kebab-smoke9.img` (SHA-256 `d1b9b8e3…`). If this boots, revisit how the full 12 GB gets used later (GFander's 8 GiB window came with other loader and kernel pieces).
+- **Smoke test 9 result (user's photo):**
+  ```
+  HANDOFF kernel va 0xFFFFFE0006004000 pa 0xC0004000 entry 0xC06?F488
+  HANDOFF args 0xC4E44000 window 0x3FE00000 end 0xFFE04000
+  ```
+  - **The window landed as intended,** below 4 GiB.
+  - **Unchanged otherwise:** green band, the vertical lines, no kernel text, no USB console, and a reboot after 1–2 min. So neither the PA congruence nor the window location is the cause. The kernel still dies before any output of its own.
+- **Kernel stage probes built (`tools/kebab-stage-probe.py`):**
+  - **What it does:** patches a copy of `prelink.bin` into `out/prelink-probe.bin` (SHA-256 `9ab4f1e7…`; 155 bytes changed; record in `build-records/prelink-probe1.json`).
+  - **Probe code:** lives in the 0xB74-byte zero padding after `__start` (`0xfffffe000665F490`). It uses only `x16`/`x17` and the flags, which the patched code never touches (checked by disassembly).
+  - **Patched sites:**
+    - `__start` (`b _start_first_cpu`) gets band 1.
+    - `msr SCTLR_EL1, x0` at `0xfffffe00066613FC` gets band 2 before it, then the original `msr`+`isb`, then band 3.
+    - The first instruction of `_arm_init` (`0xfffffe0006CE3744`) gets band 4, then its displaced `sub sp, sp, #0xe0`.
+  - **Band layout:** each band is a striped 150-row block written straight to the panel at `0x9C000000`: band 1 rows 1100–1249, band 2 1300–1449, band 3 1500–1649, band 4 1700–1849.
+  - **Image:** `out/kebab-probe1.img` (SHA-256 `8838d756…`): firmware 9 + 1 GiB-window ADT + probed kernel.
+  - **How to read it:**
+    - No band: the kernel never ran.
+    - Band 1 only: it dies before the MMU setup.
+    - Bands 1–2: switching the MMU on fails.
+    - Bands 1–3: it dies between MMU-on and `arm_init`.
+    - Bands 1–4: it reaches C code and dies later.
+- **Probe test 1 result, 2026-12-06 (user's photo): all four bands appear.** The kernel runs its entry, switches its MMU on successfully, and reaches `_arm_init`. HANDOFF showed `pa 0xC0004000`, `window 0x3FE00000`, `entry 0xC065F488`. So DarwinBoot, the window, PA congruence and MMU setup are all fine. The kernel dies after `arm_init` starts, and before `kernel_bootstrap` brings up the USB console. It shows no early-console panic text.
+- **Why nothing was drawn:** `int kebab_console_muted = 1` (`iokit/Kernel/arm/KebabFramebuffer.cpp`, "normal boot logs go to USB; panic still draws"). So `kebab_early_mark()` (called about ten times in `arm_init`: platform init, `arm_vm_init`, `serial_init`, …) and early kernel output never reach the panel. They're recorded for the USB console, which never came up here. The only unmute switch, `kebabfb_noconsole=0`, is read in `kebab_display_start`, far later. A real panic would still have drawn, so the kernel is probably hanging or resetting rather than panicking.
+- **Probe test 2:** `kebab-stage-probe.py --unmute` additionally sets the initial value of `_kebab_console_muted` (`0xfffffe0006D92400`, `__DATA,__data`) to 0. It differs from probe 1 by exactly that one byte. Kernel `out/prelink-probe2.bin` (`205abfcc…`), image `out/kebab-probe2.img` (`69a9820b…`). Expected: "KEBAB EARLY n: …" lines from the top of the panel as `arm_init` progresses.
+- **Probe test 2 result, 2026-12-06 (user's photo): the smoke test passes.** The panel shows a full kernel log: IOKit, BSD init, AMFI, the APFS kext. It ends at `Waiting on <dict>…IOMedia…UUID DADD93F8-DBBF-4B17-A1DF-0F11E64172F7</dict>`, the wait for the root volume, which can't succeed while userdata is still Android's. The reboot after a minute or two is that wait timing out. Smoke tests 5–9 were most likely the same boot, only muted. **The boot chain (Mu firmware → UniXNU menu → DarwinBoot → XNU 8796 16K → prelinked kexts) works up to the root mount.**
+  - **No USB console:** the args had `kebabusb_early=1` but not `kebabusb=1`. `kebab_usb_kdp_start()` calls `kebab_usb_start()`, which returns at once unless `kebabusb` is nonzero (`bsd/dev/kebab_usb.c:2714`). Add `kebabusb=1` to every boot from now on; it isn't one of the 30 pinned `kdf_policy` values.
+  - `KEBAB CPU: requested=1 selected=1 (limit=8)`: only one core without `cpus=8`, which is in the pinned set anyway.
+  - `KEBAB VRM: kebab_vrm_write=0 … touch stays unpowered`, and the PM8150 key registers could not be read: the touch/VRM args (`kebab_touch*`, `kebab_vrm_write=1`) weren't set yet.
+  - `KEBAB SPMI IOKIT` and `KEBAB GENI IOKIT: ADT/backend resource contract rejected`: the ADT **does** carry every property these drivers check (`reg`, `qcom,ee`, `kebab,pon`, `kebab,pmic-keys`, `kebab,rpmh-rsc`, `kebab,rpmh-cmd-db`, `kebab,touch-address`). So the backend side failed: the SPMI arbiter wasn't mapped, its version wasn't recognised, or an RPMh/TLMM block wasn't mapped (`KebabSPMI.cpp:101`, `KebabGeni.cpp:60`). The `KEBAB SPMI:` lines just before would say which; the next USB log will show them. This blocks the volume keys and touch, not booting.
+  - `AMFI: Enabling developer mode since protected data is not available`: expected without Data.
+- **Next step: kernel-side stage probes** (done above; originally planned as follows). In a copy of `prelink.bin`, patch the LC_UNIXTHREAD entry (`b start_first_cpu`) to branch through a small code cave that paints a band at physical `0x9C000000` + offset with the MMU still off. Then add the same just before and just after `msr SCTLR_EL1` (MMU on). `scripts/patch-xnu-entry-probe.py` does this for the 4K baseline kernel with hard-coded VAs; its approach can be ported, but its addresses can't be reused.
+- **Firmware 8:** DarwinBoot repeats the hand-off facts at the bottom (`HANDOFF kernel va/pa/entry`, `HANDOFF args/window/end`, `HANDOFF video`). Image `out/kebab-smoke7.img`, SHA-256 `bd531537…`.
+- **Firmware 6:** DXE heap `0xB0000000` + `0x09900000` (153 MiB, ends exactly at `0xB9900000`). Stock Mu used 69 MiB, which the overlay author found too small for DXE. `PcdUsbLogBufferAddress` stays 0. Saved as `local-changes/kebabpkg-heap-and-usblog.diff` (diff against stock Mu). Image `out/kebab-smoke5.img`, SHA-256 `55b0c8ab…`, with the smoke-4 payload and 10 s menu. Not yet flashed.
+
+### Flashing
+
+1. Flash the boot image and disable verified boot. The fork's 4K notes say vbmeta must be disabled. Flash both slots, using `vbmeta.img` = your backup `backup-kebab-20261206/partitions/vbmeta_b.img` (or `vbmeta_a.img`):
+   ```bash
+   fastboot flash boot_b kebab-boot.img
+   ```
+   ```bash
+   fastboot --disable-verity --disable-verification flash vbmeta_a vbmeta.img
+   ```
+   ```bash
+   fastboot --disable-verity --disable-verification flash vbmeta_b vbmeta.img
+   ```
+   ```bash
+   fastboot flash userdata userdata.sparse.img
+   ```
+   ```bash
+   fastboot --set-active=b
+   ```
+   ```bash
+   fastboot reboot
+   ```
+   The userdata flash took 76 seconds over 22 chunks on GFander's unit. Don't reboot until every `Sending` and `Writing` line says OKAY.
+2. **Capture the log over USB.** Once the kernel is running, it shows up as a USB serial device (CDC-ACM, vendor 1209), so `/dev/cu.usbmodem*` on the Mac. Run exactly one capture program at a time, and save one log file per boot.
+3. **Recover from a hang:**
+   - After a panic, the console accepts `FASTBOOT` and the phone drops to the bootloader (`kebab_pon_write=1`).
+   - Otherwise: hold Power for about 15 seconds, then hold Volume Down and Power to reach fastboot.
+
+### Checkpoints
+
+Read the log in this order. Each line is where the fork got stuck and what fixed it.
+
+| You see | Meaning or fix |
+|---|---|
+| `KEBAB EARLY PANIC: phystokv: illegal PA: 0x0` | Patches 0486 or 0489 are missing (empty L1 entries) |
+| FIPSPOST PASS, AppleImage4/AMFI, `bsd_init`, `vfs_mountroot` | Kernel and drivers OK |
+| `apfs: unable to root from devvp: 2` | Container isn't sized to the partition (Phase 3, step 2) |
+| `load_init_program`, then launchd killed (`adhoc`, `CT policy 0`) | Trust cache or shared-cache staging is missing (Phase 3 step 3, Phase 4 step 6) |
+| `cryptex1 sniff: ignition failed: 8`, `Library not loaded: /usr/lib/libSystem.B.dylib … (no dyld cache)` | Where oianmol stopped (issue #17). SystemOS isn't staged on Preboot, or `kebab_cryptex_media=1 kebab_owner_dsc=1` is missing. oianmol also had to add a `/filesystems/fstab` ADT node, copied from the IPSW's `DeviceTree.d22ap` with only the system, preboot and data-vol entries, before the early-boot `hello`/`preboot` steps would pass. |
+| `attempting to load 2 external trust cache modules` and `43 original CodeDirectory signatures installed` | Shared cache OK |
+| `MKB_INIT: FATAL KEYBAG ERROR: failed to load system bag` | Expected until you've done the one-time setup sequence (5.3) |
+| `KEBAB DATA ROOT: cold restore FAIL (2)` | Preboot nonce/data-root files are missing. Rows 2–7 of the setup sequence (5.3) create them. |
+| `MKB_INIT: System Keybag loaded`, `Early boot complete`, SpringBoard exec | Userland is up |
+| SpringBoard `signal=5` at `FBSDisplayMonitor` | Add the ADT display node |
+| `KEBAB FBS MODE … preferred-scale=0` | Add `display-scale=3` and the one-time MobileGestalt cache reset (`hios-mg-cache-reset`, log entry 2026-12-04 00:58) |
+| Blue Apple logo and progress bar that never finishes; `fairplayd.H2` exits | Prelink the FairPlay closure (Phase 4, step 4) |
+| "Hello" screen | You've matched the fork's Dec 4 state |
+| `early profile rejected 1` | A required key-derivation boot argument is missing |
+| Touch works; screen goes black after the progress bar | Backlight `ready=0`. Press Power (works with 0610–0614). |
+
+### 5.3 One-time setup sequence (empty Preboot to working Data)
+
+Neither the fork nor issue #17 writes this order down. I reconstructed it from the mode checks in the patch code, so it is **unverified on a phone**. Run it once, one boot per row, in order. Save every log.
+
+Rows 1–8 use your base boot arguments (no `kebab_apfs_tool`, no owner flags) plus that row's settings. **Write modes (2, 4, 6, 7, 8, 10, 12, 15) also need `ufsrw=1`, and every other mode needs it off:** `kebab_apfs_probe_prepare` returns EINVAL otherwise (`bsd/kern/kebab_apfs_probe.c`). Base arguments now include `rd=ufsroot0` (Phase 5 boot 0). Rows 9–11 use the full pinned set from Phase 4 step 7 with the profile shown.
+
+| # | Settings for this boot | What it does (patch) | Look for |
+|---|---|---|---|
+| 1 | `kebab_apfs_probe=2` | Writes and checks a proof file on Preboot (0191, 0192) | Preboot proof PASS (oianmol: mode 2, survives reboot) |
+| 2 | `kebab_apfs_probe=4 kebab_nonce_root=1 kebab_qsee_probe=1 kebab_keymaster_version=1 kebab_wrapped_key_probe=1 kebab_qsee_time=1 kebab_qsee_utc=<epoch> ufsrw=1` (all four QSEE switches are needed: see the row 2 result) | Generates the nonce root in the phone's Qualcomm keymaster and stores it, wrapped, on Preboot (0211) | oianmol: keymaster64 4.1, storage-wrapped generate after the time listener |
+| 3 | `kebab_apfs_probe=5 kebab_nonce_root=2` plus row 2's four QSEE switches and a fresh `kebab_qsee_utc` (read mode: `ufsrw` off) | Restores the nonce root (0211) | `NativeAES registered with hardware-root selector 2212` |
+| 4 | `kebab_apfs_probe=6 kebab_cryptex_dirs=1 ufsrw=1` (creates the cryptex mount folders only; see the row 3/4 notes) | Stages and checks the SystemOS image on Preboot (0214). It's a write mode, but the fork copied the file in on the Mac instead (Phase 3, step 3), so this may only verify. | SHA starting `9cd738f3`, mode 0600 |
+| 5 | `kebab_apfs_probe=7 kebab_boot_firmware=1 ufsrw=1` (owner flags, `kebab_cryptex_media`, `kebab_nonce_root` must be off; ends in a deliberate panic) | Provisions the original boot-firmware subtree on Preboot (0236) | `KEBAB OWNER FW: provision … (0)` |
+| 6 | `kebab_apfs_probe=8 kebab_data_root=1` + four QSEE switches + `ufsrw=1` (deliberate panic on success) | Creates the hardware-backed Data root (0237) | `.hios-data-root-v1` written |
+| 7 | `kebab_apfs_probe=9 kebab_data_root=2` + four QSEE switches, `ufsrw` off (deliberate panic on success) | Restores the Data root (0237) | Restore PASS |
+| 8a | `kebab_apfs_probe=15 kebab_data_root=2 kebab_file_keys_test=7` | Creates the C/D class bank (0251) | Panics **on purpose**: `KEBAB DEVICE BAG: C/D owner bag durable` |
+| 8b | `kebab_apfs_probe=16 kebab_data_root=2 kebab_file_keys_test=8` | Cold-checks the class bank (0251) | Panics **on purpose**: `C/D cold restore verified` |
+| 9 | Pinned set, profile `kebab_apfs_tool=2` | Runs Apple's own `newfs_apfs -A -E -W -R d -e -v Data` to add the encrypted Data volume (0255, 0256) | `KEBAB DATA FORMAT: … exactly System/Preboot, no Data` |
+| 10 | Pinned set, profile `kebab_apfs_tool=11` | Restores the 9,624-entry Data template (0269) | Template restore PASS (9624 entries) |
+| 11 | Pinned set, profile `kebab_apfs_tool=12` | Normal boot. The kernel writes `systembag.kb` on first use (0270–0272). | `MKB_INIT: System Keybag loaded`, `DONE MKB_INIT` |
+
+Other profiles you may want: 3 (cold read-only Data mount), 6 and 7 (read-only fsck runs), 10 (refresh Data proofs), and 13 (cold read-only template check).
+
+How the key-test numbers fit together: patch 0251 requires `kebab_apfs_probe` to equal `kebab_file_keys_test + 8`, and any key test needs `kebab_data_root=2`. Tests 2–6 (probe modes 10–14) are file-key, XTS and keybag proofs that may be optional; try 8a without them first. The normal pinned set's `kebab_file_keys_test=9` with `kebab_apfs_probe=17` follows the same rule.
+
+Notes:
+- Rows 2–8 derive keys from your phone's Qualcomm secure hardware, so the outputs are unique to your phone. Don't copy anyone else's files.
+- If a row fails, don't skip ahead. Later rows check that earlier records exist and refuse to run otherwise (the fork's `cold restore FAIL (2)` came from running row 9 before rows 2–8).
+- Background reading: `docs/DATA-PHASE2-QUALIFIED-0351.md`, `docs/KEYBAGD-BOOTSTRAP-0356.md` and `docs/LOCAL-IDENTITY-AND-PROTECTED-DATA-LIFECYCLE-20261031.md`.
+
+---
+
+## Phase 6: Past Setup to the home screen (2–5 days)
+
+The Setup app stops at the Wi-Fi page because there's no Wi-Fi driver.
+
+1. **Look for a "Continue without Wi-Fi" link** on that page first. The fork asked its user to check but never recorded the answer.
+2. **Mark Setup as done in Data,** the way GFander did (`docs/OFFLINE-SETUP-0536.md`). Patch 0410 adds measured, backed-up transactions inside the kernel, and `scripts/tests/offline-setup/make-offline-plan.py` builds the plan. It does three things:
+   - merges `SetupDone=true`, `SetupFinishedAllSteps=true` and `SetupVersion=11` into `com.apple.purplebuddy`;
+   - moves the old MobileGestalt cache aside so the system rebuilds it;
+   - sets four `/chosen` ADT properties to `0/0/1/1` (32-bit little-endian), so the original activation daemon reports a local "Activated" development state. The fork's `make-kebab-adt.py` has an option for this, `--development-activation-profile 20H392`, which needs `--iphone-identity`. Use it rather than editing the ADT by hand.
+
+   Keep `setupMigratorVersion` and the migration state as they are.
+3. **Turn off auto-dim and idle sleep.** The official UniXNU skip-setup tool (`unixnu.com/guide/skip-setup`, option `--no-auto-dim`) sets `SBDisableAutoDim`, `SBDontDimOrLockOnAC` and `SBDisableIdleSleep` in `com.apple.springboard`. Its docs say a board without a working idle timer turns the display off after about 30 seconds, which probably explains the fork's black screens. Add these three keys to the same plan.
+4. Expect SpringBoard to crash when you swipe. Upstream saw this at stage 0536 and fixed it with the layout and edge-gesture work of stages 0541 and 0544. Stage numbers aren't patch numbers, but those fixes come before the 0609 baseline that `csfix-local` builds on, so they should already be in your patch series. If it still crashes, symbolicate it against the original shared cache as `docs/USERLAND-CRASHES-20261031.md` describes.
+
+**Done when:** a cold boot reaches the icon grid with no input, you can open Settings and go back to the home screen, and the screen stays on for 10 minutes.
+
+**Progress 2026-12-07:**
+- **What the fork's Data route actually needs** (read from the source): each Data change is a separate measured plan passed through `/chosen` and applied once before PID 1. The Setup plan uses `/chosen/hios-offline-setup-plan` (packet from `make-offline-plan.py`, ≤128 KiB) and `/chosen/hios-offline-dataark-path`; the kernel runs it from `kern_exec.c` via `kebab_offline_setup_once()`. The MobileGestalt reset and the CA preference have their own plans. `make-offline-plan.py` needs a backup proof JSON (contents + full metadata of fixed files 0, 8, 13, 14: MG cache, `com.apple.purplebuddy.plist`, `/private/var/root/Library/Lockdown/data_ark.plist`, and the System DataArk under `/private/var/containers/Data/System/<UUID>/Library/internal/`). The kernel prints the metadata (`KEBAB OFFLINE PREF/TIMES/OWNER/ACL`) when `kebab_identity_cache_snapshot()` reads a file, but the contents only leave through the framebuffer user client to an on-phone helper. **The repo has no tool that builds the backup proof or puts the plan into the ADT**; those were in the fork's private workbench.
+- **Activation profile first (ADT only, no Data writes by us):** `tools/kebab-adt-activation.py` adds the four `/chosen` values (`certificate-production-status`=0, `effective-production-status-ap`=0, `certificate-security-mode`=1, `effective-security-mode-sep`=1, u32le) before `darwinboot-memory-size`, as `make-kebab-adt.py --development-activation-profile 20H392` would, and checks that removing them gives back the input bytes. Output `~/kebab/work/payload/kernel.macho-activation.adt`, 20,616 bytes, `32e9602b…` (the original `c4cf61f0…` is unchanged). In the kernel only `osfmk/arm64/cpu.c` reads one of them (`effective-production-status-ap`=0 enables coresight debug; harmless here because the ADT has no `coresight-reg`, as the fork's notes say).
+- **Boot `out/kebab-p6act1.img`** (`5e70de5c…`, run 6 + touch + activation ADT, `logs/p6act1.log`), 15:25: boots to Setup as before; `mobileactivationd` (pid 129) runs and writes its own log on the phone. This boot's screen-off/on worked both ways (`DCS51 399 -> 0` and `0 -> 399`, error 0), so run 6's error 95 is intermittent.
+- **Result:** no skip option on the Wi-Fi page. The activation log (captured later) shows why: on this boot `is_devfused_undemoted: false`, `Activation State: Unactivated`. mobileactivationd reads the `/chosen` values through MobileGestalt, whose cache still held the old answers.
+- **Read-only export (no kernel change needed):** the kernel's capture protocol 1 (`bsd/dev/kebab_capture_core.h`) streams source 6 = the fixed file table in `kebab_bootdiag.c` (0 MG cache, 8 purplebuddy, 11 springboard, 13 Lockdown data_ark, 14 System DataArk once mobileactivationd has opened it, 15 `mobileactivationd.log.0`, 16 the DataArk ACL record) in CRC-checked chunks over the USB console, and prints `KEBAB OFFLINE PREF/TIMES/OWNER` metadata while it reads. New host tools:
+  - `tools/kebab-capture.py`: the protocol client. It drops `@F1 …` command files into kebab-console's send-dir and parses the binary `KFB1` replies from its raw log. Request numbers must fit uint32 (a too-big one is answered with ERROR 22, request 0). Tested on source 1 (5,000-byte pattern exact). Captures go to `captures/` (gitignored: device identifiers).
+  - `tools/kebab-offline-proof.py`: builds the fork's backup-proof JSON from one capture run (content + metadata lines + ACL record; refuses if log bytes were dropped). The fork's own `make-offline-plan.py` accepts it.
+  - `tools/kebab-adt-offline-plan.py`: adds `/chosen/hios-offline-setup-plan` and `/chosen/hios-offline-dataark-path` to an ADT (checked by removing them again).
+- **Files on this phone (15:37):** MG cache 7,980 B (uid 501, gid 0, 0644, class 4); purplebuddy 233 B (`setupMigratorVersion` 12, `UserChoseLanguage`, no `SetupDone`); Lockdown data_ark 382 B (root); System DataArk `/private/var/containers/Data/System/2DD7B102-732C-43AD-B6B3-A5B4270C3901/Library/internal/data_ark.plist`, 515 B, uid 501, gid -2, 0666, one 32-byte ACL. Both DataArks are rewritten every boot (`-BootSessionID`, `-LastBootClockTime`), so the capture must be the last step before the apply reboot.
+- **Apply boot `out/kebab-p6apply1.img` (owner-approved, 15:38, booted once):** `captures/apply1/plan-apply.bin`, 2,353 B, `645e15e8…` (13 and 14 byte-identical checkpoints, 0 moved aside, 8 merged with the three keys). Kernel: `KEBAB OFFLINE SETUP: measured transaction result=0`. Then `MobileGestaltHelper` rebuilt the cache, **mobileactivationd logged `should_hactivate: true`, `is_devfused_undemoted: true`, "Hactivation is enabled, short circuiting activation state to Activated", `Activation State: Activated`**, and Setup (purplebuddy) never launched. purplebuddy now reads `SetupDone`/`SetupFinishedAllSteps` true, `SetupVersion` 11, all other keys kept. The originals are on the phone as `*.hios-before-offline-20H392` / `….hios-before-development-20H392`.
+- **Never boot an image with the plan again.** Its old hashes no longer match, and the kernel panics before launchd on a refused plan. `boot_b` was switched back to `out/kebab-p6act1.img` (activation ADT, no plan) right after.
+- **Cold boot `logs/p6home1.log` (15:43, `kebab-p6act1.img`):** no plan, no Setup process, SpringBoard up (13 surfaces), display idle-off with DCS51 dimming working both ways. **Normal boot image is now `out/kebab-p6act1.img`.**
+- **Owner confirmed 15:47: the home screen works** (Power, swipe up), "other than some rendering issues". No SpringBoard crash on swipe (the fork's 0536 SIGABRT is gone; only the usual bluetoothd exit and CommCenter crash). Home-screen animation runs at about 7–13 presented frames/s (copy ~7.5 ms), so CPU drawing at the big cores' minimum clocks is now the limit. The fork listed widget proportions, Control Center centring and red UIKit fallback bars as unfixed at this stage; check whether those are the rendering issues seen here.
+- **Rendering issues (owner photos, 15:50):** solid layers are right (icons, text, home grid, swiping between home pages). Blur materials are wrong: the App Library background and folder platters show as solid black or plain white (entering it flashes black, then white), the Today view shows raw wallpaper in its top part and black below, and the App Library search field is a flat light panel. These are CABackdropLayer/material blurs, which a real iPhone draws on the GPU; CoreAnimation's CPU renderer (`-cf`) doesn't produce them. First thing to try: Settings → Accessibility → Display & Text Size → Reduce Transparency (opaque materials, no backdrop blur), and Motion → Reduce Motion (cross-fades instead of zooms, cheaper on the CPU). Whites also look lavender in every photo; possibly the panel, possibly backboardd's colour matrix, which the framebuffer refuses (`sel 55 in 1/72 … -> 0xe00002c7`, kIOReturnUnsupported). Not yet checked in person.
+- **Reduce Transparency tried (owner, 15:55): changed, not better.** App Library becomes a flat light background; the folder platters disappear into it, the category labels sit on smudged dark pills, and the search field has a dark shadowed edge. So App Library's vibrancy (blend-mode filters on labels and platters) is also wrong in the CPU renderer, not only the backdrop blur. The fork's docs have no notes on materials or vibrancy (only the red UIKit fallback bars, which it fixed). A real fix needs GPU compositing; workarounds only (Dark Mode may hide the black fallbacks, or just avoid App Library and Today view).
+- **Dark Mode (owner, 16:00):** the App Library folder borders become visible; the owner keeps it on. GPU research started (fork status + iOS GPU stack + prior art).
+- **Still open for "done":** open Settings and return; keep the screen on 10 minutes (step 3, the SpringBoard auto-dim keys, not applied; the fork's plan core only allows files 0/8/13/14, so `com.apple.springboard.plist` (file 11, 2,106 B, captured) would need its own plan).
+
+---
+
+## Getting back to Android
+
+1. Get to fastboot (console `FASTBOOT`, or the button combination).
+2. Switch back to slot A and flash your stock vbmeta backup:
+   ```bash
+   fastboot --set-active=a
+   ```
+   ```bash
+   fastboot flash vbmeta_a backup-kebab-20261206/partitions/vbmeta_a.img
+   ```
+3. Boot recovery and **format data**. Userdata is APFS now, so Android can't use it until it's formatted.
+4. If slot A won't boot, reinstall the ROM from recovery. For a hard brick, use the MSM tool from Phase 1.
+
+---
+
+## Time budget
+
+| Phase | First time | Notes |
+|---|---|---|
+| 1. Phone prep | 1 hour | |
+| 2. Mac setup | Half a day | Mostly downloads |
+| 3. Userdata | 1–2 days | Exact sizing and Preboot layout |
+| 4. Boot image | 2–4 days | Firmware choice and boot arguments are the hard part |
+| 5. First boots | 3–7 evenings | Includes the 11-boot setup sequence. The order is reconstructed from code, so expect to debug it. |
+| 6. Past Setup | 2–5 days | |
+| **Total** | **About 2–3 weeks part-time** | Both developers did their iteration with AI coding agents. The repos include `AGENTS.md` and are written for that. Budget a lot more time doing it all by hand. |
+
+## Phase 7: Wi-Fi (QCA6390), started 2026-12-07
+
+**Approach:** transplant the OnePlus 8 HackiOS port's Wi-Fi stack into our kernel, keeping stock 16.7.16 with real AMFI/Sandbox/encrypted Data (see the HackiOS evaluation in the appendix). Donor: [Evsio0n/instantnoodle-xnu](https://github.com/Evsio0n/instantnoodle-xnu) at 7ae24f5 (2026-11-17). Licences: its own code APSL-2.0; Linux ath11k BSD-3-Clause-Clear; FreeBSD LinuxKPI BSD-2-Clause; its MHI host was written from OpenBSD qwx(4)'s description, not Linux GPL code. Read copies of every donor file, the decompiled live DTB (serial/AVB redacted) and the DTBO entries are in `work/wifi-research/` (gitignored).
+
+**Donor stack, hardware to wifid** (lines): `instantnoodle_wifi.c` (748: rails, GCC/GDSC, PHY, link, iATU, BAR) → `hk_wifi.c` (5,156, ~2,200 for PCIe: QRTR, apps-SMMU context, firmware/MAC, PCI lifecycle) → `hk_qmi.c` (1,044) → `hk_lx.c` (681: the ~40-call `lx_os_*` kernel ABI) → `ath11k.o` = Linux 7.0.14 ath11k (unmodified, 20 files, built against FreeBSD 15.1 LinuxKPI headers by `tools/mk-ath11k.sh`) + `wifi/lx/src` (11,218: LinuxKPI runtime + DMA pool, PCI, own MHI host with BHI/BHIe, QRTR over IPCR 20/21, mac80211/cfg80211 replacement with the station, in-kernel WPA2/SAE) → `hk_sta.c` (496) → `hk_net.c` (390: en0) → `hk_apple80211.c` (905: SIOC[GS]A80211 answered in the kernel) → `HKWLAN.cpp` + `MiniIONetworkStack.cpp` (IORegistry stand-ins so wifid uses the ioctl path and configd doesn't wait 5 minutes). HakiOS-only services it leans on: its GIC SPI API, RPMh TCS0/cmd-db/BCM helpers, TLMM helpers, an APFS "small image" firmware loader, loader log/halt.
+
+**8T hardware (live DTB, `work/wifi-research/kebab-live.dts`):**
+- WLAN `qcom,cnss-qca6390@b0000000` (L8521): WLAN_EN = TLMM GPIO20 (output high, 16 mA); MSI only (event rings on MSI 1/2); MHI channels 20/21 = IPCR; `cmd_db_name "smpf2"` + `set-wlaon-pwr-ctrl` (`tcs_cmd` 0x0b2e5510); `use-nv-mac`.
+- Chip supplies: aon + dig `smpa6` 950 mV; io `smpa4` 1.8 V; rfa1 `smpa5` 1.9 V; rfa2 `smpc8` 1.35 V; antenna switch `ldoc5` 1.8 V. **The OnePlus 8 code also votes `smpf2` (pm8009 S2) 950 mV for "dig"; the 8T's DTBO puts BT DIG on S6A instead, so check before copying that vote.**
+- PCIe0 `qcom,pcie@1c00000` (L11175): PARF 0x01c00000, PHY 0x01c06000 (ver 0x44e, 99-entry `phy-sequence`, status 0x814 bit 6), DBI 0x60000000, ELBI 0x60000f20, iATU 0x60001000, config 0x60100000, MEM window 0x60300000; GDSC 0x0016b004; resets PCIE_0_BCR 0x6b000, PHY_BCR 0x6c01c; clocks via GCC vote 0x52008 bits 0–5 (shared with the BT SE6 bit), phy_refgen 0x6f02c, wifi_clkref 0x8c004, TBUs; PCIe rails `ldoa9` 1.2 V and `ldoa5` 0.88 V plus `cx.lvl` ≥ NOM (ARC). PERST# GPIO79, CLKREQ# GPIO80 (`pci_e0`), WAKE# GPIO81 (NORTH tile). MSI: GICD SETSPI 0x17a10040, SPIs 800–831 (edge). IOMMU: apps-SMMU, chip RID 0x100 → SID 0x1c01, IOVA pool 0xa0000000 + 256 MiB.
+- Same as the OnePlus 8: the DTBO has six variants (three 8T, three 8/8 Pro) and none overrides WLAN, PCIe0 or the pins.
+
+**Firmware:** `amss.bin` (3,628,672 B), `m3.bin` (266,684 B), `board-2.bin` (231,980 B) from linux-firmware `ath11k/QCA6390/hw2.0` (the Android `amss20.bin` asserts under ath11k, per the donor); not in our backups (modem/vendor/bluetooth partitions weren't backed up). From our `persist` backup: `/bdwlan.elf` (57,908 B, the board data), `/regdb.bin` (19,348 B), MAC in `/qca6390/wlan_mac.bin`.
+
+**What our kernel already has:** RPMh VRM writes through DRV2 TCS1 (`kebab_rpmh_vrm.c`, allow-list only `ldoa13`/`ldoc1`, no ARC; `kebab_vrm_write` boot arg); SOUTH-tile TLMM writes (`kebab_geni.c`), NORTH tile read-only; GCC vote-register writes for SE6 (`kebab_bluetooth.c`); GDSC writes only in the GPU CC code; apps-SMMU read-only (display owns CB5), SMMUv2 programming only for the GPU SMMU; one SPI enabled by hand (`KebabDisplayIrqCore.h`), no MSI; contiguous DMA helpers; VFS/ADT/raw-FAT firmware readers; the USB console command framework. No PCIe, MHI, ifnet or IO80211/IONetworking kexts (so the donor's IORegistry stand-ins won't collide).
+
+**Firmware fetched 2026-12-07 (owner-approved download):** `work/firmware/qca6390/linux-firmware/` (`amss.bin` `8ab2a064…`, `m3.bin` `1921d25e…`, `board-2.bin` `4aa9f0fe…`, from git.kernel.org linux-firmware `ath11k/QCA6390/hw2.0`) and `work/firmware/qca6390/persist/` (`bdwlan.elf` `4a6d6690…`, 57,908 B; `regdb.bin` `32d4c59b…`), each with a `SHA256SUMS`.
+
+**Milestone 1 code: kernel run 8 = run 7 + compat patch `0011-kebab-wifi-pcie-link.patch`** (`tools/patch-kebab-wifi-pcie.py`, new file `tools/kebab_wifi_pcie.c`; `kernel.macho` `44b0d178…`, `prelink.bin` `110d64eb…`, all prelink checks pass, no warnings in the new code; unmuted `edb22061…`). Console commands: `WIFIPCI?` (read-only: GCC, TLMM north pins, resolved RPMh addresses), `WIFIUP` (supplies → WLAN_EN → GDSC/clocks/resets → PARF → PHY sequence → PERST release → link → iATU → enumerate BAR 0), `WIFIDOWN`, `WIFIF2` (optional smpf2). The RPMh table (`kebab_rpmh_vrm.c`) gains the Wi-Fi rails with fixed names/voltages and addresses resolved from the command DB; sends use TCS1, the `kebab_vrm_write` gate and the one-shot lock exactly like VRMON; no rail is ever turned off.
+
+**Boot `out/kebab-p8wifi1.img` (`06fdea57…`, `logs/p8wifi1.log`), 18:14, `WIFIPCI?`:** command DB resolves `smpa6` 0x40200, `smpa5` 0x40100, `smpc8` 0x40400, `ldoc5` 0x41000, `ldoa9` 0x41d00, `ldoa5` 0x41a00, BCM `SN12` 0x50088; **`smpf2` is not in the 8T's command DB** (the OnePlus 8 port's extra rail doesn't exist here; `WIFIF2` will refuse). PCIe 0 free: GDSCR 0x0022f001 (collapsed, off), vote register bits 0–5 clear, all PCIe 0 branch clocks off; PHY refgen and both PCIe TBU clocks already running (someone else's). Pins: WLAN_EN low (ctl 0x1), PERST# low (0x1), CLKREQ# 0x3, WAKE# input high.
+
+**Milestone 1 DONE 2026-12-07 18:17 (owner-approved run, `WIFIUP` on `kebab-p8wifi1.img`, first try):** all seven RPMh commands acknowledged (`smpa6` 950 mV, `smpa5` 1900, `smpc8` 1350, `ldoc5` 1800, `ldoa9` 1200, `ldoa5` 880, each voltage then enable; BCM `SN12` 0x60004001), WLAN_EN high, GDSC on, clocks and resets, PARF, PHY ready, PERST released, **link up after 15 ms at 5 GT/s x1 (LTSSM 0x11), device `17cb:1101` (QCA6390, class 0xff0000), BAR 0 64-bit 1 MB at 0x60300000**. Afterwards `WIFIPCI?`: GDSCR 0xf822f000 (on), votes 0x3f set, config space still answers (0x110117cb), no panic; the UI kept running.
+
+**Milestone 2 code (2026-12-07):**
+- No fixed low-memory region exists for Wi-Fi: `cnss_wlan_region` is a 28 MiB CMA pool placed at run time below 4 GiB. So the chip gets a stage-1 SMMU context, IOVA 0xa0000000 + 256 MiB (dt `cnss_pci_iommu_group`), as Android and the donor do.
+- **Run 9 = run 8 + `0012-kebab-wifi-smmu-context.patch`** (`tools/kebab_wifi_smmu.c`, `tools/patch-kebab-wifi-smmu.py`): `WIFISMMU?` (read-only: global registers and the match table, no context register read) and `WIFISMMUT` (trial). The first build failed on an undeclared `pmap_find_phys` (declared `extern` as `kebab_ufs.c` does). **Survey on `kebab-p9wifi2a.img` (18:46):** SCR0 0x00270406 (unmatched streams fault, 15-bit streams), 87 SMRs, 74 contexts, 128 pages of 4 KiB before the contexts. Valid SMRs 0–6: stream 0x4a0→ctx 0, 0xc0→1, 0x0→2, 0x20→2, 0x4e0→3, 0xe0→3, 0x820/mask 0x402→**ctx 5 (display)**. First free SMR 7; lowest unreferenced context 4, which the donor never reads on this SoC ("the display's, as it once was"), so the search now starts at 7 (the donor's proven choice).
+- Spec for the first firmware handshake: `work/wifi-research/bhi-spec.md` (ath11k sw_reset sequence, MHI/BHI registers, MSI through the SMMU to the GIC SETSPI page with data 800, BHI of the first 512 KiB; success = BHI STATUS 2 then MHISTATUS READY; the EE only turns SBL after MHI contexts and M0). Reference sources in `work/wifi-research/refsrc/`.
+- **Run 10 = run 9 + `0013-kebab-wifi-bhi-handshake.patch`** (`tools/kebab_wifi_bhi.c`, `tools/patch-kebab-wifi-bhi.py`; `kernel.macho` `de8f8de3…`, `prelink.bin` `3772893c…`, no warnings in the new files): `WIFIBHI` (SMMU context on and kept, image mapped at IOVA 0xa0000000 and the GICD page as a device page, sw_reset, ASPM off, MSI on, GIC INTID 800–831 disabled + edge, BHI doorbell, poll and log every change), context search from 7, config-space accessors. The image comes from `/chosen/hios-wifi-sbl` (first 512 KiB of `amss.bin`, `97471514…`) in `kernel.macho-wifi-sbl.adt` (545,560 B). **`kebab-p10wifi2.img` (`664c025d…`) boots normally with that larger ADT (19:01);** survey picks SMR 7 / context 7.
+
+**Live runs 2026-12-07 (owner-approved: WIFIUP, IOMMU trial, WIFIBHI):**
+- `kebab-p10wifi2.img`, 19:01: `WIFIUP` link up again (15 ms, 5 GT/s, `17cb:1101`). **`WIFISMMUT`: the hypervisor granted SMR 7 → context 7 with our tables** (TCR 0x803519, TCR2 0x38071, CBA2R 0x1), every global and context register read back as written, no faults (FSR 0x400 is the FORMAT field), put back and verified. `WIFIBHI` (first version): BAR 0 read all ones — the endpoint's own COMMAND register had memory space and bus master off (M1 only set the bridge's; Linux does it in `pci_enable_device`/`pci_set_master`). Fixed in 0013. Also found: `WIFISMMU?` while the context was on overwrote the recorded slot/context with the next free ones (would have broken the restore); the survey now keeps its findings local once a pair is chosen, and starts at context 7 (both now in 0012).
+- **Run 11** (0012 and 0013 regenerated with those fixes; `kernel.macho` `6c55c3c4…`, `prelink.bin` `66831c06…`, unmuted `74620a96…`), **`kebab-p11wifi2.img` (`52fa26b7…`, `logs/p11wifi2.log`), 19:15: MILESTONE 2 HANDSHAKE WORKS.** Endpoint COMMAND 0x0 → 0x6; TCSR_SOC_HW_VERSION 0x400a0200 (major 2, QCA6390 hw2.0); sw_reset clean; GIC INTID 800–831 disabled, now edge; MSI cap 0x50 (32-bit) control 0x10a → 0x15b (32 vectors, on), address IOVA 0xa0080040, data 800. MHI: REGLEN 0x100, CFG 0x00800080, BHIOFF 0x100, **BHIEOFF 0x224** (the spec's 0x324 guess was wrong; read from the chip), CTRL/STATUS 0. BHI doorbell with the image at IOVA 0xa0000000: **after 46 ms STATUS 0xa4577221 (2 = success, sequence echoed), MSI pending bit for INTID 800 set (the chip's MSI went through the SMMU to the GIC), then MHISTATUS 0x101 (READY, state READY, no SYSERR) and EXECENV 1 (SBL)**; no SMMU faults throughout; UI unaffected. The DMA path, the MSI path and the chip's boot ROM all work on our kernel.
+- **Run 12 code (milestone 2c, full firmware):** 0013 regenerated with a new console command `WIFIFW` (`WIFIBHI` keeps stopping at the SBL). After BHI and READY it follows Linux `mhi_ready_state_transition` / the donor's `mhi_host_power_up`. It sets up a 64 KiB control block mapped through the SMMU: 128 channel contexts (LOOPBACK 0/1 and IPCR 20/21 typed as ath11k configures them, all DISABLED), event ring 0 (32 elements, MSI vector 1) and ring 1 (256, vector 2, 1 ms moderation), and a 128-element command ring. It writes CCABAP/ECABAP/CRCBAP, CTRL/DATA base 0 and limit 0xffffffff, and MHICFG NER 2. Each event ring gets its credits (WP = last element) and a doorbell. Then it asks for M0 and pulses the device-wake doorbell. It waits for M0 in the SBL plus the SBL's EE event (or 1 s). Next comes BHIe of the whole `amss.bin` (7 vector entries of 512 KiB, the last 0x75e80; table size 112) until TXVECSTATUS reports 2, then the wait for EE AMSS. Every event element is decoded and logged; event doorbells are rung again every 100 ms. The image now comes from `/chosen/hios-wifi-amss` (the whole file) in `kernel.macho-wifi-amss.adt` (3,649,944 B). It is copied to a 3.5 MiB contiguous buffer, and the first 512 KiB of it serves BHI.
+- **Run 12** (`kernel.macho` `e9b7eae2…`, `prelink.bin` `66fe95ce…`, unmuted `b194e142…`, no warnings in the new file), **`kebab-p12wifi3.img` (`5c466334…`, `logs/p12wifi3.log`; payload FAT 1.7 MB free), 19:52: boots normally with the 3.6 MB ADT. `WIFIUP` then `WIFIFW` (19:53): THE QCA6390 RUNS ITS MISSION FIRMWARE, first try.**
+  - IOVAs: image 0xa0000000 (3.5 MiB), control block 0xa0380000, MSI page 0xa0390000.
+  - BHI again took 46 ms, then READY and EE SBL.
+  - MHI: MHICFG 0x02800880 → 0x00020880; CHDBOFF 0x300, ERDBOFF 0x700.
+  - M0 asked for → MHISTATUS 0x201 (M0) at once. Control event ring: #0 state change M0, #1 EE change SBL.
+  - BHIe of all 3,628,672 bytes (7 pieces): TXVECSTATUS 0x8d289a9b (2 = complete, our sequence) after 75 ms.
+  - EXECENV 2 (AMSS) 4 ms later, then event #2 EE change AMSS. The MHI state stays M0.
+  - MSI pending 0x3 (vectors 0/1, INTID 800/801), no SMMU faults, no further events in 3 s, no panic, UI unaffected.
+  - Still missing from milestone 2's "done when": the QRTR/QMI side. The firmware now waits for the host to start the IPCR channels 20/21 and answer QMI (WLFW: host capabilities, memory request, BDF `bdwlan.elf`, `m3.bin`, then FW READY).
+- **Run 13 code (milestone 2d, QRTR):**
+  - Memory the chip writes is now mapped uncached. The control block and a new 320 KiB data block get a second, Normal non-cacheable view (`ml_io_map_unmappable(..., VM_WIMG_WCOMB)`), as the donor's `lx_os_radio_memory()` does. The cached view is cleaned once and never used again, so a cache write-back can't undo what the chip wrote in the same line.
+  - Event elements are recycled: our WP advances, the context is updated and the doorbell rung.
+  - New console command `WIFIQRTR` (after `WIFIFW`). It holds the device-wake doorbell and starts IPCR 20 (out) and 21 (in): the context set ENABLED with a 64-element ring, then START_CHAN (0x12) on the command ring (CRDB 0x70) and the completion on event ring 0. It posts 32 receive buffers of 8 KiB on 21.
+  - It decodes and logs every QRTR packet. It answers the chip's HELLO with ours (node 1, v1 header, 52 bytes on channel 20) and RESUME_TX when a confirm is asked, and lists the NEW_SERVER announcements. If nothing came in 3 s it would broadcast HELLO itself.
+  - Linux master's QCA6390 table has only IPCR 20/21; our contexts for LOOPBACK 0/1 (from the donor) are harmless and stay DISABLED.
+- **Run 13** (`kernel.macho` `778079b5…`, `prelink.bin` `3a07528b…`, unmuted `4b6ee13f…`), **`kebab-p13qrtr.img` (`05c16493…`, `logs/p13qrtr.log`), 21:03–21:04: QRTR WORKS, first try.**
+  - `WIFIFW` with the uncached views: mission mode as in run 12. The data block is at IOVA 0xa0391000; no faults.
+  - `WIFIQRTR` (21:04): START_CHAN for 20 and 21 each completed with code 1 (success) in under 0.5 ms; both contexts read RUNNING (2).
+  - The chip, **QRTR node 7**, said HELLO at once (broadcast). We answered, and it announced **service 69 (0x45, WLFW) version 1 instance 1 at node 7 port 1**.
+  - 2 packets in, 1 out; M0 throughout; no SMMU faults, no panic, UI unaffected.
+  - **Next (2e): the QMI WLFW client** on that port, following ath11k `qmi.c`: indication register, host capabilities, the firmware's memory request and our answer, target capabilities, BDF (`bdwlan.elf`), M3 (`m3.bin`), then wait for FW READY. That reaches milestone 2's "done when".
+- **Run 14 code (milestone 2e, QMI):**
+  - New console command `WIFIQMI` (after `WIFIQRTR`), a hand-written WLFW client in ath11k's order (`ath11k_qmi_event_server_arrive`).
+  - Message layouts come from qwx(4)'s `qmi_elem_info` tables (`refsrc/obsd_sys_dev_ic_qwx.c`, ISC). IDs and constants come from Linux master `ath11k/qmi.h` and `soc/qcom/qmi.h`, read 2026-12-07. QCA6390's `hw_params` come from `refsrc/..._ath11k_core.c`.
+  - QMI over QRTR DATA from our port 0x4000 to WLFW (node 7, port 1): a 7-byte header, then TLVs.
+  - The sequence:
+    1. IND_REGISTER 0x20: fw_ready, client id 0x4b4e454c, request_mem, fw_mem_ready, fw_init_done, cal_done.
+    2. HOST_CAP 0x34: one client; nm_modem 0x1e (CSTATE, internal sleep clock, global reset, PME D3cold); BDF, M3 and M3-cache support; cal_done 0; mem_cfg_mode 0.
+    3. Wait for REQUEST_MEM 0x35. Each segment gets contiguous memory mapped at a size-aligned IOVA, through the new `kebab_wifi_smmu_map_aligned` in 0012. If any segment can't be had, it sends ath11k's empty ("delayed") answer and waits for the smaller re-request. Then RESPOND_MEM 0x36, and wait for FW_MEM_READY 0x37.
+    4. CAP 0x24: chip, board, SoC, firmware version and build are logged. With no board TLV, board id 0xff.
+    5. BDF_DOWNLOAD 0x25: `bdwlan.elf` from persist (57,908 B, ELF type) in 6,144-byte pieces, with file id = board id and total = what is left.
+    6. M3_INFO 0x3c: `m3.bin` (266,684 B) copied to 64 KiB-aligned memory, sent by IOVA.
+    7. Wait for FW_INIT_DONE 0x38.
+  - The donor's notes say its QCA6390 took the modem's `qca6390/bdwlan.elf` (57,932 B) in 10 pieces with board 0xff.
+  - The ADT `kernel.macho-wifi-qmi.adt` (3,974,608 B) adds `/chosen/hios-wifi-bdf` and `/chosen/hios-wifi-m3` to the amss one.
+- **Run 14** (`kernel.macho` `a57c7aa9…`, `prelink.bin` `179643c0…`, unmuted `5127f84b…`), **`kebab-p14qmi.img` (`d18e3f6c…`, `logs/p14qmi.log`), 21:24–21:25: MILESTONE 2 DONE: FW_INIT_DONE, first try.**
+  - `WIFIUP`, `WIFIFW` (mission) and `WIFIQRTR` (WLFW at 7:1) ran as before.
+  - `WIFIQMI`: IND_REGISTER succeeded in 0.9 ms. REQUEST_MEM came at once.
+  - HOST_CAP succeeded.
+  - The firmware asked for 2 segments: 3,522,560 B type 1 (DDR) and 884,736 B type 4 (CAL), no configurations. Both were contiguous on the first try, at IOVA 0xa0400000 and 0xa0800000. RESPOND_MEM succeeded, and FW_MEM_READY came.
+  - CAP: chip id 0x0, family 0xb, no board TLV (0xff used), SoC id 0xffffffff, firmware 0x10121492 built 2021-11-04 11:23, 2 MACs, OTP 0x48001e. This matches the donor's notes for the same linux-firmware build.
+  - `bdwlan.elf` was taken in 10 pieces. M3 at IOVA 0xa08e0000 succeeded.
+  - **FW_INIT_DONE came 16 ms after the first request.** FW_READY didn't come; per the donor's notes it waits for a WLAN mode, which is the driver's job.
+  - The firmware's DATA packets ask for confirmation, and we answer RESUME_TX. No SMMU faults, no panic, UI unaffected.
+  - **The QCA6390 now runs its firmware, configured, on our kernel without a Linux driver.** What remains is the driver itself: milestone 3, ath11k (copy engines, HTC/WMI, the data path), then milestone 4.
+
+**Milestone 3 plan (2026-12-07): ath11k on our kernel, the donor's way.**
+
+How the donor does it (`tools/mk-ath11k.sh`, `wifi/lx/`, `xnu-build.sh`):
+- Linux's `drivers/net/wireless/ath/ath11k` from Linux **7.0.14**, unmodified, plus `ath/spectral_common.h`. Its LinuxKPI 802.11 headers follow mac80211 of Linux 7.0, so the driver has to match. Only 21 of the driver's files are built: core hal qmi ce hw fw htc wmi mac reg peer dp dp_rx dp_tx hal_rx hal_tx dbring p2p pci pcic mhi. Anything they call in the unbuilt files becomes a logging stub returning 0, listed in `out/stubs.txt`.
+- It compiles against FreeBSD **15.1-RELEASE**'s LinuxKPI headers and the kernel headers under them, with the donor's 8 header patches (`wifi/lx/patches`).
+- On top sits the donor's runtime `wifi/lx/src` (APSL-2.0, 11,218 lines): base (locks, work, timers, memory, firmware), bus/PCI, `lx_mhi.c` on its own MHI host `mhi_host.c` (the sequence we proved in runs 12–14), and `lx_80211.c`. That last one replaces mac80211/cfg80211 with a station, scanning and in-kernel WPA2/SAE.
+- Everything is linked into one `ath11k.o` exporting `lx_prepare/start/stop/transmit/suspend/resume`. Below it, it asks the kernel only for ~40 `lx_os_*` calls (`bsd/sys/hk_lx.h`), Linux's QMI helpers (`qmi_*`, in the kernel's `hk_qmi.c` over `hk_qrtr_*`), and a few libc names. The kernel's make links it in through a variable (`HK_OBJECTS`).
+
+What the ~40 kernel calls map to here:
+
+| Donor kernel service | Ours |
+|---|---|
+| memory, threads, locks, sleep/wakeup, time, random, print | XNU as is (`kalloc_data`, `kernel_thread_start`, `lck_mtx`, `assert_wait`, `read_random`, `printf` + USB log) |
+| `lx_os_radio_memory` (contiguous, uncached second view, radio address) | M2's `contiguous()` + `ml_io_map_unmappable(WCOMB)` + `kebab_wifi_smmu_map` (proven on runs 13–14) |
+| `lx_os_map_registers`, PCI config/BAR | `ml_io_map`; `kebab_wifi_pcie_cfg_read/write` (add 8/16-bit widths); BAR 0 at 0x60300000 (M1) |
+| `lx_os_irq_msi`/`attach`/`enable`/`count` (the donor has a GIC SPI API) | MSI to the GICD SETSPI page as in M2. Interrupts are **polled first**: a thread reads GICD ISPENDR25 (INTIDs 800–831) every ~1 ms, clears and dispatches. Real SPI routing is for milestone 5. |
+| `lx_os_firmware` (the donor's APFS image) | ADT `/chosen`: `hios-wifi-amss`, `hios-wifi-m3`, and `board.bin` → `hios-wifi-bdf` (`bdwlan.elf`, as the donor's native-BDF rule; proven on run 14) |
+| `lx_os_radio_address` (persist MAC) | a new ADT property from persist `/qca6390/wlan_mac.bin`; never printed |
+| QRTR/QMI (`hk_qrtr_core.c`, `hk_qrtr_mhi.c`, `hk_qmi.c`, 1,576 lines APSL) | port them as they are, credited. Our hand QMI in `kebab_wifi_bhi.c` stays as a diagnostic. |
+| `lx_os_option` (boot args) | fixed defaults: the boot-args budget is 604/608 bytes |
+| `lx_os_net_*`, `lx_os_station*`, `lx_os_network` | logging stubs now; milestone 4 (`hk_net.c`, `hk_apple80211.c`, `hk_sta.c`, `HKWLAN.cpp`) |
+| `lx_os_rproc_boot` (WCN6750 DSP) | not used (the QCA6390 is on PCIe) |
+
+Steps:
+0. **Room in the boot image (check first).** The payload FAT is 64 MiB with 1.37 MB free (prelink 60.6 MB, ADT 3.97 MB). `ath11k.o` plus glue is likely ~2 MB. `kebab-bootimg.sh` allows a payload region of 0x4300000 (67 MiB), so try a 67 MiB FAT with one boot-only flash (no other change). Fallback: move `amss.bin` out of the ADT, and have the driver read it with our VFS firmware reader once user space is up.
+1. **Fetch and audit (downloads need your OK):**
+   - `linux-7.0.14.tar.xz` from `https://cdn.kernel.org/pub/linux/kernel/v7.x/` (157,262,664 B, 150 MiB; donor's SHA-256 `de9999b7…`).
+   - `src.txz` from `https://download.freebsd.org/releases/amd64/15.1-RELEASE/` (253,039,000 B, 241 MiB; donor's SHA-256 `cf5762da…`).
+   - Both go to the Mac (118 GiB free); sizes were checked with HEAD requests. Each SHA-256 is checked against the donor's pin.
+   - Only `ath11k/`, `spectral_common.h` and the FreeBSD `sys/` subset the script lists are extracted. Every file's licence is checked as the script does (BSD-3-Clause-Clear / ISC; FreeBSD BSD-2-Clause). Nothing goes in git.
+2. **Build `ath11k.o` on the Mac**, with no kernel change and no phone run. Adapt `mk-ath11k.sh` to Apple clang (`-target arm64-apple-ios16`), `ld -r` and `xcrun llvm-nm`, with the donor's `wifi/lx` (commit 7ae24f5). Our kernel headers stand in for `hk_lx.h`/`hk_qmi.h`. **Done when** it links and `stubs.txt` names only unbuilt parts. Record its size, which decides step 0.
+3. **Kernel glue, compat patch 0014:**
+   - `kebab_lx.c` (the table above), the ported QRTR/QMI helpers, the IRQ polling thread, and the files and MAC from the ADT.
+   - The link hook: an object list added to the kernel's final link, like the donor's `HK_OBJECTS`.
+   - Console command `WIFIATH`: after `WIFIUP`, it starts ath11k's PCI probe. It refuses if `WIFIFW` ran this boot, because both claim the chip and the SMMU context.
+   - Check the radio page-table pool (48 × 4 KiB covers 92 MiB of IOVA) against what ath11k allocates, and grow it if needed.
+4. **Runs:**
+   - Expected order: MHI mission (as run 12), QMI FW_INIT_DONE (as run 14), then the new parts: `ath11k_core_qmi_firmware_ready`, CE/HTC connect, WMI ready, WLAN mode, the radio registered with `lx_80211`, and a scan.
+   - **Done when** a scan lists networks on the console. Logs stay out of git; the plan records only counts, channels and signal strength, not network names.
+
+Risks:
+- Image size (step 0).
+- Polled interrupts. ath11k's WMI/HTC timeouts are seconds and polling adds ~1 ms, so this is probably fine.
+- DMA volume and IOVA page tables.
+- Anything the donor's runtime needs beyond `lx_os_*`, which step 2 will show.
+- The radio running warm: watch the phone during scans.
+
+Licences: ath11k BSD-3-Clause-Clear, `spectral_common.h` ISC, FreeBSD LinuxKPI BSD-2-Clause, the donor's `wifi/lx` and `hk_*` APSL-2.0 (headers kept, credited), qwx ISC. All fit our APSL kernel patches.
+
+**Milestone 3 progress (2026-12-07 evening):**
+- **Step 1 DONE (owner-approved download, 21:55).**
+  - `linux-7.0.14.tar.xz` (157,262,664 B) and FreeBSD 15.1 `src.txz` (253,039,000 B) are in `~/kebab/work/ath11k/` on the Mac. Both SHA-256s equal the donor's pins (`de9999b7…`, `cf5762da…`).
+  - Unpacked: `ath11k/` (71 files; 69 BSD-3-Clause-Clear, the rest and `spectral_common.h` ISC, each checked) and the FreeBSD `sys/` subset (66 MB). The donor's 8 header patches applied cleanly.
+  - The donor's `wifi/lx` and `hk_{lx,qmi,sta}.h` are copied to `~/kebab/work/ath11k/donor/`. Nothing is in git.
+- **Step 2 DONE: `tools/kebab-mk-ath11k.sh`.** It is the donor's `mk-ath11k.sh` adapted to the Mac: Apple clang 21 `-target arm64-apple-ios16.5 -mkernel`, `ld -r`, `shasum`, bsdtar, Apple `patch`, `xcrun llvm-nm`.
+  - It builds all 21 driver files and the 8 runtime files with no errors, in 1.5 s.
+  - **`out/ath11k.o`: 874,472 B on disk (`e7814151…`), 611,080 B of code and data, 0 stubs** (every ath11k function the 21 files call is among them).
+  - It exports only `lx_diagnostic/prepare/start/stop/transmit/suspend/resume`.
+  - **It needs from the kernel:** 38 `lx_os_*` calls; 9 QMI names (`qmi_add_lookup`, `qmi_handle_init/release`, `qmi_response_type_v01_ei`, `qmi_send_request`, `qmi_txn_init/cancel`, `hk_qmi_connect`, `hk_qmi_txn_wait_ms`); libc names XNU has (`memcmp memcpy memmove bzero snprintf vsnprintf strcmp strncmp strlen strlcpy`, stack-protector); and its `__DATA,lx_sysinit` section bounds. The list is in `work/wifi-research/ath11k-o-needs.txt`.
+  - **Step 0 answered by the size:** ~0.6 MB of code and data plus glue should fit in the payload's 1.37 MB free (the debug info isn't kept in the kernel). Enlarging the FAT to 67 MiB stays the fallback.
+- **Next: step 3, kernel glue (compat patch 0014),** implementing exactly that list.
+- **Step 3 code: compat patch `0014-kebab-wifi-ath11k-glue.patch`** (`tools/patch-kebab-wifi-ath.py`, new `tools/kebab_lx.c`; 0012 gains `kebab_wifi_smmu_map_pages` and `kebab_wifi_smmu_align`).
+  - `kebab_lx.c` implements the 38 calls:
+    - Radio memory: one contiguous piece if possible, else page by page (wired pages, a WCOMB view built with `pmap_enter`, and the SMMU mapping page by page).
+    - PCI config at widths 1/2/4 (new sub-word accessors in `kebab_wifi_pcie.c`) and BAR 0.
+    - Interrupts: MSI to the GICD SETSPI page as in M2. A `wifi-irq` thread checks ISPENDR25 every 1 ms, clears what it takes, masks the vector and calls its function, which re-enables it, as the runtime expects.
+    - Firmware and MAC from `/chosen` (new `hios-wifi-mac`: 6 bytes from persist `wlan_mac.bin` `Intf0MacAddress`, never printed).
+    - Fixed options: `wifi_lx=2 wifi_scan=1 wifi_dwell=1`.
+    - Network/station calls are logging stubs.
+  - The donor's `hk_qrtr_core.c`, `hk_qrtr_mhi.c`, `hk_qmi.c` and 7 `hk_*.h` are copied unchanged (provenance line added; the cellular `hk_qmux_nas.inc` include dropped). They're serialized by a recursive lock, and datagrams go through a queue to a `wifi-qrtr` thread.
+  - New console command `WIFIATH` (number 82), which runs `lx_start()` on its own thread. It and `WIFIBHI/WIFIFW` refuse each other within one boot.
+  - The link needs no makefile patch: `build-xnu-16k-kebab.sh` already appends `$XNU_EXTRA_LD_ARCHIVES` to `LD_KERNEL_ARCHIVES`, so `rebuild.sh` runs with `XNU_EXTRA_LD_ARCHIVES=~/kebab/work/ath11k/out/ath11k.o`.
+  - The first build failed on an undeclared `pmap_enter` (it's `MACH_KERNEL_PRIVATE`); fixed with an extern, like `pmap_find_phys`.
+- **Run 15** (`kernel.macho` `a4a2f550…` (+733 KB, `_lx_start` from the object, 805 ath11k symbols), `prelink.bin` `bec91cc4…`, unmuted `f2001d3f…`, payload FAT 634,880 B free), **`kebab-p15ath.img` (`ce78d957…`, `logs/p15ath.log`), 22:35: `WIFIUP` then `WIFIATH`: ATH11K RUNS ON OUR KERNEL and gets to QMI.**
+  - The 64 MB pool was contiguous (after a `zone_gc`; PA 0x3f8ef0000) at IOVA 0xa0001000.
+  - ath11k's PCI probe: `qca6390 hw2.0`, 32 MSI vectors at 0xa0000040, data 800, split MHI 3 / CE 10 / DP 18 as in Linux.
+  - ath11k's own sw_reset: ltssm 0x111, mhistatus 0xff04 before reset, as Linux.
+  - `firmware-2.bin` is absent, so fw API 1 is used.
+  - The donor's MHI host: BHI 46 ms, BHIe 124 ms, mission at 130 ms. QRTR came up, and ath11k's QMI registered indications, sent host caps and got the memory request (2 segments, the same as run 14).
+  - **Then the firmware crashed (MHI_CB_EE_RDDM, then SYS_ERROR) right after ath11k's memory answer.** ath11k timed out at 10 s and `lx_start` returned EIO; the polled interrupts had dispatched MHI vectors 5/4/6 times. No SMMU fault, no panic.
+  - **Cause (from the runtime's source):** `lx_dma_alloc` aligns offsets *within* the pool ("aligned as Linux promises … the QCA6390's firmware counts on it"). The pool started at 0xa0001000, one page past our MSI page, so every big segment was misaligned by 4 KiB. Run 14's hand-written answer used size-aligned IOVAs and worked.
+  - **Fix for run 16:** radio memory now starts at an IOVA aligned to its size's power of two (up to 64 MiB): `kebab_wifi_smmu_align()` in 0012, called by `lx_os_radio_memory`. The pool goes to 0xa4000000.
+- **Run 16** (`kernel.macho` `faa78378…`, `prelink.bin` `da57847a…`, unmuted `3c9b1b4c…`), **`kebab-p16ath.img` (`ec8920aa…`, `logs/p16ath.log`), 22:48–22:49: MILESTONE 3 DONE: LINUX'S ATH11K SCANS ON OUR KERNEL, first try after the fix.**
+  - Pool at IOVA 0xa4000000 (64 MB, contiguous). The memory answer was accepted, then FW_MEM_READY.
+  - Target cap matches run 14 (chip 0x0, family 0xb, board 0xff, firmware 0x10121492, 2021-11-04).
+  - ath11k looked for `board-2.bin` (absent) and took `board.bin` (persist `bdwlan.elf`, BDF type ELF, 10 pieces). Then M3, FW_INIT_DONE, firmware start, WLAN config and mode 0 (mission).
+  - CE and DP rings set up; HTC services Control, HTT Data and WMI connected; WMI service ready and service ready ext; `wmi init`.
+  - Regulatory: country US, FCC, 5 rules (2402–2472, 5170–5250, 5250–5330 DFS, 5490–5730 DFS, 5735–5835).
+  - The radio was registered with the persist MAC (never printed; the firmware itself reports only a placeholder).
+  - **The driver was up 237 ms after start ("unified ready").**
+  - The firmware's description: 1 radio, 2 chains (tx/rx 0x3), up to 68 scan channels, HT 0x381b, VHT 0x7391f9b2, HE on 2.4 and 5 GHz.
+  - A 36-channel scan (11 at 2.4 GHz, 25 at 5 GHz; DFS ones passive): **53 access points heard, 13 at 2.4 GHz and 40 at 5 GHz, on channels 1, 2, 6, 7, 36, 40, 48, 64, 100, 120, 132, 140, 149, 153, 157 and 161, at −26 to −90 dBm.** Their names are only in the gitignored log.
+  - Then the 11d scan stopped, the vdev was deleted, the firmware stopped and mode 4 (off) was requested. The mode-off reply didn't come within 5 s (`-60`), as the donor's runtime quiets the copy engines first. The channel went away, ath11k's own reset ran, and the driver was down: **`lx_start()` returned 0 after 15,556 ms.**
+  - The polled interrupts dispatched MHI vectors 4/2/25 times; no SMMU fault, no panic, UI unaffected.
+  - **Next: milestone 4 (iOS sees the network).** `en0` through `lx_os_net_*` (the donor's `hk_net.c`), the station (`hk_sta.c`), the Apple80211 ioctls (`hk_apple80211.c`), the IORegistry stand-ins, and wifid under the real sandbox. Also: the mode-off timeout, real SPI interrupts instead of polling (milestone 5), and a boot that starts the driver without a console command.
+
+**Milestones:**
+1. **Power and PCIe link.** Extend the VRM allow-list (S6A, S4A, S5A, S8C, L5C, L9A, L5A) and add ARC for `cx.lvl`; NORTH-tile TLMM writes for GPIO20/79/80/81 (keep BT_EN GPIO21 low, ≥100 ms between them); GDSC, clocks, BCR resets, PARF, the DTB's PHY sequence, LTSSM. Staged console commands. **Done when** config space reads `17cb:1101`. Never touch a PCIe0 register while its GDSC is off (NoC error → crash dump).
+2. **IOMMU, MSI, DMA, MHI.** **DONE 2026-12-07 (run 14: FW_INIT_DONE).** Our RAM is above 4 GiB and ath11k uses a 32-bit DMA mask for QCA6390, so the chip needs its own SMMU context (SID 0x1c01, stage-1 4K tables, IOVA below 4 GiB) without disturbing the display's CB5 or the UFS bypass domain. Contiguous DMA pool, MSI to GICD SETSPI (poll first, as the donor also does), MHI host, BHI/BHIe for `amss.bin`, mission mode. **Done when** QRTR/QMI reports the firmware ready.
+3. **ath11k.** **DONE 2026-12-07 (run 16: a scan heard 53 access points).** Build ath11k + LinuxKPI + `lx` into our kernel, audit for 4K-page assumptions, deliver firmware. **Done when** a scan prints networks on the console.
+4. **iOS.** en0, Apple80211 ioctls, IORegistry stand-ins, wifid under the real Sandbox/AMFI, MAC from persist. **Done when** Settings lists networks, joins WPA2, gets DHCP, and Safari loads a page.
+5. **Robustness.** Keep system sleep off while Wi-Fi is up at first (the donor's firmware crashes on resume); then sleep, throughput, auto-join.
+
+## Working rules from the projects
+
+- Change one thing per flash, and keep the image hash, boot arguments and full log for every boot.
+- Never send the GPU authentication command (`ZAPAUTH`) twice in one boot.
+- Don't bypass a failing check (keybag, watchdog, code signing) to get further. Both projects found that a bypass hides the next real problem.
+- Watch the phone while it runs. There's no battery or heat management yet.
+- **Owner, 2026-12-07: the phone holds nothing of value; wiping userdata (or re-creating the iOS 16 install) is allowed when a step needs it.** Keep the IMEI/calibration partition backups in `backup-kebab-20261206/` regardless; never write to modem, persist, EFS or other calibration partitions.
+
+---
+
+## Appendix: the iPadOS 17 route and related projects
+
+**If you later want Wi-Fi or GPU drawing:** this iOS 16 route uses GFander's own drivers, and those features aren't coming to it. The other ports on this chip run on upstream [UniXNU](https://github.com/UniXNU/UniXNU) with iPadOS 17.7.11. There, [rui12366B/UniXNU-gts7xlwifi](https://github.com/rui12366B/UniXNU-gts7xlwifi) (Galaxy Tab S7+, same chip, same QCA6390 Wi-Fi chip) reports GPU drawing, Wi-Fi, Bluetooth, audio and battery, all self-reported. Moving the 8T to that route is a new port, not a continuation of this one; [yecw/UniXNU-kebab-4k](https://github.com/yecw/UniXNU-kebab-4k) has started it.
+
+### GPU research (2026-12-07)
+
+**Why the UI looks wrong without a GPU.** backboardd's render server tries Metal, then OpenGL ES, then software (`CA::WindowServer::EAGLServer::renderer()`, per the HakiOS notes below). We run the software path (`-cf`). Third-party notes say that path skips blur effects; iosvm saw black screens where "the backdrop target held only its clear colour" and white bands from material fills with no path (https://github.com/lshan99q/iosvm/pull/5). That matches our App Library and Today view. Reduce Transparency only partly helps (vibrancy is still wrong); Dark Mode looks best.
+
+**Where our fork stands (read-only review of `~/kebab/UniXNU-kebab`):**
+- Hardware bring-up, all in our kernel (76 `a650` symbols, console commands GPUPOWER … GPURENDER in `bsd/dev/kebab_usb.c`): GPU power and clocks, GMU firmware boot and HFI, GPU SMMU, GX power, command processor, ZAP shader authentication and secure-mode exit (via secure-world PAS calls), and one 2D offscreen render of two 32×32 targets (0609). GPU interrupts never ran.
+- **Not reproducible on our boot setup:** GPURENDER needs ZAPAUTH + ZAPEXIT, which need ZAPSTAGE, which needs LOWDMA*. LOWDMA needs an owner manifest with `adt-without-owner-manifest` and `firmware-prefix` components (ours is empty), a `kebab-pas-dma-policy` ADT property, a special low-memory DarwinBoot (loader 83cb2b16…), and four firmware blobs in `/chosen` (`kebab-gmu-firmware`, `kebab-gpu-sqe-firmware`, `kebab-gpu-zap-metadata`, `kebab-gpu-zap-load`) that no repo script generates. Each step may run only once per boot. The fork warns a secure-world call may never return.
+- **Missing entirely:** a kernel GPU user client (NativeAdreno v2 is unreleased, `CONFIG_XNU_NATIVE_ADRENO=n`), any Metal driver (upstream AdrenoMetal targets iOS 17; iOS 16's `_MTLDevice` is 528 bytes vs the 536 it needs), the shader path (AIR → SPIR-V → NIR → ir3), IOSurface import and CoreAnimation hookup. The fork's own early estimate for Metal via Turnip: "person-years". Its later notes say the next candidate is "21H461 + official Adreno650 (alioth/gts)".
+
+**Prior art (web):**
+- **HakiOS** (https://github.com/oosexgang/hakios-xnu-kernel): iOS 16.5 userland on a POCO X5 Pro with an Adreno 642L, the same a6xx generation as our A650. Its kernel exposes Linux msm-DRM ioctls through an IOKit user client, so stock Mesa drivers work. Three paths: CoreAnimation's GLES renderer on Mesa freedreno behind a 3,685-line EAGLContext shim (default); its own Metal driver (PM4 + Mesa ir3, 100–104 fps page swipes); and UniXNU AdrenoMetal + metal2vulkan + Turnip ported to Darwin with an `adrenometal-ios16.patch` (50–57 fps). Repo created 2026-10-22; window server on Metal on the phone by 2026-11-04; five people named. All self-reported; not checked by us.
+- **Upstream UniXNU** (https://unixnu.com/porting/gpu): Metal → AdrenoMetal → metal2vulkan → Turnip → Darwin KMD → Adreno740, for iOS 17 / 27 only; verified on sheng (A740). The Galaxy Tab S7+ port (same SM8250, see above) reports GPU drawing on iPadOS 17.
+- **Scale:** Asahi's Apple-GPU driver took about two years with 2–4 people, including reverse-engineering the GPU (not needed for Adreno, which Mesa already supports).
+- CoreAnimation's GLES renderer lacks shaders for about half of CA's functions, including blur pieces, so GLES gives speed but not correct blurs; the Metal renderer has them all. iOS 16 QuartzCore ships no `default.metallib` (HakiOS used a later system's, a provenance question).
+
+**Routes, cheapest-to-working first (assessment):**
+1. **Switch to the iPadOS 17 route** (upstream UniXNU, like the Tab S7+ and alioth ports): GPU, Wi-Fi, Bluetooth and audio already reported working on this chip. A new port with a new userdata; `yecw/UniXNU-kebab-4k` has started it. Weeks, mostly adapting known-good drivers.
+2. **Stay on iOS 16 and follow HakiOS:** port its msm-DRM-style kernel GPU interface to A650 (reusing our fork's power/GMU/ZAP code, after solving the LOWDMA/ZAP preconditions), build Mesa for Darwin, then either the GLES shim (faster UI, blurs still wrong) or the AdrenoMetal/Turnip path (correct blurs). Months for a hobby project, even with their code.
+3. **Our fork's own NativeAdreno/AdrenoMetal plan on iOS 16:** person-years by its own estimate; not recommended.
+
+**Seen 2026-12-07 (owner's pointer): [atomsprout/vphone-windows](https://github.com/atomsprout/vphone-windows)** (MIT). It runs an iOS 27 virtual iPhone in QEMU TCG on Windows. Its GPU path is paravirtual: Apple's `apple-gfx` guest driver (taken from cloudOS) feeds a host-side Metal-to-Vulkan layer (reims-vgpu, metal2vulkan). On bare-metal SM8250 there is no host side, so it doesn't drop in. At most its Metal-to-Vulkan translator could be a reference if we ever run Mesa/Turnip under route 2. Its README says nothing about Wi-Fi or activation. Only the README was read.
+
+### iPadOS 17 route evaluation (2026-12-07)
+
+Sources: read-only review of `~/kebab/UniXNU` (upstream, f383c9f, 2026-12-04) and `~/kebab/UniXNU-kebab-4k` (yecw, 4e939b8, 2026-12-06) on the Mac, plus the public SM8250 port repos. "Claim" = README prose; "evidence" = committed logs or images.
+
+**Upstream UniXNU:** targets iPadOS 17.7.11 (21H461) with an iPad7,1/J120AP identity; the iPadOS 26/27 profiles need PAC (arm64e), which the SM8250's cores don't have, so 17.7.11 is the ceiling. Upstream warns its maintained drivers are on the 27 profile. Only sheng (SM8550) is officially maintained; every SM8250 device is community. No releases; rolling main with commits most days.
+- **GPU:** the only upstream kernel GPU driver is Adreno740 (SM8550). The Adreno 650 driver everyone uses is a community fork: UniXNU/Adreno740 → xVanTuring/Adreno650 (A6xx support, 2026-10-22) → FFT-infra/Adreno650, with GMU code from the pipa (Xiaomi Pad 6) port; userspace is AdrenoMetal → metal2vulkan → Turnip with local patches. "Official Adreno650" does not exist.
+- **Wi-Fi:** the upstream catalog has only Ath12kWifi (WCN7850 class). QCA6390 needs Linux ath11k, ported by individual devices on top of Ath12kWifi's mac80211/MHI/QMI runtime plus a WifiNet bridge to wifid.
+- **No upstream** audio, battery/charging, CPU frequency, Synaptics/I2C touch, or DSI panel driver for SM8250.
+
+**SM8250 ports (state as of 2026-12-07):**
+| Port | GPU | Wi-Fi | Evidence |
+|---|---|---|---|
+| Galaxy Tab S7+ (rui12366B/UniXNU-gts7xlwifi, last push 2026-11-11) | Metal UI claimed; rotation resets the SoC | Joins WPA2 and loads pages (claim); its own record says only "implemented" | Text log excerpts only, no images |
+| Redmi K40 alioth (FFT-infra/UniXNU-alioth, 2026-11-20) | GPU desktop, widgets blank, SpringBoard loses its Metal device at times | None: QCA6390 resets during firmware load | Logs + one PNG |
+| OnePlus 8 Pro (ye3912, iPadOS 17, 2026-11-12) | Desktop with Metal, slow, backboardd watchdog fires | Not done | Owner confirmation + logs; snapshot, not reproducible |
+| Mi 10 umi, Mi 10 Ultra cas | None | None | Hello screen / no root |
+| **OnePlus 8T: yecw/UniXNU-kebab-4k** | Probe reached CP, then switched off | Planned | Reaches SpringBoard exec; **panel dark, no touch, 1 CPU core, Data in RAM only** |
+
+**What switching would cost:** the iPadOS 17 root image is flashed at the start of userdata, so **our iOS 16 install would be erased**; keeping both needs a manual GPT split and both kernels re-pointed. New one-time setup: 21H461 IPSW, owner key pair and root policies, owner trust cache, a Data seed with skip-setup, A650 and QCA6390 firmware. The 8T iPadOS 17 port is behind our iOS 16 state, and what it lacks (S3908 touch, RPMh touch rails, DCS 51 panel brightness) is exactly what this route already solved. GPU and Wi-Fi would still have to be pulled from tablet forks with known instability.
+
+**Verdict: not worth switching now.** It trades a working home screen for a dark panel, and GPU/Wi-Fi are not ready-made there. Revisit if yecw's 8T port lights the panel and a phone port shows evidenced Wi-Fi.
+
+**Stronger lead found during this check (unverified):** HackiOS (iOS 16.5, a different XNU tree from UniXNU) ports for the **OnePlus 8** (https://github.com/Evsio0n/instantnoodle-xnu, status 2026-11-17) and **OnePlus 8 Pro** (https://github.com/dekefake/hackios-op8pro) claim QCA6390 Wi-Fi with Safari (ath11k on a Linux-compatibility layer) and, on the OnePlus 8, Metal over Turnip system-wide (Wi-Fi firmware crashes on resume). The 8 Pro README has phone photos. The OnePlus 8 is the 8T's closest sibling (same SoC, same Wi-Fi chip, same PMIC family; panel, touch and charger differ). Evaluating that port is the logical next step: either moving the 8T onto it, or bringing its GPU and Wi-Fi pieces into our iOS 16 kernel.
+
+### HackiOS OnePlus 8 evaluation (2026-12-07)
+
+Sources: GitHub API/raw reads of https://github.com/Evsio0n/instantnoodle-xnu (OnePlus 8), https://github.com/dekefake/hackios-op8pro (8 Pro) and https://github.com/oosexgang/hakios-xnu-kernel (branch `main`, the iOS 16 line), plus the owner's blog https://shan.ink/posts/oneplus8-ios-feature-status/. Nothing cloned or run.
+
+**Evidence is weak.** Neither OnePlus repo commits device logs, photos or videos; their 25 images are byte-identical copies of upstream HakiOS's POCO X5 Pro/QEMU shots. Evidence is run IDs, summaries of private logs and owner quotes.
+
+**OnePlus 8 claims ("Daily 2026-11-15", iOS 16.5 20F66, iPhone X identity):** boots from flash with a menu and rollback; 90 Hz through its own MDP driver; touch and keys; Metal over Mesa Turnip for the whole UI (54 fps median, 87 best, ~10% late frames; the owner found the GLES path faster); QCA6390 Wi-Fi via Linux ath11k with WPA2/3, DHCP, Safari, 5 GHz browsing owner-confirmed; Bluetooth controller; even cellular data, SMS and VoLTE. Bugs: the compositor leaks ~2.5 GB in 12 minutes, system sleep is off (Wi-Fi firmware crashes on resume), 87–95 °C heat, no GPS, A2DP silent. Setup is bypassed by hooking SpringBoard; App Store/Apple ID/push blocked. The 8 Pro repo has no userland code (it points at an empty repo).
+
+**How it's built (differs fundamentally from ours):** xnu-8796.121.2 on Apple's BCM2837 config, **4K pages**, no kernelcache and no Apple kexts: own GIC/PSCI, MiniIOSurface/MiniIOMobileFramebuffer/MiniAppleKeyStore, **AMFI and Sandbox stubbed**, own read-only APFS, and `/private/var` as an **unencrypted HFS+** volume on userdata (keychain "protects nothing"). GPU: its own A650 bring-up (`hk_adreno.c`, 4.8k lines, with `kona` branches) and an IOKit user client speaking Linux msm-DRM ioctls (`HKGPU.cpp`, 1.6k lines) for Mesa; GLES via an EAGLContext shim and Metal via a plugin, both injected into backboardd with DYLD_INSERT_LIBRARIES at hard-coded 16.5 shared-cache addresses. Wi-Fi: unmodified Linux ath11k compiled against FreeBSD LinuxKPI plus its own `lx` layer (mac80211 replacement, in-kernel WPA supplicant), its own MHI host, `instantnoodle_wifi.c` for PCIe0 rails/clocks/PHY, and `en0` with Apple80211 ioctls answered in the kernel. Licences: APSL-2.0 + MIT; ath11k BSD-3-Clause-Clear; metal2vulkan GPL/LGPL.
+
+**Reproducibility:** one-person repo (8 commits, 2026-11-04 → 11-17, an unanswered issue); "clean public build not requalified"; Turnip built by hand; the cellular kernel needs objects from the author's private container. Upstream HakiOS has since moved to Darwin 26/27 with no SM8250 files.
+
+**8 vs 8T hardware:** same SoC, Wi-Fi chip, touch bus and pins (SE13, gpio36/37, reset 38, irq 39, l1c/l13a), same bq27541 fuel gauge on SE16. Different: touch chip (8: Samsung S6SY761 at 0x48; 8T: Synaptics S3908 at 0x4B, which our kernel already drives) and panel (8T: amb655x with DSC at 120 Hz behind a Pixelworks Iris 5; closer to the 8 Pro's DSC code). The OnePlus 8's UEFI is itself built from Mu-Silicium's kebabPkg.
+
+**Options for the 8T:**
+1. **Move onto the OnePlus 8 port.** Their reviewer's estimate: home screen in 1–3 weeks, GPU/Wi-Fi parity in another 1–3. Costs: erases userdata (their root and HFS+ `/private/var` go there), gives up real AMFI/Sandbox/data protection and 16.7.16 for 16.5, and builds on an unreproducible one-person fork with a memory leak and no sleep.
+2. **Transplant into our kernel.** Wi-Fi first (the most self-contained): PCIe0 power/PHY from `instantnoodle_wifi.c`, their MHI host, ath11k on LinuxKPI, `en0` + Apple80211; about 1–2 months, with a 16K-page audit of LinuxKPI's DMA/page code. GPU after: their kept-on layer (rings, fences, per-client page tables, recovery) and msm-DRM user client on top of our A650 bring-up, Mesa for Darwin, a Metal or GLES front end retargeted to 20H392 under real AMFI/Sandbox, and a DPU path so frames don't go through the CPU copy; window server on GPU in roughly 1–2 months, Metal for all apps 2–4.
+
+**Assessment:** neither is a quick win. Option 1 gets features fastest but discards this route's whole point (stock 16.7.16 with real security and encrypted Data) and the working install. Option 2 keeps it and is the coherent next big project, Wi-Fi first, with the OnePlus 8 sources as the donor.
+
+### Related kebab and SM8250 work
+
+| Project | Device and route | State (self-reported) |
+|---|---|---|
+| [GFander/UniXNU-kebab](https://github.com/GFander/UniXNU-kebab) | 8T, iOS 16, own drivers | Home screen, touch, offscreen GPU test; inactive since Nov 5 |
+| [yecw/UniXNU-kebab](https://github.com/yecw/UniXNU-kebab) `csfix-local`, [-ios16](https://github.com/yecw/UniXNU-kebab-ios16), [-4k](https://github.com/yecw/UniXNU-kebab-4k), [uefi-kebab](https://github.com/yecw/uefi-kebab) | 8T, iOS 16 and iPadOS 17 | iOS 16: Setup screen, touch, keys (Dec 5). iPadOS 17: early bring-up. |
+| [chizuki67889/UniXNU-kebab](https://github.com/chizuki67889/UniXNU-kebab) | 8T KB2000 12+256, iPadOS 17 | Firmware and menu work; kernel reaches `bsd_init` (Nov). Useful device facts: UART, panel, touch addresses, live-DTB requirement. |
+| oianmol ([issue #17](https://github.com/GFander/UniXNU-kebab/issues/17)) | 8T KB2001, GFander's iOS 16 tree | Storage setup through nonce root; stopped at the shared-cache stage. No public repo found. |
+| [zhangp996/UniXNU-instantnoodlep-ios167](https://github.com/zhangp996/UniXNU-instantnoodlep-ios167) | OnePlus 8 Pro (SM8250), iOS 16.7.16 20H392 | SpringBoard processes run, but no visible desktop yet (Dec 3) |
+| [reAAAq/UniXNU-umi](https://github.com/reAAAq/UniXNU-umi) | Mi 10 (SM8250), iPadOS 17 | Hello screen, UFS, persistent Data, CPU display |
+| [ddwaiwf/unixnu-cas-bringup](https://github.com/ddwaiwf/unixnu-cas-bringup) | Mi 10 Ultra (SM8250) | Full build pipeline write-up with 12 pitfalls |
