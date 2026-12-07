@@ -1,0 +1,177 @@
+--- a/iokit/Kernel/arm/KebabFramebuffer.cpp
++++ b/iokit/Kernel/arm/KebabFramebuffer.cpp
+@@ -86,6 +86,7 @@
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IODeviceMemory.h>
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
+@@ -771,6 +772,113 @@
+     return index < (uint32_t)source_span ? (uint32_t)index : (uint32_t)source_span - 1;
+ }
+ 
++/*
++ * kebab 0008: horizontal source offsets for present(), computed once per
++ * layer. Work-loop owned: vsyncFired and powerChangeAction both run on
++ * fWorkLoop, so present() never runs twice at once.
++ */
++#define KEBAB_FB_XOFF_MAX 4096
++static uint32_t kebab_fb_xoff[KEBAB_FB_XOFF_MAX];
++
++/*
++ * kebab 0008: CPU clocks, read-only, from the SM8250 EPSS frequency domains
++ * (kebab.dts qcom,cpufreq-hw-epss; register layout as Linux qcom-cpufreq-hw
++ * epss_soc_data). Nothing here writes a register.
++ */
++static const uint64_t kebab_cpu_epss_base[3] = { 0x18591000, 0x18592000, 0x18593000 };
++static const char *const kebab_cpu_epss_cpus[3] = { "0-3", "4-6", "7" };
++static IOMemoryMap *kebab_cpu_epss_map[3];
++static volatile uint32_t *kebab_cpu_epss[3];
++static bool kebab_cpu_epss_tried;
++
++static uint32_t
++kebab_cpu_lut_mhz(uint32_t row)
++{
++    return (row >> 30) ? (row & 0xff) * 192 / 10 : 300;
++}
++
++static void
++kebab_cpu_clock_text(char *buf, size_t len)
++{
++    if (!kebab_cpu_epss_tried) {
++        kebab_cpu_epss_tried = true;
++        for (unsigned i = 0; i < 3; i++) {
++            IODeviceMemory *memory = IODeviceMemory::withRange(kebab_cpu_epss_base[i], 0x1000);
++            kebab_cpu_epss_map[i] = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : NULL;
++            if (memory) memory->release();
++            if (kebab_cpu_epss_map[i] == NULL) {
++                IOLog("KEBAB CPU CLOCK: domain %u (cpus %s) not mapped\n", i, kebab_cpu_epss_cpus[i]);
++                continue;
++            }
++            volatile uint32_t *r = (volatile uint32_t *)kebab_cpu_epss_map[i]->getVirtualAddress();
++            kebab_cpu_epss[i] = r;
++            uint32_t rows = 0, top = 0, prev = 0;
++            for (unsigned j = 0; j < 40; j++) {
++                uint32_t mhz = kebab_cpu_lut_mhz(r[(0x100 + 4 * j) / 4]);
++                if (j > 0 && mhz == prev) break;
++                rows = j + 1;
++                prev = mhz;
++                if (mhz > top) top = mhz;
++            }
++            uint32_t state = r[0x20 / 4], perf = r[0x320 / 4];
++            IOLog("KEBAB CPU CLOCK: domain %u (cpus %s) enable 0x%x state 0x%x = %u MHz, "
++                "perf_state %u = %u MHz, LUT %u rows %u..%u MHz; read-only\n",
++                i, kebab_cpu_epss_cpus[i], r[0], state, (state & 0xff) * 192 / 10,
++                perf, perf < 40 ? kebab_cpu_lut_mhz(r[(0x100 + 4 * perf) / 4]) : 0,
++                rows, kebab_cpu_lut_mhz(r[0x100 / 4]), top);
++        }
++    }
++    uint32_t mhz[3] = { 0, 0, 0 }, perf[3] = { 0, 0, 0 };
++    for (unsigned i = 0; i < 3; i++) {
++        if (kebab_cpu_epss[i] != NULL) {
++            mhz[i] = (kebab_cpu_epss[i][0x20 / 4] & 0xff) * 192 / 10;
++            perf[i] = kebab_cpu_epss[i][0x320 / 4];
++        }
++    }
++    snprintf(buf, len, "cpu %u/%u/%u MHz (perf_state %u/%u/%u)",
++        mhz[0], mhz[1], mhz[2], perf[0], perf[1], perf[2]);
++}
++
++/*
++ * kebab 0008: present() cost. A window covers continuous presenting (a gap
++ * over 500 ms starts a new one) and is printed once it spans 2 s.
++ */
++static uint64_t kebab_fb_perf_start, kebab_fb_perf_last, kebab_fb_perf_n;
++static uint64_t kebab_fb_perf_sum, kebab_fb_perf_max, kebab_fb_perf_queued0;
++
++static void
++kebab_fb_perf(uint64_t t0, uint64_t queued)
++{
++    uint64_t now = mach_absolute_time(), gap, window;
++    nanoseconds_to_absolutetime(500000000ULL, &gap);
++    nanoseconds_to_absolutetime(2000000000ULL, &window);
++    if (kebab_fb_perf_n == 0 || now - kebab_fb_perf_last > gap) {
++        kebab_fb_perf_start = t0;
++        kebab_fb_perf_n = kebab_fb_perf_sum = kebab_fb_perf_max = 0;
++        kebab_fb_perf_queued0 = queued;
++    }
++    uint64_t dt = now - t0;
++    kebab_fb_perf_n++;
++    kebab_fb_perf_sum += dt;
++    if (dt > kebab_fb_perf_max) kebab_fb_perf_max = dt;
++    kebab_fb_perf_last = now;
++    if (now - kebab_fb_perf_start < window) return;
++
++    uint64_t span_ns, avg_ns, max_ns;
++    absolutetime_to_nanoseconds(now - kebab_fb_perf_start, &span_ns);
++    absolutetime_to_nanoseconds(kebab_fb_perf_sum / kebab_fb_perf_n, &avg_ns);
++    absolutetime_to_nanoseconds(kebab_fb_perf_max, &max_ns);
++    uint64_t span_ms = span_ns / 1000000ULL;
++    uint64_t rate10 = span_ms ? kebab_fb_perf_n * 10000ULL / span_ms : 0;
++    char cpu[96];
++    kebab_cpu_clock_text(cpu, sizeof(cpu));
++    IOLog("KEBAB FB PERF: %llu ms: %llu presents (%llu.%llu/s), %llu new frames queued, "
++        "copy avg %llu.%02llu ms max %llu.%02llu ms; %s\n",
++        span_ms, kebab_fb_perf_n, rate10 / 10, rate10 % 10, queued - kebab_fb_perf_queued0,
++        avg_ns / 1000000ULL, (avg_ns / 10000ULL) % 100, max_ns / 1000000ULL, (max_ns / 10000ULL) % 100, cpu);
++    kebab_fb_perf_n = 0;
++}
++
+ /* Copy each enabled layer's surface into the panel memory (CPU backend). */
+ void
+ AppleCLCD::present(const uint8_t *rec, uint32_t swapID)
+@@ -781,6 +889,7 @@
+ 
+ 	/* Never overwrite the panic screen with a subsequent queued GUI frame. */
+ 	if (panic_active()) return;
++	uint64_t perf_t0 = mach_absolute_time();
+ 
+ 	for (uint32_t layer = 0; layer < KEBAB_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+@@ -836,7 +945,33 @@
+         if (valid) {
+             kebab_fb_handoff_console(&fConsolePaused, s->pixelFormat, s->planeCount,
+                 left == 0 && top == 0 && right == (int32_t)fWidth && bottom == (int32_t)fHeight);
+-            for (int32_t y = top; y < bottom; y++) {
++            /* kebab 0008: the horizontal mapping once per layer, then one
++             * 32-bit load and one 32-bit volatile store per BGRA pixel. */
++            bool table = right <= KEBAB_FB_XOFF_MAX;
++            if (table) {
++                for (int32_t x = left; x < right; x++) {
++                    kebab_fb_xoff[x] = (sx + kebab_fb_sample(x, fWidth, fLogicalW, dx, w, sw)) * bpe;
++                }
++            }
++            for (int32_t y = top; y < bottom && table; y++) {
++                if (panic_active()) { s->release(); return; }
++                uint32_t iy = sy + kebab_fb_sample(y, fHeight, fLogicalH, dy, h, sh);
++                volatile uint32_t *to = (volatile uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
++                const uint8_t *row = (const uint8_t *)(src + s->offset + (uint64_t)iy * s->bytesPerRow);
++                if (wide) {
++                    for (int32_t x = left; x < right; x++) {
++                        to[x] = kpf_gop_pixel(row + kebab_fb_xoff[x]);
++                    }
++                } else {
++                    for (int32_t x = left; x < right; x++) {
++                        uint32_t v;
++                        memcpy(&v, row + kebab_fb_xoff[x], 4);
++                        to[x] = v;
++                    }
++                }
++                trace.bytes += (uint64_t)(right - left) * 4;
++            }
++            for (int32_t y = top; y < bottom && !table; y++) {
+                 if (panic_active()) { s->release(); return; }
+                 uint32_t iy = sy + kebab_fb_sample(y, fHeight, fLogicalH, dy, h, sh);
+                 volatile uint32_t *to = (volatile uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
+@@ -862,7 +997,9 @@
+ 	for (uint32_t layer = 0; layer < KEBAB_FB_LAYERS; layer++) {
+ 		fLayerSurface[layer] = displayed[layer];
+ 	}
++	uint64_t perf_queued = fTraceQueued;
+ 	IOLockUnlock(fLock);
++	kebab_fb_perf(perf_t0, perf_queued);
+ }
+ 
+ extern "C" void kebab_framebuffer_report(void);

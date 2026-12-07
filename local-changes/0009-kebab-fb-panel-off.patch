@@ -1,0 +1,55 @@
+--- a/iokit/Kernel/arm/KebabFramebuffer.cpp
++++ b/iokit/Kernel/arm/KebabFramebuffer.cpp
+@@ -585,6 +585,44 @@
+         (void *)(uintptr_t)off);
+ }
+ 
++/*
++ * kebab 0009: display off darkens the panel. The panel is self-scan and the
++ * DSI path only sends DCS 51, so off = brightness 0 after the black frame and
++ * on = the kept level. Qualified once by kebab_native_dsi_probe (the DSIPROBE
++ * test) at the first display-on; until it passes, off is a black frame only.
++ * Runs on fWorkLoop (powerChangeAction), in thread context.
++ */
++static bool kebab_fb_dark;
++static uint32_t kebab_fb_dark_saved;
++
++static void
++kebab_fb_panel_power(bool off, bool keep_boot_logo)
++{
++    if (!off && !kebab_dsi_probe_started) {
++        kebab_native_dsi_probe();
++    }
++    if (kebab_dsi_lock == NULL || panic_active()) return;
++    IOLockLock(kebab_dsi_lock);
++    if (off && !kebab_fb_dark && !keep_boot_logo && kebab_brightness_ready) {
++        uint32_t level = kebab_brightness_applied;
++        int error = kebab_native_backlight_apply_locked(0);
++        if (!error) {
++            kebab_fb_dark = true;
++            kebab_fb_dark_saved = level;
++        }
++        IOLog("KEBAB FB PANEL: display off, DCS51 %u -> 0 error %d\n", level, error);
++    } else if (!off && kebab_fb_dark) {
++        int error = 5;
++        for (unsigned attempt = 0; attempt < 3 && error; attempt++) {
++            error = kebab_native_backlight_apply_locked(kebab_fb_dark_saved);
++            if (!error) kebab_brightness_ready = 1;
++        }
++        if (!error) kebab_fb_dark = false;
++        IOLog("KEBAB FB PANEL: display on, DCS51 0 -> %u error %d\n", kebab_fb_dark_saved, error);
++    }
++    IOLockUnlock(kebab_dsi_lock);
++}
++
+ IOReturn
+ AppleCLCD::powerChangeAction(OSObject *owner, void *request, void *, void *, void *)
+ {
+@@ -638,6 +676,7 @@
+         } else fb->blank();
+         fb->fOffApplied = true;
+     }
++    if (!panic_active()) kebab_fb_panel_power(off, keep_boot_logo);
+     IOLog("KEBAB FB: display %s\n", off ? "off" : "on");
+     return kIOReturnSuccess;
+ }
