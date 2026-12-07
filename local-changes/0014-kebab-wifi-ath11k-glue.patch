@@ -1,0 +1,3522 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -667,6 +667,10 @@
+ bsd/dev/kebab_wifi_pcie.c			standard
+ bsd/dev/kebab_wifi_smmu.c			standard
+ bsd/dev/kebab_wifi_bhi.c			standard
++bsd/dev/hk_qmi.c			standard
++bsd/dev/hk_qrtr_core.c			standard
++bsd/dev/hk_qrtr_mhi.c			standard
++bsd/dev/kebab_lx.c			standard
+ bsd/dev/kebab_bt_uart.c			standard
+ bsd/dev/kebab_board.c			standard
+ 
+--- /dev/null
++++ b/bsd/dev/hk_qmi.c
+@@ -0,0 +1,1045 @@
++/* kebab 0014: from Evsio0n/instantnoodle-xnu 7ae24f5 (APSL-2.0), unchanged. */
++/*
++ * QMI: the helpers of sys/hk_qmi.h -- messages coded by tables, a handle on the IPC router,
++ * requests as transactions, indications to handlers.
++ *
++ * The interface is that of Linux's QMI helpers, because the driver that uses it (ath11k's qmi.c)
++ * was written for them and is compiled as it is. The code is not Linux's: it is written from the
++ * interface's meaning and from the public descriptions of the wire format (a 7-byte header, then
++ * type-length-value triples; see below at "the coding").
++ *
++ * Where it deliberately does not behave as Linux's does, each of them for a message that is not
++ * well formed (a message Linux decodes right is decoded the same here):
++ *   - a TLV is taken to be as long as it says: what its element does not use is skipped, and an
++ *     element that needs more than its TLV has is an error. (Linux reads on past the TLV.)
++ *   - a TLV of a type the table does not have is skipped, whatever its type. (Linux refuses the
++ *     message if the type is below 0x10.)
++ *   - a string that would fill its C buffer to the last byte is an error: the buffer is elem_len
++ *     bytes and ends with a zero. (Linux writes the zero one byte past it.)
++ *
++ * The same file is compiled into the kernel and, for its tests, on the machine that builds it
++ * (tools/qmi-test): the few things it needs from an operating system are in the first section.
++ */
++#include <sys/hk_qmi.h>
++#include <sys/hk_qrtr.h>
++
++/* ---- what is needed of the operating system ---------------------------------------------------- */
++
++#ifdef KERNEL
++
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <libkern/libkern.h>
++#include <string.h>
++#include <sys/errno.h>
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/time.h>
++
++static LCK_GRP_DECLARE(qmi_lck_grp, "hk-qmi");
++
++struct os_lock {
++	lck_mtx_t mutex;
++};
++
++static void *
++os_alloc(size_t size)
++{
++	return kalloc_data(size, Z_WAITOK | Z_ZERO);
++}
++
++static void
++os_free(void *memory, size_t size)
++{
++	kfree_data(memory, size);
++}
++
++static void
++os_lock_init(struct os_lock *l)
++{
++	lck_mtx_init(&l->mutex, &qmi_lck_grp, LCK_ATTR_NULL);
++}
++
++static void
++os_lock_destroy(struct os_lock *l)
++{
++	lck_mtx_destroy(&l->mutex, &qmi_lck_grp);
++}
++
++static void
++os_lock(struct os_lock *l)
++{
++	lck_mtx_lock(&l->mutex);
++}
++
++static void
++os_unlock(struct os_lock *l)
++{
++	lck_mtx_unlock(&l->mutex);
++}
++
++static uint64_t
++os_now_ms(void)
++{
++	uint64_t now, ns;
++
++	clock_get_uptime(&now);
++	absolutetime_to_nanoseconds(now, &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
++/* With the lock held: sleep until os_wake(what) or for that long. */
++static void
++os_wait(struct os_lock *l, void *what, uint64_t ms)
++{
++	struct timespec ts = { .tv_sec = (time_t)(ms / 1000), .tv_nsec = (long)(ms % 1000) * NSEC_PER_MSEC };
++
++	msleep(what, &l->mutex, PZERO, "hk-qmi", &ts);
++}
++
++static void
++os_wake(__unused struct os_lock *l, void *what)
++{
++	wakeup(what);
++}
++
++#define os_log(...)     printf(__VA_ARGS__)
++
++#else /* a program on the machine that builds this: the tests */
++
++#include <errno.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++struct os_lock {
++	pthread_mutex_t mutex;
++	pthread_cond_t woken;
++};
++
++static void *
++os_alloc(size_t size)
++{
++	return calloc(1, size ? size : 1);
++}
++
++static void
++os_free(void *memory, size_t size)
++{
++	(void)size;
++	free(memory);
++}
++
++static void
++os_lock_init(struct os_lock *l)
++{
++	pthread_mutex_init(&l->mutex, NULL);
++	pthread_cond_init(&l->woken, NULL);
++}
++
++static void
++os_lock_destroy(struct os_lock *l)
++{
++	pthread_mutex_destroy(&l->mutex);
++	pthread_cond_destroy(&l->woken);
++}
++
++static void
++os_lock(struct os_lock *l)
++{
++	pthread_mutex_lock(&l->mutex);
++}
++
++static void
++os_unlock(struct os_lock *l)
++{
++	pthread_mutex_unlock(&l->mutex);
++}
++
++static uint64_t
++os_now_ms(void)
++{
++	struct timespec ts;
++
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
++}
++
++static void
++os_wait(struct os_lock *l, void *what, uint64_t ms)
++{
++	struct timespec until;
++
++	(void)what;                     /* one condition for all: whoever is woken looks again */
++	clock_gettime(CLOCK_REALTIME, &until);
++	until.tv_sec += (time_t)(ms / 1000);
++	until.tv_nsec += (long)(ms % 1000) * 1000000;
++	if (until.tv_nsec >= 1000000000) {
++		until.tv_sec++;
++		until.tv_nsec -= 1000000000;
++	}
++	pthread_cond_timedwait(&l->woken, &l->mutex, &until);
++}
++
++static void
++os_wake(struct os_lock *l, void *what)
++{
++	(void)what;
++	pthread_cond_broadcast(&l->woken);
++}
++
++#define os_log(...)     fprintf(stderr, __VA_ARGS__)
++
++#endif
++
++/* ---- the coding -------------------------------------------------------------------------------- */
++
++/*
++ * A message: the header, then TLVs -- type (1 byte), length (2), value -- in any order. Numbers
++ * are little-endian. A table describes the C structure a message is coded from or into, top
++ * level element by element; elements of one TLV follow each other and share its type:
++ *
++ *   [QMI_OPT_FLAG]   a byte in C that says whether the TLV is in the message at all
++ *   [QMI_DATA_LEN]   the count of the array that follows. In C it is always a 32-bit number,
++ *                    whatever the element's elem_size says (the tables are made by a tool that
++ *                    writes "uint32_t x_len" for every count, and Linux reads and writes four
++ *                    bytes there); elem_size is its size in the message: 1 byte if it is 1, else 2
++ *   the value        numbers of 1, 2, 4 or 8 bytes; a string (at the top level just its
++ *                    characters: the TLV's length is the string's); a structure, which is its
++ *                    own elements one after the other with nothing in between; or an array of
++ *                    any of these
++ *
++ * Inside a structure there are no TLVs and nothing is optional: a count if the element is a
++ * variable array, a length before a string (1 byte if the string's C buffer is at most 255
++ * bytes, else 2), then the values.
++ */
++#define TLV_HEADER      3
++
++struct writer {
++	uint8_t *at, *end;
++};
++
++struct reader {
++	const uint8_t *at, *end;
++};
++
++static bool
++put(struct writer *w, const void *bytes, size_t count)
++{
++	if ((size_t)(w->end - w->at) < count) {
++		return false;
++	}
++	memcpy(w->at, bytes, count);
++	w->at += count;
++	return true;
++}
++
++static bool
++put_number(struct writer *w, uint64_t value, unsigned size)
++{
++	uint8_t bytes[8];
++
++	for (unsigned i = 0; i < size; i++) {
++		bytes[i] = (uint8_t)(value >> (8 * i));
++	}
++	return put(w, bytes, size);
++}
++
++static bool
++get_number(struct reader *r, uint64_t *value, unsigned size)
++{
++	if ((size_t)(r->end - r->at) < size) {
++		return false;
++	}
++	*value = 0;
++	for (unsigned i = 0; i < size; i++) {
++		*value |= (uint64_t)r->at[i] << (8 * i);
++	}
++	r->at += size;
++	return true;
++}
++
++/* A number of the C structure, of 1, 2, 4 or 8 bytes, as the machine keeps it. */
++static uint64_t
++load(const void *from, unsigned size)
++{
++	uint8_t v8;
++	uint16_t v16;
++	uint32_t v32;
++	uint64_t v64;
++
++	switch (size) {
++	case 1: memcpy(&v8, from, 1); return v8;
++	case 2: memcpy(&v16, from, 2); return v16;
++	case 4: memcpy(&v32, from, 4); return v32;
++	default: memcpy(&v64, from, 8); return v64;
++	}
++}
++
++static void
++store(void *to, uint64_t value, unsigned size)
++{
++	uint8_t v8 = (uint8_t)value;
++	uint16_t v16 = (uint16_t)value;
++	uint32_t v32 = (uint32_t)value;
++
++	switch (size) {
++	case 1: memcpy(to, &v8, 1); break;
++	case 2: memcpy(to, &v16, 2); break;
++	case 4: memcpy(to, &v32, 4); break;
++	default: memcpy(to, &value, 8); break;
++	}
++}
++
++static bool
++is_number(const struct qmi_elem_info *e)
++{
++	return e->data_type >= QMI_UNSIGNED_1_BYTE && e->data_type <= QMI_SIGNED_4_BYTE_ENUM &&
++	       (e->elem_size == 1 || e->elem_size == 2 || e->elem_size == 4 || e->elem_size == 8);
++}
++
++static unsigned
++count_size(const struct qmi_elem_info *count)
++{
++	return count->elem_size == 1 ? 1 : 2;
++}
++
++static int encode_structure(struct writer *w, const struct qmi_elem_info *ei, const uint8_t *structure);
++
++/* `count` entries of one element. */
++static int
++encode_value(struct writer *w, const struct qmi_elem_info *e, const uint8_t *from, uint32_t count, bool top)
++{
++	if (is_number(e)) {
++		for (uint32_t i = 0; i < count; i++) {
++			if (!put_number(w, load(from + (size_t)i * e->elem_size, e->elem_size), e->elem_size)) {
++				return -EMSGSIZE;
++			}
++		}
++		return 0;
++	}
++	if (e->data_type == QMI_STRUCT && e->ei_array != NULL) {
++		for (uint32_t i = 0; i < count; i++) {
++			int error = encode_structure(w, e->ei_array, from + (size_t)i * e->elem_size);
++
++			if (error) {
++				return error;
++			}
++		}
++		return 0;
++	}
++	if (e->data_type == QMI_STRING && count == 1) {
++		size_t length = strnlen((const char *)from, e->elem_len);
++
++		if (length >= e->elem_len) {
++			return -EINVAL;                 /* no zero in the buffer */
++		}
++		if (!top && !put_number(w, length, e->elem_len <= 255 ? 1 : 2)) {
++			return -EMSGSIZE;
++		}
++		return put(w, from, length) ? 0 : -EMSGSIZE;
++	}
++	return -EINVAL;
++}
++
++/*
++ * The count and the entries of the element at *e (a QMI_DATA_LEN first, if the element is a variable
++ * array); leaves *e at the last element used.
++ */
++static int
++encode_counted(struct writer *w, const struct qmi_elem_info **e, const uint8_t *structure, bool top)
++{
++	uint32_t count = 1;
++
++	if ((*e)->data_type == QMI_DATA_LEN) {
++		const struct qmi_elem_info *length = (*e)++;
++
++		count = (uint32_t)load(structure + length->offset, sizeof(uint32_t));
++		if ((*e)->array_type != VAR_LEN_ARRAY || count > (*e)->elem_len || (count_size(length) == 1 && count > 255)) {
++			return -EINVAL;
++		}
++		if (!put_number(w, count, count_size(length))) {
++			return -EMSGSIZE;
++		}
++	} else if ((*e)->array_type == STATIC_ARRAY) {
++		count = (*e)->elem_len;
++	} else if ((*e)->array_type != NO_ARRAY) {
++		return -EINVAL;                         /* a variable array nothing counts */
++	}
++	return encode_value(w, *e, structure + (*e)->offset, count, top);
++}
++
++static int
++encode_structure(struct writer *w, const struct qmi_elem_info *ei, const uint8_t *structure)
++{
++	for (const struct qmi_elem_info *e = ei; e->data_type != QMI_EOTI; e++) {
++		int error = e->data_type == QMI_OPT_FLAG ? -EINVAL : encode_counted(w, &e, structure, false);
++
++		if (error) {
++			return error;
++		}
++	}
++	return 0;
++}
++
++int
++hk_qmi_encode(uint8_t type, uint16_t message, uint16_t transaction, const struct qmi_elem_info *ei, const void *structure,
++    void *buffer, size_t size)
++{
++	struct writer w = { .at = buffer, .end = (uint8_t *)buffer + size };
++	uint8_t *start = buffer, *tlv;
++	const struct qmi_elem_info *e;
++
++	if (size < QMI_HEADER_SIZE) {
++		return -EMSGSIZE;
++	}
++	w.at += QMI_HEADER_SIZE;
++	for (e = structure != NULL ? ei : NULL; e != NULL && e->data_type != QMI_EOTI; e++) {
++		uint8_t tlv_type = e->tlv_type;
++		int error;
++
++		if (e->data_type == QMI_OPT_FLAG) {
++			if (!load((const uint8_t *)structure + e->offset, 1)) {
++				/* not there: on to the next element of another TLV */
++				while (e[1].data_type != QMI_EOTI && e[1].tlv_type == tlv_type) {
++					e++;
++				}
++				continue;
++			}
++			e++;
++			if (e->data_type == QMI_EOTI || e->tlv_type != tlv_type) {
++				return -EINVAL;
++			}
++		}
++		tlv = w.at;
++		if ((size_t)(w.end - w.at) < TLV_HEADER) {
++			return -EMSGSIZE;
++		}
++		w.at += TLV_HEADER;
++		error = encode_counted(&w, &e, structure, true);
++		if (error) {
++			return error;
++		}
++		if (w.at - tlv - TLV_HEADER > 0xffff) {
++			return -EMSGSIZE;
++		}
++		tlv[0] = tlv_type;
++		tlv[1] = (uint8_t)(w.at - tlv - TLV_HEADER);
++		tlv[2] = (uint8_t)((w.at - tlv - TLV_HEADER) >> 8);
++	}
++	if (w.at - start - QMI_HEADER_SIZE > 0xffff) {
++		return -EMSGSIZE;
++	}
++	start[0] = type;
++	start[1] = (uint8_t)transaction;
++	start[2] = (uint8_t)(transaction >> 8);
++	start[3] = (uint8_t)message;
++	start[4] = (uint8_t)(message >> 8);
++	start[5] = (uint8_t)(w.at - start - QMI_HEADER_SIZE);
++	start[6] = (uint8_t)((w.at - start - QMI_HEADER_SIZE) >> 8);
++	return (int)(w.at - start);
++}
++
++static int decode_structure(struct reader *r, const struct qmi_elem_info *ei, uint8_t *structure);
++
++static int
++decode_value(struct reader *r, const struct qmi_elem_info *e, uint8_t *to, uint32_t count, bool top)
++{
++	uint64_t value;
++
++	if (is_number(e)) {
++		for (uint32_t i = 0; i < count; i++) {
++			if (!get_number(r, &value, e->elem_size)) {
++				return -EINVAL;
++			}
++			store(to + (size_t)i * e->elem_size, value, e->elem_size);
++		}
++		return 0;
++	}
++	if (e->data_type == QMI_STRUCT && e->ei_array != NULL) {
++		for (uint32_t i = 0; i < count; i++) {
++			int error = decode_structure(r, e->ei_array, to + (size_t)i * e->elem_size);
++
++			if (error) {
++				return error;
++			}
++		}
++		return 0;
++	}
++	if (e->data_type == QMI_STRING && count == 1) {
++		value = (uint64_t)(r->end - r->at);             /* at the top level: all of the TLV */
++		if (!top && !get_number(r, &value, e->elem_len <= 255 ? 1 : 2)) {
++			return -EINVAL;
++		}
++		if (value >= e->elem_len || value > (uint64_t)(r->end - r->at)) {
++			return -EINVAL;
++		}
++		memcpy(to, r->at, (size_t)value);
++		to[value] = 0;
++		r->at += value;
++		return 0;
++	}
++	return -EINVAL;
++}
++
++static int
++decode_counted(struct reader *r, const struct qmi_elem_info **e, uint8_t *structure, bool top)
++{
++	uint32_t count = 1;
++
++	if ((*e)->data_type == QMI_DATA_LEN) {
++		const struct qmi_elem_info *length = (*e)++;
++		uint64_t value;
++
++		if (!get_number(r, &value, count_size(length))) {
++			return -EINVAL;
++		}
++		if ((*e)->array_type != VAR_LEN_ARRAY || value > (*e)->elem_len) {
++			return -EINVAL;
++		}
++		store(structure + length->offset, value, sizeof(uint32_t));
++		count = (uint32_t)value;
++	} else if ((*e)->array_type == STATIC_ARRAY) {
++		count = (*e)->elem_len;
++	} else if ((*e)->array_type != NO_ARRAY) {
++		return -EINVAL;
++	}
++	return decode_value(r, *e, structure + (*e)->offset, count, top);
++}
++
++static int
++decode_structure(struct reader *r, const struct qmi_elem_info *ei, uint8_t *structure)
++{
++	for (const struct qmi_elem_info *e = ei; e->data_type != QMI_EOTI; e++) {
++		int error = e->data_type == QMI_OPT_FLAG ? -EINVAL : decode_counted(r, &e, structure, false);
++
++		if (error) {
++			return error;
++		}
++	}
++	return 0;
++}
++
++int
++hk_qmi_decode(const void *buffer, size_t length, const struct qmi_elem_info *ei, void *structure)
++{
++	const uint8_t *start = buffer;
++	struct reader r;
++	size_t said;
++
++	if (buffer == NULL || length < QMI_HEADER_SIZE || ei == NULL || structure == NULL) {
++		return -EINVAL;
++	}
++	said = start[5] | (size_t)start[6] << 8;
++	if (said > length - QMI_HEADER_SIZE) {
++		return -EINVAL;
++	}
++	r.at = start + QMI_HEADER_SIZE;
++	r.end = r.at + said;
++	while (r.at < r.end) {
++		const struct qmi_elem_info *e;
++		struct reader value;
++		uint8_t tlv_type;
++		int error;
++
++		if (r.end - r.at < TLV_HEADER) {
++			return -EINVAL;
++		}
++		tlv_type = r.at[0];
++		value.at = r.at + TLV_HEADER;
++		value.end = value.at + (r.at[1] | (size_t)r.at[2] << 8);
++		if (value.end > r.end) {
++			return -EINVAL;
++		}
++		r.at = value.end;
++		for (e = ei; e->data_type != QMI_EOTI && e->tlv_type != tlv_type; e++) {
++		}
++		if (e->data_type == QMI_EOTI) {
++			continue;                       /* nothing we know: a newer firmware's, say */
++		}
++		if (e->data_type == QMI_OPT_FLAG) {
++			store((uint8_t *)structure + e->offset, 1, 1);
++			e++;
++			if (e->data_type == QMI_EOTI || e->tlv_type != tlv_type) {
++				return -EINVAL;
++			}
++		}
++		error = decode_counted(&value, &e, structure, true);
++		if (error) {
++			return error;
++		}
++	}
++	return (int)(QMI_HEADER_SIZE + said);
++}
++
++const struct qmi_elem_info qmi_response_type_v01_ei[] = {
++	{
++		.data_type = QMI_SIGNED_2_BYTE_ENUM, .elem_len = 1, .elem_size = sizeof(uint16_t), .array_type = NO_ARRAY,
++		.tlv_type = QMI_COMMON_TLV_TYPE, .offset = offsetof(struct qmi_response_type_v01, result),
++	},
++	{
++		.data_type = QMI_SIGNED_2_BYTE_ENUM, .elem_len = 1, .elem_size = sizeof(uint16_t), .array_type = NO_ARRAY,
++		.tlv_type = QMI_COMMON_TLV_TYPE, .offset = offsetof(struct qmi_response_type_v01, error),
++	},
++	{ .data_type = QMI_EOTI },
++};
++
++/* ---- handles ----------------------------------------------------------------------------------- */
++
++/* What stands behind a handle (its `sock` points here). */
++struct qmi_state {
++	struct qmi_handle *handle;
++	const struct hk_qrtr_ops *transport;
++	struct hk_qrtr_port *port;
++	struct os_lock lock;                    /* the lists below and the transactions in them */
++	struct qmi_ops ops;
++	const struct qmi_msg_handler *handlers;
++	size_t largest;
++	struct qmi_txn *transactions;
++	uint16_t last_id;
++	struct qmi_service *services;
++	bool connected;
++	uint32_t peer_node, peer_port;
++	/* said in the log once each, so that a firmware that talks a lot cannot fill it */
++	bool said_malformed, said_undecoded, said_unknown;
++};
++
++static const struct hk_qrtr_ops *qmi_transport;
++
++void
++hk_qmi_set_transport(const struct hk_qrtr_ops *ops)
++{
++	qmi_transport = ops;
++}
++
++static struct qmi_state *
++state_of(struct qmi_handle *qmi)
++{
++	return qmi != NULL ? (struct qmi_state *)(void *)qmi->sock : NULL;
++}
++
++/* With the lock held. */
++static struct qmi_txn **
++find_transaction(struct qmi_state *s, const struct qmi_txn *txn, uint16_t id)
++{
++	struct qmi_txn **p;
++
++	for (p = &s->transactions; *p != NULL; p = &(*p)->next) {
++		if (txn != NULL ? *p == txn : (*p)->id == id) {
++			return p;
++		}
++	}
++	return NULL;
++}
++
++/* A message that is not the reply somebody waits for: to its handler, if it has one. */
++static void
++to_handler(struct qmi_state *s, uint8_t type, uint16_t id, uint16_t message, uint32_t node, uint32_t port, const void *data,
++    size_t length)
++{
++	const struct qmi_msg_handler *h;
++	struct sockaddr_qrtr from = { .sq_family = AF_QIPCRTR, .sq_node = node, .sq_port = port };
++	struct qmi_txn txn = { .qmi = s->handle, .id = id };
++	void *decoded;
++	int result;
++
++	for (h = s->handlers; h != NULL && h->fn != NULL; h++) {
++		if (h->type == type && h->msg_id == message) {
++			break;
++		}
++	}
++	if (h == NULL || h->fn == NULL) {
++		if (!s->said_unknown) {
++			s->said_unknown = true;
++			os_log("qmi: a message nobody handles: type %u, id %#x, %zu bytes (said once)\n", type, message, length);
++		}
++		return;
++	}
++	decoded = os_alloc(h->decoded_size);
++	if (decoded == NULL) {
++		return;
++	}
++	result = hk_qmi_decode(data, length, h->ei, decoded);
++	if (result < 0) {
++		if (!s->said_undecoded) {
++			s->said_undecoded = true;
++			os_log("qmi: message %#x (type %u, %zu bytes) cannot be decoded: %d (said once)\n", message, type, length, result);
++		}
++	} else {
++		h->fn(s->handle, &from, &txn, decoded);
++	}
++	os_free(decoded, h->decoded_size);
++}
++
++/* Keep the transaction layout shared with the linked Wi-Fi driver intact.
++ * Only hk_qmi_txn_init_projected can place this private tag in txn->ei. */
++static struct qmi_elem_info projection_tag;
++
++/* The router has a datagram for us. */
++static void
++qmi_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
++{
++	struct qmi_state *s = context;
++	const uint8_t *header = data;
++	struct qmi_txn **found, *txn;
++	uint16_t id, message;
++	uint8_t type;
++
++	if (length < QMI_HEADER_SIZE || length > s->largest + QMI_HEADER_SIZE ||
++	    (size_t)(header[5] | header[6] << 8) > length - QMI_HEADER_SIZE) {
++		if (!s->said_malformed) {
++			s->said_malformed = true;
++			os_log("qmi: a datagram of %zu bytes from %u:%u is no message we take (said once)\n", length, node, port);
++		}
++		return;
++	}
++	type = header[0];
++	id = (uint16_t)(header[1] | header[2] << 8);
++	message = (uint16_t)(header[3] | header[4] << 8);
++	if (type == QMI_RESPONSE) {
++		os_lock(&s->lock);
++		found = find_transaction(s, NULL, id);
++		txn = found != NULL ? *found : NULL;
++		/* A transaction number alone is not an address or a message type. A
++		 * stale response from a previous service must not complete this one. */
++		if (txn != NULL && (!txn->bound || txn->peer_node != node ||
++		    txn->peer_port != port || txn->message != message || txn->done)) {
++			os_unlock(&s->lock);
++			return;
++		}
++		if (txn != NULL && !txn->done && txn->ei != NULL && txn->dest != NULL) {
++			txn->result = txn->validate != NULL ? txn->validate(data, length) : 0;
++			if (txn->result == 0) {
++				if (txn->ei == &projection_tag) {
++					const struct hk_qmi_projection *p = txn->dest;
++					txn->result = p->decode(data, length, p->output);
++				} else {
++					txn->result = hk_qmi_decode(data, length, txn->ei, txn->dest);
++				}
++			}
++			txn->done = true;
++			os_wake(&s->lock, txn);
++			os_unlock(&s->lock);
++			return;
++		}
++		os_unlock(&s->lock);
++		if (txn == NULL) {
++			return;                         /* a reply to nothing: late, after its transaction was given up */
++		}
++	}
++	to_handler(s, type, id, message, node, port, data, length);
++}
++
++/* The router says a server we asked about is there, or is gone. */
++static void
++qmi_server(void *context, bool arrived, uint32_t service, uint32_t version, uint32_t instance, uint32_t node, uint32_t port)
++{
++	struct qmi_state *s = context;
++	struct qmi_service *svc, **p;
++
++	os_lock(&s->lock);
++	for (p = &s->services; *p != NULL; p = &(*p)->next) {
++		if ((*p)->node == node && (*p)->port == port) {
++			break;
++		}
++	}
++	svc = *p;
++	if (!arrived && svc != NULL) {
++		*p = svc->next;
++		if (s->connected && s->peer_node == node && s->peer_port == port) {
++			s->connected = false;
++		}
++		for (struct qmi_txn *txn = s->transactions; txn != NULL; txn = txn->next) {
++			if (!txn->done && txn->bound && txn->peer_node == node && txn->peer_port == port) {
++				txn->result = -ENOTCONN;
++				txn->done = true;
++				os_wake(&s->lock, txn);
++			}
++		}
++	}
++	os_unlock(&s->lock);
++
++	if (arrived && svc == NULL) {
++		svc = os_alloc(sizeof(*svc));
++		if (svc == NULL) {
++			return;
++		}
++		svc->service = service;
++		svc->version = version;
++		svc->instance = instance;
++		svc->node = node;
++		svc->port = port;
++		if (s->ops.new_server != NULL && s->ops.new_server(s->handle, svc) < 0) {
++			os_free(svc, sizeof(*svc));
++			return;
++		}
++		os_lock(&s->lock);
++		svc->next = s->services;
++		s->services = svc;
++		os_unlock(&s->lock);
++	} else if (!arrived && svc != NULL) {
++		if (s->ops.del_server != NULL) {
++			s->ops.del_server(s->handle, svc);
++		}
++		os_free(svc, sizeof(*svc));
++	}
++}
++
++int
++qmi_handle_init_transport(struct qmi_handle *qmi, size_t largest, const struct qmi_ops *ops,
++    const struct qmi_msg_handler *handlers, const struct hk_qrtr_ops *transport)
++{
++	struct qmi_state *s;
++
++	if (qmi == NULL) {
++		return -EINVAL;
++	}
++	qmi->sock = NULL;
++	if (transport == NULL) {
++		return -ENXIO;
++	}
++	s = os_alloc(sizeof(*s));
++	if (s == NULL) {
++		return -ENOMEM;
++	}
++	s->handle = qmi;
++	s->transport = transport;
++	s->largest = largest;
++	s->handlers = handlers;
++	if (ops != NULL) {
++		s->ops = *ops;
++	}
++	os_lock_init(&s->lock);
++	qmi->sock = (struct socket *)(void *)s;         /* before the port: callbacks may come at once */
++	s->port = transport->open(qmi_receive, qmi_server, s);
++	if (s->port == NULL) {
++		qmi->sock = NULL;
++		os_lock_destroy(&s->lock);
++		os_free(s, sizeof(*s));
++		return -ENXIO;
++	}
++	return 0;
++}
++
++int
++qmi_handle_init(struct qmi_handle *qmi, size_t largest, const struct qmi_ops *ops, const struct qmi_msg_handler *handlers)
++{
++	return qmi_handle_init_transport(qmi, largest, ops, handlers, qmi_transport);
++}
++
++/* Nobody may be waiting in qmi_txn_wait() on this handle any more. */
++void
++qmi_handle_release(struct qmi_handle *qmi)
++{
++	struct qmi_state *s = state_of(qmi);
++	struct qmi_service *svc;
++
++	if (s == NULL) {
++		return;
++	}
++	s->transport->close(s->port);                   /* no callback after this */
++	while ((svc = s->services) != NULL) {
++		s->services = svc->next;
++		os_free(svc, sizeof(*svc));
++	}
++	qmi->sock = NULL;
++	os_lock_destroy(&s->lock);
++	os_free(s, sizeof(*s));
++}
++
++int
++qmi_add_lookup(struct qmi_handle *qmi, unsigned int service, unsigned int version, unsigned int instance)
++{
++	struct qmi_state *s = state_of(qmi);
++	int error;
++
++	if (s == NULL) {
++		return -EINVAL;
++	}
++	error = s->transport->lookup(s->port, service, version, instance);
++	return error > 0 ? -error : error;
++}
++
++int
++hk_qmi_connect(struct socket *sock, uint32_t node, uint32_t port)
++{
++	struct qmi_state *s = (struct qmi_state *)(void *)sock;
++
++	if (s == NULL) {
++		return -EINVAL;
++	}
++	os_lock(&s->lock);
++	s->peer_node = node;
++	s->peer_port = port;
++	s->connected = true;
++	os_unlock(&s->lock);
++	return 0;
++}
++
++int
++qmi_txn_init_checked(struct qmi_handle *qmi, struct qmi_txn *txn,
++    const struct qmi_elem_info *ei, void *structure,
++    int (*validate)(const void *data, size_t length))
++{
++	struct qmi_state *s = state_of(qmi);
++	uint16_t id;
++
++	if (s == NULL || txn == NULL) {
++		return -EINVAL;
++	}
++	memset(txn, 0, sizeof(*txn));
++	txn->qmi = qmi;
++	txn->ei = ei;
++	txn->dest = structure;
++	txn->validate = validate;
++	os_lock(&s->lock);
++	/* the next number nobody else has (0 to 65534, round and round) */
++	for (id = (uint16_t)(s->last_id + 1);; id++) {
++		if (id == 0xffff) {
++			id = 0;
++		}
++		if (find_transaction(s, NULL, id) == NULL) {
++			break;
++		}
++		if (id == s->last_id) {
++			os_unlock(&s->lock);
++			return -ENOMEM;                 /* 65535 of them at once */
++		}
++	}
++	s->last_id = id;
++	txn->id = id;
++	txn->next = s->transactions;
++	s->transactions = txn;
++	os_unlock(&s->lock);
++	return id;
++}
++
++int
++qmi_txn_init(struct qmi_handle *qmi, struct qmi_txn *txn, const struct qmi_elem_info *ei, void *structure)
++{
++	return qmi_txn_init_checked(qmi, txn, ei, structure, NULL);
++}
++
++int
++hk_qmi_txn_init_projected(struct qmi_handle *qmi, struct qmi_txn *txn, struct hk_qmi_projection *projection)
++{
++	if (projection == NULL || projection->decode == NULL || projection->output == NULL) {
++		return -EINVAL;
++	}
++	return qmi_txn_init_checked(qmi, txn, &projection_tag, projection, NULL);
++}
++
++int
++qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi_txn *txn, int msg_id, size_t largest,
++    const struct qmi_elem_info *ei, const void *structure)
++{
++	struct qmi_state *s = state_of(qmi);
++	uint32_t node, port;
++	size_t size;
++	void *buffer;
++	int length, error;
++
++	if (s == NULL || txn == NULL || txn->qmi != qmi ||
++	    msg_id < 0 || msg_id > UINT16_MAX || largest > UINT16_MAX) {
++		return -EINVAL;
++	}
++	size = largest + QMI_HEADER_SIZE;
++	buffer = os_alloc(size);
++	if (buffer == NULL) {
++		return -ENOMEM;
++	}
++	length = hk_qmi_encode(QMI_REQUEST, (uint16_t)msg_id, txn->id, ei, structure, buffer, size);
++	if (length < 0) {
++		os_free(buffer, size);
++		return length;
++	}
++	/* Resolve and bind after allocation/encoding, so a service removed while
++	 * those slept cannot leave a stale connected endpoint in this request. */
++	os_lock(&s->lock);
++	if (find_transaction(s, txn, 0) == NULL || txn->done) {
++		error = -EINVAL;
++	} else if (sq == NULL && !s->connected) {
++		error = -ENOTCONN;
++	} else {
++		node = sq != NULL ? sq->sq_node : s->peer_node;
++		port = sq != NULL ? sq->sq_port : s->peer_port;
++		txn->peer_node = node;
++		txn->peer_port = port;
++		txn->message = (uint16_t)msg_id;
++		txn->bound = true;
++		error = 0;
++	}
++	os_unlock(&s->lock);
++	if (error != 0) {
++		os_free(buffer, size);
++		return error;
++	}
++	error = s->transport->send(s->port, node, port, buffer, (size_t)length);
++	os_free(buffer, size);
++	return error > 0 ? -error : error;
++}
++
++void
++qmi_txn_cancel(struct qmi_txn *txn)
++{
++	struct qmi_state *s = state_of(txn->qmi);
++	struct qmi_txn **found;
++
++	if (s == NULL) {
++		return;
++	}
++	os_lock(&s->lock);
++	found = find_transaction(s, txn, 0);
++	if (found != NULL) {
++		*found = txn->next;
++	}
++	os_unlock(&s->lock);
++}
++
++int
++hk_qmi_txn_poll(struct qmi_txn *txn, int *decoded_result)
++{
++	if (!txn || !decoded_result || !txn->qmi) return -EINVAL;
++	struct qmi_state *s = state_of(txn->qmi);
++	if (!s) return -ENOTCONN;
++	os_lock(&s->lock);
++	struct qmi_txn **found = find_transaction(s, txn, 0);
++	int status = 0;
++	if (!found) {
++		status = -ENOENT;
++	} else if (txn->done) {
++		*found = txn->next;
++		*decoded_result = txn->result;
++		status = 1;
++	}
++	os_unlock(&s->lock);
++	return status;
++}
++
++int
++hk_qmi_txn_wait_ms(struct qmi_txn *txn, uint64_t milliseconds)
++{
++	struct qmi_state *s = state_of(txn->qmi);
++	uint64_t now = os_now_ms(), until = now + milliseconds;
++	struct qmi_txn **found;
++	int result;
++
++	if (s == NULL) {
++		return -EINVAL;
++	}
++	os_lock(&s->lock);
++	while (!txn->done && now < until) {
++		os_wait(&s->lock, txn, until - now);
++		now = os_now_ms();
++	}
++	found = find_transaction(s, txn, 0);
++	if (found != NULL) {
++		*found = txn->next;
++	}
++	result = txn->done ? txn->result : -ETIMEDOUT;
++	os_unlock(&s->lock);
++	return result;
++}
+--- /dev/null
++++ b/bsd/dev/hk_qrtr_core.c
+@@ -0,0 +1,383 @@
++/* kebab 0014: from Evsio0n/instantnoodle-xnu 7ae24f5 (APSL-2.0), unchanged. */
++/* Transport-independent QRTR core; calls are serialized by its adapter. */
++#include <sys/hk_qrtr_core.h>
++#include <sys/hk_qrtr_wire.h>
++
++#ifdef KERNEL
++#include <sys/errno.h>
++#include <libkern/libkern.h>
++#else
++#include <errno.h>
++#include <string.h>
++#endif
++
++static void
++core_zero(void *p, size_t n)
++{
++#ifdef KERNEL
++	bzero(p, n);
++#else
++	memset(p, 0, n);
++#endif
++}
++
++static void
++core_copy(void *dst, const void *src, size_t n)
++{
++#ifdef KERNEL
++	bcopy(src, dst, n);
++#else
++	memcpy(dst, src, n);
++#endif
++}
++
++static void
++put32(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)v;
++	p[1] = (uint8_t)(v >> 8);
++	p[2] = (uint8_t)(v >> 16);
++	p[3] = (uint8_t)(v >> 24);
++}
++
++static int
++core_emit(struct hk_qrtr_core *c, uint32_t type, uint32_t from_port,
++	uint32_t to_node, uint32_t to_port, const void *payload, size_t length)
++{
++	uint8_t packet[32 + HK_QRTR_CORE_MAX_PAYLOAD + 3];
++	size_t padded;
++
++	if (c == NULL || c->emit == NULL || payload == NULL || length == 0 ||
++	    length > HK_QRTR_CORE_MAX_PAYLOAD) {
++		return EINVAL;
++	}
++	padded = (length + 3u) & ~(size_t)3u;
++	core_zero(packet, 32 + padded);
++	put32(packet, 1);
++	put32(packet + 4, type);
++	put32(packet + 8, c->local_node);
++	put32(packet + 12, from_port);
++	put32(packet + 16, 0);
++	put32(packet + 20, (uint32_t)length);
++	put32(packet + 24, to_node);
++	put32(packet + 28, to_port);
++	core_copy(packet + 32, payload, length);
++	int error = c->emit(c->emit_context, packet, 32 + padded);
++	if (error == 0) {
++		c->packets_out++;
++	}
++	return error;
++}
++
++static int
++core_emit_control(struct hk_qrtr_core *c, uint32_t command, uint32_t from_port,
++	uint32_t to_node, uint32_t to_port, const uint32_t *words)
++{
++	uint32_t payload[5] = { command, 0, 0, 0, 0 };
++	for (unsigned i = 0; i < 4; i++) {
++		if (words != NULL) {
++			payload[i + 1] = words[i];
++		}
++	}
++	return core_emit(c, command, from_port, to_node,
++	    to_port, payload, sizeof(payload));
++}
++
++static bool
++server_matches(const struct hk_qrtr_core_server *s, uint32_t service,
++	uint32_t instance)
++{
++	return s->there && s->service == service &&
++	    (instance == 0 || s->instance == instance);
++}
++
++static void
++tell(struct hk_qrtr_core *c, uint32_t service, uint32_t instance,
++	uint32_t node, uint32_t port, bool arrived)
++{
++	for (unsigned p = 0; p < HK_QRTR_CORE_MAX_PORTS; p++) {
++		struct hk_qrtr_core_port *q = &c->ports[p];
++		if (q->number == 0 || q->server == NULL) {
++			continue;
++		}
++		for (unsigned l = 0; l < HK_QRTR_CORE_MAX_LOOKUPS; l++) {
++			if (!q->lookups[l].asked || q->lookups[l].fresh ||
++			    q->lookups[l].service != service ||
++			    (q->lookups[l].instance != 0 && q->lookups[l].instance != instance)) {
++				continue;
++			}
++			q->server(q->context, arrived, service, instance & 0xff,
++			    instance >> 8, node, port);
++		}
++	}
++}
++
++static void
++drop_server(struct hk_qrtr_core *c, unsigned i)
++{
++	struct hk_qrtr_core_server *s = &c->servers[i];
++	uint32_t service = s->service, instance = s->instance;
++	uint32_t node = s->node, port = s->port;
++	s->there = false;
++	tell(c, service, instance, node, port, false);
++}
++
++void
++hk_qrtr_core_init(struct hk_qrtr_core *c, uint32_t local_node,
++	hk_qrtr_core_emit_t emit, void *emit_context)
++{
++	core_zero(c, sizeof(*c));
++	c->emit = emit;
++	c->emit_context = emit_context;
++	c->local_node = local_node != 0 ? local_node : HK_QRTR_CORE_NODE_US;
++	c->next_port = HK_QRTR_CORE_FIRST_PORT;
++}
++
++void
++hk_qrtr_core_reset(struct hk_qrtr_core *c)
++{
++	if (c == NULL) {
++		return;
++	}
++	core_zero(c->ports, sizeof(c->ports));
++	core_zero(c->servers, sizeof(c->servers));
++	c->peer_node = 0;
++	c->next_port = HK_QRTR_CORE_FIRST_PORT;
++	c->hello_sent = false;
++	c->packets_in = c->packets_out = 0;
++}
++
++void
++hk_qrtr_core_link_down(struct hk_qrtr_core *c)
++{
++	if (c == NULL) {
++		return;
++	}
++	/* QMI keeps the handle and its local port across an MHI reset.  Tell it
++	 * about every service it had observed before dropping the peer table. */
++	for (unsigned i = 0; i < HK_QRTR_CORE_MAX_SERVERS; i++) {
++		if (c->servers[i].there) {
++			drop_server(c, i);
++		}
++	}
++	core_zero(c->servers, sizeof(c->servers));
++	c->peer_node = 0;
++	c->hello_sent = false;
++	for (unsigned p = 0; p < HK_QRTR_CORE_MAX_PORTS; p++) {
++		struct hk_qrtr_core_port *q = &c->ports[p];
++		if (q->number == 0) {
++			continue;
++		}
++		for (unsigned l = 0; l < HK_QRTR_CORE_MAX_LOOKUPS; l++) {
++			if (q->lookups[l].asked) {
++				q->lookups[l].fresh = true;
++			}
++		}
++	}
++}
++
++struct hk_qrtr_core_port *
++hk_qrtr_core_open(struct hk_qrtr_core *c, hk_qrtr_receive_t receive,
++	hk_qrtr_server_t server, void *context)
++{
++	if (c == NULL) {
++		return NULL;
++	}
++	for (unsigned i = 0; i < HK_QRTR_CORE_MAX_PORTS; i++) {
++		struct hk_qrtr_core_port *p = &c->ports[i];
++		if (p->number == 0) {
++			core_zero(p, sizeof(*p));
++			p->number = c->next_port++;
++			if (c->next_port == 0) {
++				c->next_port = HK_QRTR_CORE_FIRST_PORT;
++			}
++			p->receive = receive;
++			p->server = server;
++			p->context = context;
++			return p;
++		}
++	}
++	return NULL;
++}
++
++int
++hk_qrtr_core_send(struct hk_qrtr_core *c, struct hk_qrtr_core_port *p,
++	uint32_t node, uint32_t to_port, const void *data, size_t length)
++{
++	if (c == NULL || p == NULL || p->number == 0 || data == NULL ||
++	    length == 0 || length > HK_QRTR_CORE_MAX_PAYLOAD) {
++		return EINVAL;
++	}
++	return core_emit(c, HK_QRTR_WIRE_DATA, p->number, node, to_port, data, length);
++}
++
++int
++hk_qrtr_core_lookup(struct hk_qrtr_core *c, struct hk_qrtr_core_port *p,
++	uint32_t service, uint32_t version, uint32_t instance)
++{
++	if (c == NULL || p == NULL || p->number == 0) {
++		return EINVAL;
++	}
++	for (unsigned i = 0; i < HK_QRTR_CORE_MAX_LOOKUPS; i++) {
++		if (!p->lookups[i].asked) {
++			p->lookups[i].service = service;
++			p->lookups[i].instance = instance != 0 ? (version & 0xffu) | (instance << 8) : 0;
++			p->lookups[i].asked = true;
++			p->lookups[i].fresh = true;
++			return 0;
++		}
++	}
++	return ENOSPC;
++}
++
++void
++hk_qrtr_core_close(struct hk_qrtr_core *c, struct hk_qrtr_core_port *p)
++{
++	uint32_t words[4];
++	uint32_t number;
++	if (c == NULL || p == NULL || p->number == 0) {
++		return;
++	}
++	number = p->number;
++	words[0] = c->local_node;
++	words[1] = number;
++	words[2] = words[3] = 0;
++	p->number = 0;
++	if (c->peer_node != 0) {
++		(void)core_emit_control(c, HK_QRTR_WIRE_DEL_CLIENT, number,
++		    c->peer_node, HK_QRTR_WIRE_PORT_CONTROL, words);
++	}
++}
++
++void
++hk_qrtr_core_fresh(struct hk_qrtr_core *c)
++{
++	if (c == NULL) {
++		return;
++	}
++	for (unsigned p = 0; p < HK_QRTR_CORE_MAX_PORTS; p++) {
++		struct hk_qrtr_core_port *q = &c->ports[p];
++		if (q->number == 0 || q->server == NULL) {
++			continue;
++		}
++		for (unsigned l = 0; l < HK_QRTR_CORE_MAX_LOOKUPS; l++) {
++			if (!q->lookups[l].asked || !q->lookups[l].fresh) {
++				continue;
++			}
++			q->lookups[l].fresh = false;
++			for (unsigned i = 0; i < HK_QRTR_CORE_MAX_SERVERS; i++) {
++				struct hk_qrtr_core_server *s = &c->servers[i];
++				if (server_matches(s, q->lookups[l].service, q->lookups[l].instance)) {
++					q->server(q->context, true, s->service, s->instance & 0xff,
++					    s->instance >> 8, s->node, s->port);
++				}
++			}
++		}
++	}
++}
++
++static void
++handle_control(struct hk_qrtr_core *c, const struct hk_qrtr_wire_datagram *d,
++	const struct hk_qrtr_wire_control *ctl)
++{
++	if (ctl->command == HK_QRTR_WIRE_HELLO) {
++		c->peer_node = d->from_node;
++		if (!c->hello_sent) {
++			if (core_emit_control(c, HK_QRTR_WIRE_HELLO, HK_QRTR_WIRE_PORT_CONTROL,
++			    d->from_node, HK_QRTR_WIRE_PORT_CONTROL, NULL) == 0) {
++				c->hello_sent = true;
++			}
++		}
++		return;
++	}
++	if (ctl->command == HK_QRTR_WIRE_NEW_SERVER) {
++		int free_slot = -1;
++		for (unsigned i = 0; i < HK_QRTR_CORE_MAX_SERVERS; i++) {
++			struct hk_qrtr_core_server *s = &c->servers[i];
++			if (s->there && s->node == ctl->words[2] && s->port == ctl->words[3]) {
++				/* Re-announcements are idempotent. */
++				if (s->service == ctl->words[0] && s->instance == ctl->words[1]) {
++					return;
++				}
++				drop_server(c, i);
++			}
++			if (!s->there && free_slot < 0) {
++				free_slot = (int)i;
++			}
++		}
++		if (free_slot >= 0) {
++			struct hk_qrtr_core_server *s = &c->servers[free_slot];
++			s->there = true;
++			s->service = ctl->words[0];
++			s->instance = ctl->words[1];
++			s->node = ctl->words[2];
++			s->port = ctl->words[3];
++			tell(c, s->service, s->instance, s->node, s->port, true);
++		}
++		return;
++	}
++	if (ctl->command == HK_QRTR_WIRE_DEL_SERVER) {
++		for (unsigned i = 0; i < HK_QRTR_CORE_MAX_SERVERS; i++) {
++			struct hk_qrtr_core_server *s = &c->servers[i];
++			if (s->there && s->node == ctl->words[2] && s->port == ctl->words[3]) {
++				drop_server(c, i);
++			}
++		}
++		return;
++	}
++	if (ctl->command == HK_QRTR_WIRE_BYE) {
++		for (unsigned i = 0; i < HK_QRTR_CORE_MAX_SERVERS; i++) {
++			if (c->servers[i].there && c->servers[i].node == d->from_node) {
++				drop_server(c, i);
++			}
++		}
++	}
++}
++
++int
++hk_qrtr_core_input(struct hk_qrtr_core *c, const void *packet, size_t length)
++{
++	struct hk_qrtr_wire_datagram d;
++	if (c == NULL || hk_qrtr_wire_decode(packet, length, HK_QRTR_CORE_MAX_PAYLOAD, &d) != 0) {
++		return EINVAL;
++	}
++	c->packets_in++;
++	if (c->peer_node == 0) {
++		c->peer_node = d.from_node;
++	}
++	if (d.confirm) {
++		uint32_t words[4] = { d.to_node, d.to_port, 0, 0 };
++		(void)core_emit_control(c, HK_QRTR_WIRE_RESUME_TX, d.to_port,
++		    d.from_node, d.from_port, words);
++	}
++	if (d.to_port == HK_QRTR_WIRE_PORT_CONTROL) {
++		struct hk_qrtr_wire_control ctl;
++		if (hk_qrtr_wire_control_decode(&d, &ctl) != 0) {
++			return EPROTO;
++		}
++		handle_control(c, &d, &ctl);
++		return 0;
++	}
++	if (d.type == HK_QRTR_WIRE_DATA) {
++		for (unsigned i = 0; i < HK_QRTR_CORE_MAX_PORTS; i++) {
++			struct hk_qrtr_core_port *p = &c->ports[i];
++			if (p->number == d.to_port && p->receive != NULL) {
++				p->receive(p->context, d.from_node, d.from_port, d.payload, d.payload_length);
++				break;
++			}
++		}
++	}
++	return 0;
++}
++
++unsigned
++hk_qrtr_core_live_services(const struct hk_qrtr_core *c)
++{
++	unsigned n = 0;
++	if (c != NULL) {
++		for (unsigned i = 0; i < HK_QRTR_CORE_MAX_SERVERS; i++) {
++			n += c->servers[i].there;
++		}
++	}
++	return n;
++}
+--- /dev/null
++++ b/bsd/dev/hk_qrtr_mhi.c
+@@ -0,0 +1,150 @@
++/* kebab 0014: from Evsio0n/instantnoodle-xnu 7ae24f5 (APSL-2.0), unchanged but for its last line (the port's cellular QMUX, not used here). */
++/* QRTR transport adapter for an MHI/IPCR channel. */
++#include <sys/hk_qrtr_mhi.h>
++
++#ifdef KERNEL
++#include <sys/errno.h>
++#else
++#include <errno.h>
++#endif
++
++static int
++mhi_emit(void *context, const void *packet, size_t length)
++{
++	struct hk_qrtr_mhi *mhi = context;
++
++	if (mhi == NULL || !mhi->up || mhi->send == NULL) {
++		return ENOTCONN;
++	}
++	return mhi->send(mhi->send_context, packet, length);
++}
++
++static struct hk_qrtr_mhi *active_mhi;
++
++void
++hk_qrtr_mhi_init(struct hk_qrtr_mhi *mhi, uint32_t local_node,
++	 hk_qrtr_mhi_send_t send, void *send_context)
++{
++	if (mhi == NULL) {
++		return;
++	}
++	hk_qrtr_core_init(&mhi->core, local_node, mhi_emit, mhi);
++	mhi->send = send;
++	mhi->send_context = send_context;
++	mhi->up = false;
++	mhi->dropped = 0;
++	for (unsigned i = 0; i < HK_QRTR_CORE_MAX_PORTS; i++) {
++		mhi->ports[i].core_port = NULL;
++		mhi->ports[i].owner = mhi;
++	}
++}
++
++void
++hk_qrtr_mhi_set_up(struct hk_qrtr_mhi *mhi, bool up)
++{
++	if (mhi == NULL) {
++		return;
++	}
++	if (!up && mhi->up) {
++		hk_qrtr_core_link_down(&mhi->core);
++	}
++	mhi->up = up;
++}
++
++void
++hk_qrtr_mhi_set_active(struct hk_qrtr_mhi *mhi)
++{
++	active_mhi = mhi;
++}
++
++int
++hk_qrtr_mhi_input(struct hk_qrtr_mhi *mhi, const void *packet, size_t length)
++{
++	if (mhi == NULL || !mhi->up) {
++		return ENOTCONN;
++	}
++	if (hk_qrtr_core_input(&mhi->core, packet, length) != 0) {
++		mhi->dropped++;
++		return EPROTO;
++	}
++	/* QMI lookup callbacks are asynchronous from the transport's point of
++	 * view.  Deliver the initial live-service snapshot after each datagram. */
++	hk_qrtr_core_fresh(&mhi->core);
++	return 0;
++}
++
++void
++hk_qrtr_mhi_fresh(struct hk_qrtr_mhi *mhi)
++{
++	if (mhi != NULL && mhi->up) {
++		hk_qrtr_core_fresh(&mhi->core);
++	}
++}
++
++static struct hk_qrtr_port *
++mhi_open(hk_qrtr_receive_t receive, hk_qrtr_server_t server, void *context)
++{
++	struct hk_qrtr_mhi_port *slot;
++	struct hk_qrtr_core_port *core_port;
++
++	if (active_mhi == NULL || !active_mhi->up) {
++		return NULL;
++	}
++	core_port = hk_qrtr_core_open(&active_mhi->core, receive, server, context);
++	if (core_port == NULL) {
++		return NULL;
++	}
++	for (unsigned i = 0; i < HK_QRTR_CORE_MAX_PORTS; i++) {
++		slot = &active_mhi->ports[i];
++		if (slot->core_port == NULL) {
++			slot->core_port = core_port;
++			return (struct hk_qrtr_port *)(void *)slot;
++		}
++	}
++	hk_qrtr_core_close(&active_mhi->core, core_port);
++	return NULL;
++}
++
++static int
++mhi_send(struct hk_qrtr_port *port, uint32_t node, uint32_t to_port,
++	const void *data, size_t length)
++{
++	struct hk_qrtr_mhi_port *p = (struct hk_qrtr_mhi_port *)(void *)port;
++	return p == NULL || p->owner == NULL || p->core_port == NULL ? ENOTCONN :
++	    hk_qrtr_core_send(&p->owner->core, p->core_port, node, to_port, data, length);
++}
++
++static int
++mhi_lookup(struct hk_qrtr_port *port, uint32_t service, uint32_t version,
++	uint32_t instance)
++{
++	struct hk_qrtr_mhi_port *p = (struct hk_qrtr_mhi_port *)(void *)port;
++	return p == NULL || p->owner == NULL || p->core_port == NULL ? ENOTCONN :
++	    hk_qrtr_core_lookup(&p->owner->core, p->core_port, service, version, instance);
++}
++
++static void
++mhi_close(struct hk_qrtr_port *port)
++{
++	struct hk_qrtr_mhi_port *p = (struct hk_qrtr_mhi_port *)(void *)port;
++	if (p != NULL && p->owner != NULL) {
++		if (p->core_port != NULL) {
++			hk_qrtr_core_close(&p->owner->core, p->core_port);
++			p->core_port = NULL;
++		}
++	}
++}
++
++static const struct hk_qrtr_ops mhi_ops = {
++	.open = mhi_open,
++	.send = mhi_send,
++	.lookup = mhi_lookup,
++	.close = mhi_close,
++};
++
++const struct hk_qrtr_ops *
++hk_qrtr_mhi_ops(void)
++{
++	return &mhi_ops;
++}
++
+--- /dev/null
++++ b/bsd/dev/kebab_lx.c
+@@ -0,0 +1,937 @@
++/*
++ * bsd/dev/kebab_lx.c -- kebab 0014: the kernel's side of the Wi-Fi driver's object.
++ *
++ * The driver is Linux's ath11k (7.0.14, unmodified) on FreeBSD's LinuxKPI headers and the OnePlus 8
++ * HackiOS port's wifi/lx runtime, built outside this tree into one object (tools/kebab-mk-ath11k.sh)
++ * that the kernel's link takes when the build is given it (XNU_EXTRA_LD_ARCHIVES). That object asks
++ * for the calls of sys/hk_lx.h, which are here. Adapted from that port's bsd/dev/hk_lx.c
++ * (Evsio0n/instantnoodle-xnu 7ae24f5, APSL-2.0) for this kernel and this phone:
++ *
++ *   memory, threads, one lock, time, random   as hk_lx.c does them
++ *   memory the radio sees                     one piece if it can be had (else page by page), a second
++ *                                             view without the processor's cache, behind the radio's
++ *                                             SMMU context (kebab_wifi_smmu.c) -- as proven on runs 13/14
++ *   PCI                                       kebab_wifi_pcie.c: config space (widths 1, 2, 4), BAR 0
++ *   interrupts                                the MSI goes to the GIC's SETSPI page (INTIDs 800..831, as
++ *                                             in milestone 2). This kernel has no SPI interface for them, so
++ *                                             they stay disabled at the GIC and a thread looks at their
++ *                                             pending bits every millisecond, clears what it takes and
++ *                                             calls the vector's function (masked until it is enabled again)
++ *   firmware, the radio's address             /chosen of the ADT: hios-wifi-amss, -m3, -bdf (board.bin:
++ *                                             persist's bdwlan.elf, as on run 14), -mac (never printed)
++ *   QRTR and QMI                              the port's hk_qrtr_core.c, hk_qrtr_mhi.c and hk_qmi.c as
++ *                                             they are, serialized here; datagrams from the radio go
++ *                                             through a queue to a thread of their own
++ *   the kernel's options                      fixed (the boot arguments have no room): see options[]
++ *   network interface, station                not yet (milestone 4): said once, nothing done
++ *
++ * Console: WIFIATH -- after WIFIUP, never in a boot that ran WIFIFW (both take the chip): lx_start()
++ * on a thread of its own: ath11k's PCI probe, MHI, QMI, the firmware ready, WMI, the radio
++ * registered, a scan, and down again.
++ */
++#if defined(KEBAB)
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <mach/vm_param.h>
++#include <machine/machine_routines.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <sys/errno.h>
++#include <sys/param.h>
++#include <sys/random.h>
++#include <sys/systm.h>
++#include <sys/hk_lx.h>
++#include <sys/hk_qmi.h>
++#include <sys/hk_qrtr.h>
++#include <sys/hk_qrtr_mhi.h>
++#include <vm/memory_types.h>
++#include <arm/memory_types.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern kern_return_t pmap_enter(pmap_t pmap, vm_map_offset_t v, ppnum_t pn, vm_prot_t prot, vm_prot_t fault_type,
++    unsigned int flags, boolean_t wired);  /* (vm/pmap.h has it for MACH_KERNEL_PRIVATE only) */
++extern kern_return_t thread_terminate(thread_t thread);
++extern void thread_set_thread_name(thread_t thread, const char *name);
++extern void kebab_usb_log_flush(void);
++extern bool kebab_wifi_pcie_is_up(void);
++extern uint32_t kebab_wifi_pcie_cfg_read_width(uint32_t offset, uint32_t width);
++extern void kebab_wifi_pcie_cfg_write_width(uint32_t offset, uint32_t value, uint32_t width);
++extern bool kebab_wifi_smmu_on(void);
++extern bool kebab_wifi_smmu_map(uint64_t pa, uint64_t size, bool device, uint64_t *iova);
++extern bool kebab_wifi_smmu_map_pages(const uint64_t *pa, uint32_t count, uint64_t page, uint64_t *iova);
++extern bool kebab_wifi_smmu_align(uint64_t align);
++extern void kebab_wifi_smmu_faults(void);
++extern bool kebab_wifi_fw_touched(void);
++
++#define say(...) printf("KEBAB WIFI ATH: " __VA_ARGS__)
++
++#define BAR0_PHYS               0x60300000ull
++#define BAR0_SIZE               0x100000ul
++#define GICD_PHYS               0x17a00000ul
++#define GICD_MSI_PAGE           0x17a10000ull
++#define GICD_SETSPI_OFFSET      0x40u
++#define MSI_FIRST               800u            /* INTID of vector 0 (dt pcie0_msi: SPI 768 + 32) */
++#define LX_VECTORS              32u
++#define GICD_ICENABLER(n)       (0x180 + 4 * (n))
++#define GICD_ISPENDR(n)         (0x200 + 4 * (n))
++#define GICD_ICPENDR(n)         (0x280 + 4 * (n))
++#define GICD_ICFGR(n)           (0xc00 + 4 * (n))
++#define MSI_WORD                25u             /* 800..831: the 26th word of pending bits */
++
++static LCK_GRP_DECLARE(lx_lock_group, "kebab-lx");
++static LCK_MTX_DECLARE(lx_lock, &lx_lock_group);
++
++static struct {
++	bool started, radio_ready;
++	vm_offset_t gicd;
++	uint64_t msi_iova;
++	uint64_t radio_bytes;
++} lx;
++
++static void
++cache_clean(vm_offset_t start, vm_size_t size)
++{
++	for (vm_offset_t line = start & ~63ul; line < start + size; line += 64) {
++		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static inline uint32_t
++gicd_rd(uint32_t offset)
++{
++	return *(volatile uint32_t *)(lx.gicd + offset);
++}
++
++static inline void
++gicd_wr(uint32_t offset, uint32_t value)
++{
++	*(volatile uint32_t *)(lx.gicd + offset) = value;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++/* The radio's SMMU context on, the GIC's MSI page shown to it, the SPIs disabled and edge-triggered. Once. */
++static bool
++radio_ready(void)
++{
++	if (lx.radio_ready) {
++		return true;
++	}
++	lx.gicd = ml_io_map(GICD_PHYS, 0x1000);
++	if (lx.gicd == 0 || !kebab_wifi_smmu_on() || !kebab_wifi_smmu_map(GICD_MSI_PAGE, 4096, true, &lx.msi_iova)) {
++		say("the radio's SMMU context or the GIC's page cannot be had\n");
++		return false;
++	}
++	gicd_wr(GICD_ICENABLER(MSI_WORD), ~0u);
++	gicd_wr(GICD_ICFGR(2 * MSI_WORD), 0xaaaaaaaau);
++	gicd_wr(GICD_ICFGR(2 * MSI_WORD + 1), 0xaaaaaaaau);
++	gicd_wr(GICD_ICPENDR(MSI_WORD), ~0u);
++	lx.radio_ready = true;
++	return true;
++}
++
++/* ---- memory ------------------------------------------------------------------------------------- */
++
++void *
++lx_os_alloc(unsigned long size)
++{
++	return kalloc_data(size, Z_WAITOK | Z_ZERO);
++}
++
++void
++lx_os_free(void *memory, unsigned long size)
++{
++	kfree_data(memory, size);
++}
++
++/* Page by page: wired pages, a second view of them without the cache, the radio's addresses one after the other. */
++static void *
++radio_memory_pages(vm_size_t size, unsigned long long *address)
++{
++	uint32_t pages = (uint32_t)(size / PAGE_SIZE);
++	uint64_t *pa = kalloc_data(pages * sizeof(uint64_t), Z_WAITOK | Z_ZERO), iova = 0;
++	vm_offset_t cached = 0, view = 0;
++
++	if (pa == NULL || kmem_alloc(kernel_map, &cached, size, KMA_ZERO | KMA_DATA | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
++	    KERN_SUCCESS) {
++		say("no %llu bytes of memory for the radio, even in pieces\n", (uint64_t)size);
++		return NULL;
++	}
++	for (uint32_t i = 0; i < pages; i++) {
++		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)(cached + (vm_offset_t)i * PAGE_SIZE));
++
++		if (pn == 0) {
++			say("a page of the radio's memory has no physical address\n");
++			return NULL;
++		}
++		pa[i] = ptoa_64(pn);
++	}
++	cache_clean(cached, size);
++	if (kmem_alloc(kernel_map, &view, size, KMA_PAGEABLE | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		say("no addresses for the uncached view\n");
++		return NULL;
++	}
++	for (uint32_t i = 0; i < pages; i++) {
++		if (pmap_enter(kernel_pmap, view + (vm_offset_t)i * PAGE_SIZE, (ppnum_t)atop_64(pa[i]), VM_PROT_READ | VM_PROT_WRITE,
++		    VM_PROT_NONE, VM_WIMG_WCOMB, FALSE) != KERN_SUCCESS) {      /* (as io_map's pmap_map) */
++			say("the uncached view of page %u cannot be made\n", i);
++			return NULL;
++		}
++	}
++	if (!kebab_wifi_smmu_map_pages(pa, pages, PAGE_SIZE, &iova)) {
++		say("the radio cannot be shown its memory\n");
++		return NULL;
++	}
++	*address = iova;
++	return (void *)view;
++}
++
++void *
++lx_os_radio_memory(unsigned long size, unsigned long long *address)
++{
++	vm_offset_t cached = 0, view;
++	vm_size_t bytes = round_page(size);
++	uint64_t pa = 0, iova = 0, align = 4096;
++	bool whole = false;
++
++	if (!radio_ready()) {
++		return NULL;
++	}
++	/*
++	 * The radio's address of the memory aligned to its size's power of two (up to 64 MiB): the runtime's
++	 * pool aligns what it hands out within itself, and the QCA6390's firmware crashes on memory that is not
++	 * aligned as Linux's DMA API promises (run 15: RDDM right after the answer to its memory request, with
++	 * the pool at 0xa0001000).
++	 */
++	while (align < bytes && align < (64ull << 20)) {
++		align <<= 1;
++	}
++	if (!kebab_wifi_smmu_align(align)) {
++		say("no radio addresses aligned to 0x%llx are left\n", align);
++		return NULL;
++	}
++	if (kmem_alloc_contig(kernel_map, &cached, bytes, 0, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) ==
++	    KERN_SUCCESS) {
++		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)cached);
++
++		pa = pn ? ptoa_64(pn) : 0;
++		whole = pa != 0;
++		for (vm_size_t off = 0; whole && off < bytes; off += PAGE_SIZE) {
++			ppnum_t page = pmap_find_phys(kernel_pmap, (addr64_t)(cached + off));
++
++			whole = page != 0 && ptoa_64(page) == pa + off;
++		}
++	}
++	if (!whole) {
++		say("%llu bytes for the radio are not to be had in one piece: page by page\n", (uint64_t)bytes);
++		view = (vm_offset_t)radio_memory_pages(bytes, address);
++	} else {
++		cache_clean(cached, bytes);
++		view = ml_io_map_unmappable((vm_offset_t)pa, bytes, VM_WIMG_WCOMB);
++		if (view == 0 || !kebab_wifi_smmu_map(pa, bytes, false, &iova)) {
++			say("the radio cannot be shown %llu bytes\n", (uint64_t)bytes);
++			return NULL;
++		}
++		*address = iova;
++	}
++	if (view != 0) {
++		lx.radio_bytes += bytes;
++		say("memory the radio sees: %llu KiB at 0x%llx (%llu KiB in all)\n", (uint64_t)bytes >> 10, *address,
++		    lx.radio_bytes >> 10);
++	}
++	return (void *)view;
++}
++
++void *
++lx_os_map_registers(unsigned long long physical, unsigned long size)
++{
++	unsigned long long page = trunc_page_64(physical);
++	vm_offset_t mapped = ml_io_map((vm_offset_t)page, (vm_size_t)(round_page_64(physical + size) - page));
++
++	return mapped == 0 ? NULL : (void *)(mapped + (vm_offset_t)(physical - page));
++}
++
++/* ---- saying things ------------------------------------------------------------------------------ */
++
++void
++lx_os_print(const char *text)
++{
++	printf("%s", text);
++}
++
++void
++lx_os_tell(const char *text)
++{
++	printf("%s", text);
++}
++
++void
++lx_os_panic(const char *text)
++{
++	panic("%s", text);
++}
++
++/* ---- time, threads, sleeping -------------------------------------------------------------------- */
++
++unsigned long long
++lx_os_nanoseconds(void)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns;
++}
++
++void *
++lx_os_thread_self(void)
++{
++	return current_thread();
++}
++
++struct lx_thread {
++	void (*function)(void *);
++	void *argument;
++};
++
++static void
++lx_thread_runs(void *parameter, __unused wait_result_t result)
++{
++	struct lx_thread start = *(struct lx_thread *)parameter;
++
++	kfree_type(struct lx_thread, parameter);
++	start.function(start.argument);
++	thread_terminate(current_thread());
++}
++
++int
++lx_os_thread(const char *name, void (*function)(void *), void *argument)
++{
++	struct lx_thread *start = kalloc_type(struct lx_thread, Z_WAITOK | Z_ZERO);
++	thread_t thread;
++
++	if (start == NULL) {
++		return ENOMEM;
++	}
++	start->function = function;
++	start->argument = argument;
++	if (kernel_thread_start(lx_thread_runs, start, &thread) != KERN_SUCCESS) {
++		kfree_type(struct lx_thread, start);
++		return EAGAIN;
++	}
++	thread_set_thread_name(thread, name);
++	thread_deallocate(thread);
++	return 0;
++}
++
++void
++lx_os_lock(void)
++{
++	lck_mtx_lock(&lx_lock);
++}
++
++void
++lx_os_unlock(void)
++{
++	lck_mtx_unlock(&lx_lock);
++}
++
++int
++lx_os_sleep(const void *address, unsigned long long nanoseconds)
++{
++	uint64_t deadline;
++
++	if (nanoseconds == 0) {
++		return lck_mtx_sleep(&lx_lock, LCK_SLEEP_DEFAULT, (event_t)address, THREAD_UNINT) == THREAD_TIMED_OUT;
++	}
++	nanoseconds_to_absolutetime(nanoseconds, &deadline);
++	deadline += mach_absolute_time();
++	return lck_mtx_sleep_deadline(&lx_lock, LCK_SLEEP_DEFAULT, (event_t)address, THREAD_UNINT, deadline) == THREAD_TIMED_OUT;
++}
++
++void
++lx_os_wakeup(const void *address)
++{
++	thread_wakeup((event_t)address);
++}
++
++/* ---- the rest of the machine -------------------------------------------------------------------- */
++
++void
++lx_os_random(void *buffer, unsigned long size)
++{
++	read_random(buffer, (u_int)size);
++}
++
++/*
++ * The options the port's kernel takes as boot arguments; this kernel's have no room (604 of 608 bytes),
++ * so they are fixed: the registers for real (wifi_lx=2), a scan in lx_start() (wifi_scan=1), Android's
++ * dwell for the QCA6390 (wifi_dwell=1, as the port's kernel does on its board); everything else 0
++ * (no interrupts mode of its own, no station, no joining, no diagnostics).
++ */
++static const struct {
++	const char *name;
++	unsigned value;
++} options[] = {
++	{ "wifi_lx", 2 },
++	{ "wifi_scan", 1 },
++	{ "wifi_dwell", 1 },
++};
++
++unsigned
++lx_os_option(const char *name)
++{
++	for (unsigned i = 0; i < sizeof(options) / sizeof(options[0]); i++) {
++		if (strcmp(name, options[i].name) == 0) {
++			return options[i].value;
++		}
++	}
++	return 0;
++}
++
++static bool
++chosen(const char *property, const void **data, unsigned *size)
++{
++	DTEntry entry;
++	const void *raw = NULL;
++	unsigned bytes = 0;
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &entry) != kSuccess ||
++	    SecureDTGetProperty(entry, property, &raw, &bytes) != kSuccess || raw == NULL || bytes == 0) {
++		return false;
++	}
++	*data = raw;
++	*size = bytes;
++	return true;
++}
++
++/* The files the driver asks for by Linux's names (ath11k/QCA6390/hw2.0/...), from the ADT. */
++int
++lx_os_firmware(const char *name, const void **data, unsigned long *size)
++{
++	static const char *const files[][2] = {
++		{ "amss.bin", "hios-wifi-amss" }, { "m3.bin", "hios-wifi-m3" }, { "board.bin", "hios-wifi-bdf" },
++	};
++	const char *last = strrchr(name, '/');
++	unsigned bytes = 0;
++
++	last = last == NULL ? name : last + 1;
++	for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
++		if (strcmp(last, files[i][0]) == 0 && chosen(files[i][1], data, &bytes)) {
++			*size = bytes;
++			say("firmware %s: /chosen/%s, %u bytes\n", name, files[i][1], bytes);
++			return 0;
++		}
++	}
++	say("firmware %s: none here\n", name);
++	return ENOENT;
++}
++
++int
++lx_os_rproc_boot(void)
++{
++	return ENXIO;                   /* (the WCN6750's; the QCA6390 is on PCIe) */
++}
++
++/* ---- the radio's bus: PCIe 0 (kebab_wifi_pcie.c) ------------------------------------------------ */
++
++unsigned
++lx_os_bus(void)
++{
++	return LX_BUS_PCI;
++}
++
++unsigned
++lx_os_pci_config_read(unsigned offset, unsigned width)
++{
++	return kebab_wifi_pcie_cfg_read_width(offset, width);
++}
++
++void
++lx_os_pci_config_write(unsigned offset, unsigned value, unsigned width)
++{
++	kebab_wifi_pcie_cfg_write_width(offset, value, width);
++}
++
++int
++lx_os_pci_bar(unsigned bar, unsigned long long *physical, unsigned long *size)
++{
++	if (bar != 0 || !kebab_wifi_pcie_is_up()) {
++		return 0;
++	}
++	*physical = BAR0_PHYS;
++	*size = BAR0_SIZE;
++	return 1;
++}
++
++/* the radio's address: /chosen/hios-wifi-mac (6 bytes, from persist's wlan_mac.bin). Never printed. */
++int
++lx_os_radio_address(unsigned char *address)
++{
++	const void *data = NULL;
++	unsigned bytes = 0;
++
++	if (!chosen("hios-wifi-mac", &data, &bytes) || bytes != 6) {
++		say("the radio's address: none in the ADT\n");
++		return 0;
++	}
++	memcpy(address, data, 6);
++	say("the radio's address: given (6 bytes, from persist)\n");
++	return 1;
++}
++
++int
++lx_os_network(__unused unsigned char *name, __unused unsigned *name_length, __unused unsigned char *passphrase,
++    __unused unsigned *passphrase_length)
++{
++	return 0;
++}
++
++/* ---- QRTR: the port's core and MHI adapter, one caller at a time ----------------------------------- */
++
++struct qrtr_datagram {
++	struct qrtr_datagram *next;
++	uint32_t length;
++	uint8_t data[];
++};
++
++static LCK_MTX_DECLARE(qrtr_lock, &lx_lock_group);      /* the core; taken again by its own holder */
++static LCK_MTX_DECLARE(qrtr_queue_lock, &lx_lock_group);
++static thread_t qrtr_holder;
++static unsigned qrtr_depth;
++static struct hk_qrtr_mhi qrtr;
++static int (*volatile qrtr_carrier)(const void *data, unsigned long length);
++static struct qrtr_datagram *qrtr_first, *qrtr_last;
++static bool qrtr_made;
++
++static void
++qrtr_enter(void)
++{
++	if (qrtr_holder == current_thread()) {
++		qrtr_depth++;
++		return;
++	}
++	lck_mtx_lock(&qrtr_lock);
++	qrtr_holder = current_thread();
++	qrtr_depth = 1;
++}
++
++static void
++qrtr_leave(void)
++{
++	if (--qrtr_depth == 0) {
++		qrtr_holder = THREAD_NULL;
++		lck_mtx_unlock(&qrtr_lock);
++	}
++}
++
++static int
++qrtr_emit(__unused void *context, const void *packet, size_t length)
++{
++	int (*send)(const void *, unsigned long) = qrtr_carrier;
++
++	return send != NULL ? send(packet, length) : ENOTCONN;
++}
++
++static const struct hk_qrtr_ops *qrtr_inner;
++
++static struct hk_qrtr_port *
++qrtr_open(hk_qrtr_receive_t receive, hk_qrtr_server_t server, void *context)
++{
++	struct hk_qrtr_port *port;
++
++	qrtr_enter();
++	port = qrtr_inner->open(receive, server, context);
++	qrtr_leave();
++	return port;
++}
++
++static int
++qrtr_send(struct hk_qrtr_port *port, uint32_t node, uint32_t to_port, const void *data, size_t length)
++{
++	int error;
++
++	qrtr_enter();
++	error = qrtr_inner->send(port, node, to_port, data, length);
++	qrtr_leave();
++	return error;
++}
++
++static int
++qrtr_lookup(struct hk_qrtr_port *port, uint32_t service, uint32_t version, uint32_t instance)
++{
++	int error;
++
++	qrtr_enter();
++	error = qrtr_inner->lookup(port, service, version, instance);
++	hk_qrtr_mhi_fresh(&qrtr);       /* (what is known already, told now) */
++	qrtr_leave();
++	return error;
++}
++
++static void
++qrtr_close(struct hk_qrtr_port *port)
++{
++	qrtr_enter();
++	qrtr_inner->close(port);
++	qrtr_leave();
++}
++
++static const struct hk_qrtr_ops qrtr_ops = { .open = qrtr_open, .send = qrtr_send, .lookup = qrtr_lookup, .close = qrtr_close };
++
++/* The datagrams the radio sent, to the core, on this thread only. */
++static void
++qrtr_runs(__unused void *parameter, __unused wait_result_t result)
++{
++	for (;;) {
++		struct qrtr_datagram *d;
++
++		lck_mtx_lock(&qrtr_queue_lock);
++		while (qrtr_first == NULL) {
++			lck_mtx_sleep(&qrtr_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&qrtr_first, THREAD_UNINT);
++		}
++		d = qrtr_first;
++		qrtr_first = d->next;
++		qrtr_last = qrtr_first == NULL ? NULL : qrtr_last;
++		lck_mtx_unlock(&qrtr_queue_lock);
++		qrtr_enter();
++		if (hk_qrtr_mhi_input(&qrtr, d->data, d->length) != 0) {
++			say("QRTR: a datagram of %u bytes not taken\n", d->length);
++		}
++		qrtr_leave();
++		kfree_data(d, sizeof(*d) + d->length);
++	}
++}
++
++static bool
++qrtr_start(void)
++{
++	thread_t thread;
++
++	if (qrtr_made) {
++		return true;
++	}
++	hk_qrtr_mhi_init(&qrtr, 1, qrtr_emit, NULL);
++	hk_qrtr_mhi_set_active(&qrtr);
++	hk_qrtr_mhi_set_up(&qrtr, true);        /* (ports may be opened before the channel is there; sends wait for it) */
++	qrtr_inner = hk_qrtr_mhi_ops();
++	hk_qmi_set_transport(&qrtr_ops);
++	if (kernel_thread_start(qrtr_runs, NULL, &thread) != KERN_SUCCESS) {
++		return false;
++	}
++	thread_set_thread_name(thread, "wifi-qrtr");
++	thread_deallocate(thread);
++	qrtr_made = true;
++	return true;
++}
++
++void
++lx_os_qrtr_input(const void *data, unsigned long length)
++{
++	struct qrtr_datagram *d;
++
++	if (length == 0 || length > 16384 || (d = kalloc_data(sizeof(*d) + length, Z_WAITOK)) == NULL) {
++		return;
++	}
++	d->next = NULL;
++	d->length = (uint32_t)length;
++	memcpy(d->data, data, length);
++	lck_mtx_lock(&qrtr_queue_lock);
++	if (qrtr_last != NULL) {
++		qrtr_last->next = d;
++	} else {
++		qrtr_first = d;
++	}
++	qrtr_last = d;
++	lck_mtx_unlock(&qrtr_queue_lock);
++	thread_wakeup((event_t)&qrtr_first);
++}
++
++/* The radio's IPCR channel up (send given) or gone (NULL): when it goes, its node's services go with it. */
++void
++lx_os_qrtr_attach(int (*send)(const void *data, unsigned long length))
++{
++	qrtr_carrier = send;
++	say("QRTR: the radio's IPCR channel %s\n", send != NULL ? "is up" : "is gone");
++	if (send == NULL && qrtr_made) {
++		qrtr_enter();
++		hk_qrtr_mhi_set_up(&qrtr, false);
++		hk_qrtr_mhi_set_up(&qrtr, true);
++		qrtr_leave();
++	}
++}
++
++/* ---- the network interface and the station: milestone 4 ----------------------------------------- */
++
++void
++lx_os_net_attach(__unused const unsigned char *address)
++{
++	say("the driver offers a network interface: not yet (milestone 4)\n");
++}
++
++void
++lx_os_net_link(__unused int up)
++{
++}
++
++void
++lx_os_net_address(__unused const unsigned char address[6])
++{
++}
++
++void
++lx_os_net_input(__unused const unsigned char *frame, __unused unsigned long length)
++{
++}
++
++void
++lx_os_station(const struct hk_sta_ops *ops)
++{
++	if (ops != NULL) {
++		say("the driver offers its station: not yet (milestone 4)\n");
++	}
++}
++
++void
++lx_os_station_lost(__unused int error)
++{
++}
++
++/* ---- the radio's interrupts: the GIC's pending bits, looked at every millisecond ------------------- */
++
++static LCK_MTX_DECLARE(irq_lock, &lx_lock_group);
++static struct {
++	void (*function)(void *);
++	void *argument;
++	uint64_t count;
++} vectors[LX_VECTORS];
++static volatile uint32_t irq_attached, irq_enabled, irq_running;
++static thread_t irq_thread;
++
++static void
++irq_runs(__unused void *parameter, __unused wait_result_t result)
++{
++	for (;;) {
++		uint32_t pending = gicd_rd(GICD_ISPENDR(MSI_WORD)) & irq_attached & irq_enabled;
++
++		if (pending == 0) {
++			delay(1000);
++			continue;
++		}
++		gicd_wr(GICD_ICPENDR(MSI_WORD), pending);       /* (one that comes while its function runs is pending again) */
++		for (unsigned v = 0; v < LX_VECTORS; v++) {
++			void (*function)(void *);
++			void *argument;
++
++			if (!(pending & 1u << v)) {
++				continue;
++			}
++			lck_mtx_lock(&irq_lock);
++			if (!(irq_attached & irq_enabled & 1u << v)) {
++				lck_mtx_unlock(&irq_lock);
++				continue;
++			}
++			irq_enabled &= ~(1u << v);              /* masked until lx_os_irq_enable() */
++			irq_running |= 1u << v;
++			vectors[v].count++;
++			function = vectors[v].function;
++			argument = vectors[v].argument;
++			lck_mtx_unlock(&irq_lock);
++			function(argument);
++			lck_mtx_lock(&irq_lock);
++			irq_running &= ~(1u << v);
++			lck_mtx_unlock(&irq_lock);
++			thread_wakeup((event_t)&irq_running);
++		}
++	}
++}
++
++int
++lx_os_irq_msi(unsigned long long *address, unsigned *data)
++{
++	if (!radio_ready()) {
++		return 0;
++	}
++	*address = lx.msi_iova + GICD_SETSPI_OFFSET;
++	*data = MSI_FIRST;
++	return 1;
++}
++
++int
++lx_os_irq_attach(unsigned vector, void (*function)(void *), void *argument)
++{
++	if (vector >= LX_VECTORS || function == NULL || !radio_ready()) {
++		return EINVAL;
++	}
++	if (irq_thread == THREAD_NULL) {
++		if (kernel_thread_start(irq_runs, NULL, &irq_thread) != KERN_SUCCESS) {
++			irq_thread = THREAD_NULL;
++			return ENOMEM;
++		}
++		thread_set_thread_name(irq_thread, "wifi-irq");
++		say("interrupts: the GIC's pending bits of INTIDs %u..%u looked at every millisecond (the SPIs stay disabled)\n",
++		    MSI_FIRST, MSI_FIRST + LX_VECTORS - 1);
++	}
++	lck_mtx_lock(&irq_lock);
++	vectors[vector].function = function;
++	vectors[vector].argument = argument;
++	irq_enabled &= ~(1u << vector);
++	irq_attached |= 1u << vector;
++	lck_mtx_unlock(&irq_lock);
++	return 0;
++}
++
++void
++lx_os_irq_enable(unsigned vector)
++{
++	if (vector < LX_VECTORS) {
++		lck_mtx_lock(&irq_lock);
++		irq_enabled |= (irq_attached & 1u << vector);
++		lck_mtx_unlock(&irq_lock);
++	}
++}
++
++void
++lx_os_irq_disable(unsigned vector)
++{
++	if (vector >= LX_VECTORS) {
++		return;
++	}
++	lck_mtx_lock(&irq_lock);
++	irq_enabled &= ~(1u << vector);
++	while ((irq_running & 1u << vector) && current_thread() != irq_thread) {
++		lck_mtx_sleep(&irq_lock, LCK_SLEEP_DEFAULT, (event_t)&irq_running, THREAD_UNINT);
++	}
++	lck_mtx_unlock(&irq_lock);
++}
++
++void
++lx_os_irq_detach_all(void)
++{
++	lck_mtx_lock(&irq_lock);
++	irq_attached = irq_enabled = 0;
++	while (irq_running != 0 && current_thread() != irq_thread) {
++		lck_mtx_sleep(&irq_lock, LCK_SLEEP_DEFAULT, (event_t)&irq_running, THREAD_UNINT);
++	}
++	lck_mtx_unlock(&irq_lock);
++}
++
++unsigned long long
++lx_os_irq_count(unsigned vector)
++{
++	return vector < LX_VECTORS ? vectors[vector].count : 0;
++}
++
++/* ---- the driver: the object's entry points, or these when it was not linked in -------------------- */
++
++__attribute__((weak)) int
++lx_start(void)
++{
++	say("THE DRIVER IS NOT BUILT IN: this kernel was linked without ath11k.o (tools/kebab-mk-ath11k.sh, "
++	    "XNU_EXTRA_LD_ARCHIVES)\n");
++	return ENXIO;
++}
++
++__attribute__((weak)) void
++lx_stop(void)
++{
++}
++
++__attribute__((weak)) int
++lx_prepare(void)
++{
++	return 0;
++}
++
++__attribute__((weak)) int
++lx_transmit(__unused const unsigned char *frame, __unused unsigned long length)
++{
++	return ENXIO;
++}
++
++__attribute__((weak)) int
++lx_suspend(void)
++{
++	return ENXIO;
++}
++
++__attribute__((weak)) int
++lx_resume(void)
++{
++	return ENXIO;
++}
++
++__attribute__((weak)) int
++lx_diagnostic(unsigned command)
++{
++	return command == 0 ? 0 : ENOTSUP;
++}
++
++bool kebab_lx_started(void);
++bool
++kebab_lx_started(void)
++{
++	return lx.started;
++}
++
++static void
++ath_runs(__unused void *parameter, __unused wait_result_t result)
++{
++	uint64_t start = mach_absolute_time(), ns = 0;
++	int error;
++
++	say("lx_start(): ath11k's PCI probe, MHI, QMI, the firmware, WMI, the radio, a scan\n");
++	kebab_usb_log_flush();
++	error = lx_start();
++	absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
++	say("=== lx_start() returned %d after %llu ms; radio memory %llu KiB; interrupts taken: MHI %llu/%llu/%llu ===\n", error,
++	    ns / NSEC_PER_MSEC, lx.radio_bytes >> 10, vectors[0].count, vectors[1].count, vectors[2].count);
++	kebab_wifi_smmu_faults();
++	say("=== WIFIATH end ===\n");
++	kebab_usb_log_flush();
++	thread_terminate(current_thread());
++}
++
++void kebab_wifi_ath_run(void);
++void
++kebab_wifi_ath_run(void)
++{
++	thread_t thread;
++
++	say("=== WIFIATH: Linux's ath11k (7.0.14) on the radio ===\n");
++	if (lx.started) {
++		say("already run this boot; reboot for another attempt\n");
++		goto out;
++	}
++	if (!kebab_wifi_pcie_is_up()) {
++		say("the link is not up: run WIFIUP first\n");
++		goto out;
++	}
++	if (kebab_wifi_fw_touched()) {
++		say("WIFIFW ran this boot and holds the chip: reboot, then WIFIUP and WIFIATH\n");
++		goto out;
++	}
++	lx.started = true;
++	if (!radio_ready() || !qrtr_start()) {
++		say("the radio's memory, interrupts or QRTR cannot be set up\n");
++		goto out;
++	}
++	if (kernel_thread_start(ath_runs, NULL, &thread) != KERN_SUCCESS) {
++		say("no thread for the driver\n");
++		goto out;
++	}
++	thread_set_thread_name(thread, "wifi-ath");
++	thread_deallocate(thread);
++	say("the driver runs on its own thread; its log follows\n");
++out:
++	kebab_usb_log_flush();
++}
++#endif /* KEBAB */
+--- a/bsd/dev/kebab_usb.c
++++ b/bsd/dev/kebab_usb.c
+@@ -295,6 +295,7 @@
+ #define UD_WIFI_FW 79u
+ #define UD_WIFI_QRTR 80u
+ #define UD_WIFI_QMI 81u
++#define UD_WIFI_ATH 82u   /* kebab 0014 */
+ #define UD_DMA_POOL_PREPARE 46u
+ #define UD_GPU_PAS_QUERY 47u
+ #define UD_GPU_POWER_PREPARE 48u
+@@ -388,6 +389,7 @@
+ extern void kebab_wifi_fw_run(void);
+ extern void kebab_wifi_qrtr_run(void);
+ extern void kebab_wifi_qmi_run(void);
++extern void kebab_wifi_ath_run(void);   /* kebab 0014 */
+ extern void kebab_display_clock_test(void);
+ extern void kebab_migrator_report(void);
+ extern void kebab_migration_status_report(void);
+@@ -1756,6 +1758,9 @@
+ 		if (ud_command_seen(buf, received, "WIFIQMI\n", sizeof("WIFIQMI\n") - 1)) {
+ 			return UD_WIFI_QMI;
+ 		}
++		if (ud_command_seen(buf, received, "WIFIATH\n", sizeof("WIFIATH\n") - 1)) {
++			return UD_WIFI_ATH;     /* kebab 0014 */
++		}
+ 		if (ud_command_seen(buf, received, "BTUART\n", sizeof("BTUART\n") - 1)) {
+ 			return UD_REBOOT_BTUART_LOOPBACK;
+ 		}
+@@ -2149,6 +2154,8 @@
+ 		kebab_wifi_qrtr_run();
+ 	} else if (command == UD_WIFI_QMI) {
+ 		kebab_wifi_qmi_run();
++	} else if (command == UD_WIFI_ATH) {      /* kebab 0014 */
++		kebab_wifi_ath_run();
+ 	} else if (command == UD_REBOOT_SPMI_REPORT) {
+ 		kebab_spmi_report();
+ 	} else if (command == UD_REBOOT_PON_REPORT) {
+--- a/bsd/dev/kebab_wifi_bhi.c
++++ b/bsd/dev/kebab_wifi_bhi.c
+@@ -59,6 +59,7 @@
+ extern bool kebab_wifi_smmu_map(uint64_t pa, uint64_t size, bool device, uint64_t *iova);
+ extern bool kebab_wifi_smmu_map_aligned(uint64_t pa, uint64_t size, uint64_t align, uint64_t *iova);
+ extern void kebab_wifi_smmu_faults(void);
++extern bool kebab_lx_started(void);   /* kebab 0014 */
+ 
+ #define say(...) printf("KEBAB WIFI FW: " __VA_ARGS__)
+ 
+@@ -875,6 +876,10 @@
+ 		say("the link is not up: run WIFIUP first\n");
+ 		goto out;
+ 	}
++	if (kebab_lx_started()) {               /* kebab 0014 */
++		say("WIFIATH took the chip this boot: reboot for these commands\n");
++		goto out;
++	}
+ 	fw.done = true;
+ 	fw.bar = ml_io_map(BAR_PHYS, BAR_SIZE);
+ 	fw.gicd = ml_io_map(GICD_PHYS, 0x1000);
+@@ -941,6 +946,14 @@
+ 	kebab_usb_log_flush();
+ }
+ 
++/* kebab 0014: whether this boot's chip is taken by these commands (then not by ath11k, kebab_lx.c) */
++bool kebab_wifi_fw_touched(void);
++bool
++kebab_wifi_fw_touched(void)
++{
++	return fw.done;
++}
++
+ void kebab_wifi_bhi_run(void);
+ void
+ kebab_wifi_bhi_run(void)
+--- a/bsd/dev/kebab_wifi_pcie.c
++++ b/bsd/dev/kebab_wifi_pcie.c
+@@ -661,6 +661,38 @@
+ 	wr(pcie.conf + offset, value);
+ }
+ 
++/* ---- for the driver: widths 1, 2 and 4 (kebab 0014) -------------------------------------------------- */
++
++uint32_t kebab_wifi_pcie_cfg_read_width(uint32_t offset, uint32_t width);
++uint32_t
++kebab_wifi_pcie_cfg_read_width(uint32_t offset, uint32_t width)
++{
++	if (!pcie.up || offset > 0xfff || (width != 1 && width != 2 && width != 4) || (offset & (width - 1)) != 0) {
++		return width == 4 || width == 0 || width > 4 ? 0xffffffffu : (1u << (8 * width)) - 1;
++	}
++	if (width == 4) {
++		return *(volatile uint32_t *)(pcie.conf + offset);
++	}
++	return width == 2 ? *(volatile uint16_t *)(pcie.conf + offset) : *(volatile uint8_t *)(pcie.conf + offset);
++}
++
++void kebab_wifi_pcie_cfg_write_width(uint32_t offset, uint32_t value, uint32_t width);
++void
++kebab_wifi_pcie_cfg_write_width(uint32_t offset, uint32_t value, uint32_t width)
++{
++	if (!pcie.up || offset > 0xfff || (width != 1 && width != 2 && width != 4) || (offset & (width - 1)) != 0) {
++		return;
++	}
++	if (width == 4) {
++		*(volatile uint32_t *)(pcie.conf + offset) = value;
++	} else if (width == 2) {
++		*(volatile uint16_t *)(pcie.conf + offset) = (uint16_t)value;
++	} else {
++		*(volatile uint8_t *)(pcie.conf + offset) = (uint8_t)value;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
+ /* ---- console commands ------------------------------------------------------------------------------ */
+ 
+ /* WIFIPCI?: GCC, TLMM and the command DB only; no PCIe-domain register is read. */
+--- /dev/null
++++ b/bsd/sys/hk_lx.h
+@@ -0,0 +1,140 @@
++/* kebab 0014: from Evsio0n/instantnoodle-xnu 7ae24f5 (APSL-2.0), unchanged. */
++/*
++ * The whole of what the Wi-Fi driver's object asks of the kernel it is linked into. That object
++ * (tools/mk-ath11k.sh in the repository: Linux's ath11k on FreeBSD's LinuxKPI headers and our
++ * wifi/lx) is compiled as FreeBSD kernel code, bsd/dev/hk_lx.c on this side as XNU's;
++ * neither sees the other's headers, so nothing but C's own types crosses (and the station
++ * boundary's, hk_sta.h, which is written for both). Everything the
++ * driver's side knows of locks, timers, work queues and buffers is built in wifi/lx/src on the
++ * few calls here.
++ *
++ * Threads: the driver's code runs on threads made by lx_os_thread() and on the kernel's own
++ * threads that call into it; never in an interrupt.
++ */
++#ifndef _SYS_HK_LX_H_
++#define _SYS_HK_LX_H_
++
++#include "hk_sta.h"
++
++/* ---- memory ---- */
++void	*lx_os_alloc(unsigned long size);			/* zeroed; NULL when there is none */
++void	 lx_os_free(void *memory, unsigned long size);
++/*
++ * Memory the radio itself reads and writes: whole pages, zeroed, which the radio knows from
++ * *address on (the machine says where: the radio sees memory through an SMMU). What either
++ * side writes the other sees at once: the processor's cache is not in between, which makes
++ * reading it slow. NULL when there is none; never given back.
++ */
++void	*lx_os_radio_memory(unsigned long size, unsigned long long *address);
++void	*lx_os_map_registers(unsigned long long physical, unsigned long size);	/* never unmapped */
++
++/* ---- saying things ---- */
++void	 lx_os_print(const char *text);				/* for whoever looks for a fault: may be kept back */
++void	 lx_os_tell(const char *text);				/* for whoever runs the machine: always said */
++void	 lx_os_panic(const char *text) __attribute__((noreturn));
++
++/* ---- time, threads, sleeping ---- */
++unsigned long long lx_os_nanoseconds(void);			/* since some moment; never goes back */
++void	*lx_os_thread_self(void);				/* a value that tells the kernel's threads apart */
++/* a thread that runs function(argument) and ends when that returns: 0, or an errno */
++int	 lx_os_thread(const char *name, void (*function)(void *), void *argument);
++/*
++ * One lock, and sleeping under it as with a condition variable: lx_os_sleep() is called with the
++ * lock held, gives it up while asleep and has it again when it returns -- 0 when woken by
++ * lx_os_wakeup() on the same address, 1 when the time (nanoseconds; 0: no limit) ran out.
++ * The lock is held for a few instructions at a time and never across a call out of the layer.
++ */
++void	 lx_os_lock(void);
++void	 lx_os_unlock(void);
++int	 lx_os_sleep(const void *address, unsigned long long nanoseconds);
++void	 lx_os_wakeup(const void *address);			/* everyone asleep on it */
++
++/* ---- the rest of the machine ---- */
++void	 lx_os_random(void *buffer, unsigned long size);	/* bytes nobody can guess */
++/* a number given to the kernel when it was started ("wifi_lx=2"); 0 if it was not */
++unsigned lx_os_option(const char *name);
++/* a file the driver asks for by the name Linux has for it, in place: 0, or an errno (ENOENT) */
++int	 lx_os_firmware(const char *name, const void **data, unsigned long *size);
++/* the processor that runs the radio's firmware: started, and up when this returns; 0 or an errno */
++int	 lx_os_rproc_boot(void);
++
++/*
++ * ---- the radio's bus. LX_BUS_AHB: a WCN6750 inside the SoC, its firmware on a processor of its
++ * own (the above); LX_BUS_PCI: a PCIe device (the OnePlus 8's QCA6390), alone behind the
++ * kernel's host bridge, whose firmware the driver loads itself (through MHI, wifi/lx/src/lx_mhi.c).
++ */
++#define LX_BUS_AHB	0
++#define LX_BUS_PCI	1
++unsigned lx_os_bus(void);
++/*
++ * PCI: the device's configuration space (offsets from 0, widths 1, 2 or 4), which reads all ones
++ * when the link is down; and where its memory window (BAR) is in the machine's physical
++ * addresses (1, or 0: it has none). The device is powered and its link up before lx_start() and
++ * after lx_resume() is called; it is the kernel's to switch off and on around those.
++ */
++unsigned lx_os_pci_config_read(unsigned offset, unsigned width);
++void	 lx_os_pci_config_write(unsigned offset, unsigned value, unsigned width);
++int	 lx_os_pci_bar(unsigned bar, unsigned long long *physical, unsigned long *size);
++/*
++ * QRTR, on PCI carried by the radio's MHI channel "IPCR": a datagram that came from the radio
++ * (copied; any thread), and the function through which the kernel's QRTR sends one to it (0 or
++ * an errno; called on one thread at a time). NULL: there is none any more.
++ */
++void	 lx_os_qrtr_input(const void *data, unsigned long length);
++void	 lx_os_qrtr_attach(int (*send)(const void *data, unsigned long length));
++/* the radio's own address (six bytes), if the machine has one for it: 1, or 0 and nothing written */
++int	 lx_os_radio_address(unsigned char *address);
++/*
++ * The network the radio is to join, if the machine was given one: its name and its passphrase,
++ * into buffers whose sizes come in and whose contents' lengths go out. 1, or 0.
++ */
++int	 lx_os_network(unsigned char *name, unsigned *name_length, unsigned char *passphrase, unsigned *passphrase_length);
++
++/* ---- frames: the radio as what carries the machine's network interface ---- */
++void	 lx_os_net_attach(const unsigned char *address);	/* there is a radio, and this is its address */
++void	 lx_os_net_link(int up);				/* frames can pass now (a network is joined) / no longer */
++void	 lx_os_net_address(const unsigned char address[6]);	/* the interface's address from now on (the radio's, or a private one) */
++void	 lx_os_net_input(const unsigned char *frame, unsigned long length);	/* an Ethernet frame has arrived */
++
++/*
++ * ---- the radio's interrupts (wifi_irq=1). The radio raises one by writing a number to an address
++ * (an "MSI": the GIC's register that raises the SPI of that number); vector v of its 32 is data + v.
++ * The driver's work for one is done in thread context, on the kernel's thread for them: the
++ * function given for a vector is called there after it has fired, with the vector masked until
++ * lx_os_irq_enable(). Nothing of the driver runs in an interrupt.
++ */
++int	 lx_os_irq_msi(unsigned long long *address, unsigned *data);	/* where and what: 1, or 0 (no interrupts) */
++int	 lx_os_irq_attach(unsigned vector, void (*function)(void *), void *argument);	/* masked to begin with; 0 or an errno */
++void	 lx_os_irq_enable(unsigned vector);
++void	 lx_os_irq_disable(unsigned vector);			/* returns when its function is not running */
++void	 lx_os_irq_detach_all(void);				/* returns when no function is running */
++unsigned long long lx_os_irq_count(unsigned vector);		/* how many have arrived */
++
++/* ---- the station: scanning and joining, for whoever asks the kernel (hk_sta.h) ---- */
++void	 lx_os_station(const struct hk_sta_ops *ops);	/* here it is, to be asked; NULL: no longer (returns when no call is under way) */
++void	 lx_os_station_lost(int error);				/* the network joined is gone by itself */
++
++/*
++ * ---- the names the object shows the kernel. lx_start(): bring the driver up on the radio and
++ * do what the kernel's options ask (scan; join a network). 0, or an errno. Returns when that is
++ * over or has failed; with a network joined the driver stays up, lx_transmit() sends an
++ * Ethernet frame through it (0, or an errno; called by one thread, the kernel's own for that),
++ * and lx_stop() leaves the network and takes the driver down in order (and does nothing if it
++ * is not up).
++ */
++int	 lx_diagnostic(unsigned command);
++int	 lx_start(void);
++void	 lx_stop(void);
++int	 lx_transmit(const unsigned char *frame, unsigned long length);
++/* before lx_start(), if the kernel wants it early: take the memory the radio will be shown. 0, or an errno. */
++int	 lx_prepare(void);
++/*
++ * The system's sleep: lx_suspend() leaves the network, stops the radio and its firmware (after it
++ * the kernel may take the radio's power away); lx_resume(), with the power back, starts the
++ * firmware again and the radio as it was. 0, or an errno (lx_resume: the driver could not be had
++ * back, and stays down). Both return at once if the driver is not up.
++ */
++int	 lx_suspend(void);
++int	 lx_resume(void);
++
++#endif
+--- /dev/null
++++ b/bsd/sys/hk_qmi.h
+@@ -0,0 +1,246 @@
++/* kebab 0014: from Evsio0n/instantnoodle-xnu 7ae24f5 (APSL-2.0), unchanged. */
++/*
++ * QMI, the message protocol the firmware of Qualcomm's processors speaks (the Wi-Fi DSP's
++ * "WLFW" service among them): the helpers a client needs, under the names and with the meaning
++ * of Linux's <linux/soc/qcom/qmi.h>, so that a driver written for Linux -- ath11k's qmi.c --
++ * compiles against this header unchanged. The implementation (bsd/dev/hk_qmi.c) is ours,
++ * written from what the interface and the wire format are publicly described to be; nothing of
++ * Linux's implementation is in it.
++ *
++ * What is here: messages described by tables of struct qmi_elem_info and coded to and from C
++ * structures by them; a handle that owns a port of the IPC router (sys/hk_qrtr.h), looks a
++ * service up and tells its user when the service appears and goes; requests as transactions
++ * (init, send, wait or cancel) whose reply is decoded into the caller's structure; indications
++ * handed to handlers. What is not: serving (no qmi_add_server, no replies of our own).
++ *
++ * Only <stdint.h> types are used, so that the header does not care what the driver's own
++ * compatibility headers call a byte or a mutex.
++ *
++ * Who calls what from where: new_server, del_server and the indication handlers are called
++ * from the router's delivery thread, with no lock of the helpers held; they may send. A reply
++ * wakes the thread waiting in qmi_txn_wait().
++ */
++#ifndef _SYS_HK_QMI_H_
++#define _SYS_HK_QMI_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++/* ---- messages -------------------------------------------------------------------------------- */
++
++/* The first seven bytes of every message, little-endian. */
++#define QMI_REQUEST             0
++#define QMI_RESPONSE            2
++#define QMI_INDICATION          4
++#define QMI_HEADER_SIZE         7       /* type (1), transaction (2), message id (2), length of the rest (2) */
++
++/* The kind of an element of a message's description. */
++enum qmi_elem_type {
++	QMI_EOTI,                       /* the end of the table */
++	QMI_OPT_FLAG,                   /* a byte of the C structure, not of the message: whether the element after it is there */
++	QMI_DATA_LEN,                   /* the number of entries in the array after it: a uint32_t in C; elem_size 1
++	                                 * or 2 is its size in the message */
++	QMI_UNSIGNED_1_BYTE,
++	QMI_UNSIGNED_2_BYTE,
++	QMI_UNSIGNED_4_BYTE,
++	QMI_UNSIGNED_8_BYTE,
++	QMI_SIGNED_2_BYTE_ENUM,
++	QMI_SIGNED_4_BYTE_ENUM,
++	QMI_STRUCT,                     /* described by ei_array */
++	QMI_STRING,                     /* in C: characters and a zero in elem_len bytes */
++};
++
++enum qmi_array_type {
++	NO_ARRAY,
++	STATIC_ARRAY,                   /* always elem_len entries */
++	VAR_LEN_ARRAY,                  /* as many as the QMI_DATA_LEN element before it says, at most elem_len */
++};
++
++struct qmi_elem_info {
++	enum qmi_elem_type      data_type;
++	uint32_t                elem_len;       /* entries (for a string: bytes in C, the zero included) */
++	uint32_t                elem_size;      /* bytes of one entry in C; of a basic type, on the wire as well */
++	enum qmi_array_type     array_type;
++	uint8_t                 tlv_type;       /* at the top level: the type of the TLV the element is in */
++	uint32_t                offset;         /* where it is in the C structure */
++	const struct qmi_elem_info *ei_array;   /* QMI_STRUCT: its elements */
++};
++
++#define QMI_COMMON_TLV_TYPE     0
++
++/* The TLV of type 2 that every reply starts with. */
++struct qmi_response_type_v01 {
++	uint16_t result;
++	uint16_t error;
++};
++extern const struct qmi_elem_info qmi_response_type_v01_ei[];
++
++#define QMI_RESULT_SUCCESS_V01          0
++#define QMI_RESULT_FAILURE_V01          1
++
++#define QMI_ERR_NONE_V01                0
++#define QMI_ERR_MALFORMED_MSG_V01       1
++#define QMI_ERR_NO_MEMORY_V01           2
++#define QMI_ERR_INTERNAL_V01            3
++#define QMI_ERR_CLIENT_IDS_EXHAUSTED_V01 5
++#define QMI_ERR_INVALID_ID_V01          41
++#define QMI_ERR_ENCODING_V01            58
++#define QMI_ERR_DISABLED_V01            69
++#define QMI_ERR_INCOMPATIBLE_STATE_V01  90
++#define QMI_ERR_NOT_SUPPORTED_V01       94
++
++/*
++ * The coding by itself (the helpers below use it; tests call it directly). Both return the
++ * number of bytes of the message, header included, or a negative errno.
++ *   encode: `structure` by `ei` into `buffer` of `size` bytes, behind a header of that type,
++ *           message id and transaction;
++ *   decode: the message of `length` bytes at `buffer` by `ei` into `structure` (which the caller
++ *           has zeroed: what the message does not have is left as it is).
++ */
++int hk_qmi_encode(uint8_t type, uint16_t message, uint16_t transaction, const struct qmi_elem_info *ei, const void *structure,
++    void *buffer, size_t size);
++int hk_qmi_decode(const void *buffer, size_t length, const struct qmi_elem_info *ei, void *structure);
++
++/* ---- the router's addresses -------------------------------------------------------------------- */
++
++#ifndef AF_QIPCRTR
++#define AF_QIPCRTR              42
++#endif
++struct sockaddr_qrtr {
++	uint16_t sq_family;
++	uint32_t sq_node;
++	uint32_t sq_port;
++};
++
++/* ---- a handle, services, transactions ------------------------------------------------------------ */
++
++struct qmi_handle;
++struct qmi_txn;
++struct socket;                          /* (only ever a pointer here: what a handle's `sock` is called in Linux) */
++struct hk_qrtr_ops;                     /* transport selected for one handle */
++
++/* A server of a service that was looked up. */
++struct qmi_service {
++	unsigned int service, version, instance;
++	unsigned int node, port;
++	void *priv;                     /* the user's */
++	struct qmi_service *next;       /* the helpers' */
++};
++
++struct qmi_ops {
++	/* a server has appeared; a negative answer and it is forgotten again */
++	int (*new_server)(struct qmi_handle *qmi, struct qmi_service *service);
++	/* ... and has gone */
++	void (*del_server)(struct qmi_handle *qmi, struct qmi_service *service);
++	/* (the rest of Linux's structure, for sources that fill it in; never called here) */
++	void (*net_reset)(struct qmi_handle *qmi);
++	void (*msg_handler)(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, const void *data, size_t length);
++	void (*bye)(struct qmi_handle *qmi, unsigned int node);
++	void (*del_client)(struct qmi_handle *qmi, unsigned int node, unsigned int port);
++};
++
++/* What to do with a message that is no reply to a transaction; the list ends with an entry without fn. */
++struct qmi_msg_handler {
++	unsigned int type;              /* QMI_INDICATION (or QMI_REQUEST, QMI_RESPONSE) */
++	unsigned int msg_id;
++	const struct qmi_elem_info *ei;
++	size_t decoded_size;            /* of the C structure, which is made, filled in and freed around fn */
++	void (*fn)(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi_txn *txn, const void *decoded);
++};
++
++struct qmi_handle {
++	struct socket *sock;            /* what kernel_connect() is given; not NULL while the handle is in use */
++};
++
++struct qmi_txn {
++	struct qmi_handle *qmi;
++	uint16_t id;
++	int result;                     /* of decoding the reply */
++	const struct qmi_elem_info *ei; /* the reply's description, and ... */
++	void *dest;                     /* ... the structure it goes into */
++	struct qmi_txn *next;           /* the helpers' */
++	bool done, waiting;
++	/* Bound by qmi_send_request() before the transport may deliver a reply. */
++	bool bound;
++	uint32_t peer_node, peer_port;
++	uint16_t message;
++	int (*validate)(const void *data, size_t length);
++};
++
++/*
++ * `largest`: the biggest message that will be taken (bigger ones are dropped). 0, or a negative
++ * errno: -ENXIO where there is no router (hk_qmi_set_transport() has not been called).
++ */
++int qmi_handle_init(struct qmi_handle *qmi, size_t largest, const struct qmi_ops *ops, const struct qmi_msg_handler *handlers);
++/*
++ * The explicit-transport form is for handles that do not use the process-wide
++ * compatibility setting.  The transport object must remain valid until
++ * qmi_handle_release() returns.  Passing NULL has the same effect as having no
++ * transport selected and returns -ENXIO.
++ */
++int qmi_handle_init_transport(struct qmi_handle *qmi, size_t largest, const struct qmi_ops *ops,
++    const struct qmi_msg_handler *handlers, const struct hk_qrtr_ops *transport);
++void qmi_handle_release(struct qmi_handle *qmi);
++/* Ask for a service: ops->new_server is called for every server of it there is and will be. */
++int qmi_add_lookup(struct qmi_handle *qmi, unsigned int service, unsigned int version, unsigned int instance);
++
++/* A transaction: its number (not negative), or a negative errno. The reply will be decoded by `ei` into `structure`. */
++int qmi_txn_init(struct qmi_handle *qmi, struct qmi_txn *txn, const struct qmi_elem_info *ei, void *structure);
++/* Optional schema validation before decoding a matching response. Return zero
++ * or a negative errno. Called with the QMI lock held: do not sleep or call QMI.
++ * The legacy initializer above supplies no validator. */
++int qmi_txn_init_checked(struct qmi_handle *qmi, struct qmi_txn *txn,
++    const struct qmi_elem_info *ei, void *structure,
++    int (*validate)(const void *data, size_t length));
++/* A matching response may instead be decoded directly into a small summary.
++ * The caller owns this descriptor and its output through cancellation or wait.
++ * The decoder runs under the QMI lock and must not block. */
++struct hk_qmi_projection {
++	int (*decode)(const void *packet, size_t length, void *output);
++	void *output;
++};
++int hk_qmi_txn_init_projected(struct qmi_handle *, struct qmi_txn *, struct hk_qmi_projection *);
++/*
++ * Send the request of that transaction to `sq`, or with sq NULL to the server the handle was
++ * connected to. `largest`: the most the encoded message may take, header not counted.
++ */
++int qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi_txn *txn, int msg_id, size_t largest,
++    const struct qmi_elem_info *ei, const void *structure);
++/* Give a transaction up that will not be waited for. */
++void qmi_txn_cancel(struct qmi_txn *txn);
++/*
++ * Wait for the reply: what decoding it gave (not negative: the bytes decoded), -ETIMEDOUT, or
++ * the error of a reply that could not be decoded. The transaction is over either way.
++ */
++int hk_qmi_txn_wait_ms(struct qmi_txn *txn, uint64_t milliseconds);
++/* Single-owner nonblocking collector: 0 pending (still armed), 1 consumed,
++ * negative errno if this is not a live transaction. Do not concurrently wait. */
++int hk_qmi_txn_poll(struct qmi_txn *txn, int *decoded_result);
++
++/*
++ * Linux's qmi_txn_wait() takes the time in "jiffies", of which the caller's Linux has HZ a second.
++ * HZ is looked up where qmi_txn_wait() is used, so it is the caller's whatever it is (a number,
++ * a variable); a caller without one defines HK_QMI_JIFFIES_TO_MS(j) itself before this.
++ */
++#ifndef HK_QMI_JIFFIES_TO_MS
++#define HK_QMI_JIFFIES_TO_MS(j)    ((uint64_t)(j) * 1000 / HZ)
++#endif
++#define qmi_txn_wait(txn, timeout)      hk_qmi_txn_wait_ms((txn), HK_QMI_JIFFIES_TO_MS(timeout))
++
++/*
++ * The server that requests without an address go to. In Linux this is a connect() on the
++ * handle's socket, which is how ath11k does it; here that call is this one.
++ */
++int hk_qmi_connect(struct socket *sock, uint32_t node, uint32_t port);
++#ifndef HK_QMI_NO_KERNEL_CONNECT
++static inline int
++kernel_connect(struct socket *sock, void *address, __attribute__((unused)) int length, __attribute__((unused)) int flags)
++{
++	const struct sockaddr_qrtr *sq = address;       /* (a pointer of whatever type the caller's Linux has for it) */
++
++	return hk_qmi_connect(sock, sq->sq_node, sq->sq_port);
++}
++#endif
++
++#endif /* _SYS_HK_QMI_H_ */
+--- /dev/null
++++ b/bsd/sys/hk_qrtr_core.h
+@@ -0,0 +1,78 @@
++/* kebab 0014: from Evsio0n/instantnoodle-xnu 7ae24f5 (APSL-2.0), unchanged. */
++/*
++ * Transport-independent QRTR name service and port core.
++ *
++ * The caller serializes calls to one core instance.  A GLINK or MHI adapter
++ * only supplies emit(), which receives a complete v1 QRTR datagram.
++ */
++#ifndef _SYS_HK_QRTR_CORE_H_
++#define _SYS_HK_QRTR_CORE_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include <sys/hk_qrtr.h>
++
++#define HK_QRTR_CORE_MAX_PAYLOAD 8192u
++#define HK_QRTR_CORE_MAX_SERVERS 64u
++#define HK_QRTR_CORE_MAX_PORTS 16u
++#define HK_QRTR_CORE_MAX_LOOKUPS 4u
++#define HK_QRTR_CORE_FIRST_PORT 0x4000u
++#define HK_QRTR_CORE_NODE_US 1u
++
++typedef int (*hk_qrtr_core_emit_t)(void *context, const void *packet, size_t length);
++
++struct hk_qrtr_core_port {
++	uint32_t number;
++	hk_qrtr_receive_t receive;
++	hk_qrtr_server_t server;
++	void *context;
++	struct {
++		uint32_t service;
++		uint32_t instance;
++		bool asked;
++		bool fresh;
++	} lookups[HK_QRTR_CORE_MAX_LOOKUPS];
++};
++
++struct hk_qrtr_core_server {
++	uint32_t service;
++	uint32_t instance;
++	uint32_t node;
++	uint32_t port;
++	bool there;
++};
++
++struct hk_qrtr_core {
++	hk_qrtr_core_emit_t emit;
++	void *emit_context;
++	uint32_t local_node;
++	uint32_t peer_node;
++	uint32_t next_port;
++	bool hello_sent;
++	uint32_t packets_in;
++	uint32_t packets_out;
++	struct hk_qrtr_core_port ports[HK_QRTR_CORE_MAX_PORTS];
++	struct hk_qrtr_core_server servers[HK_QRTR_CORE_MAX_SERVERS];
++};
++
++void hk_qrtr_core_init(struct hk_qrtr_core *, uint32_t local_node,
++	 hk_qrtr_core_emit_t, void *emit_context);
++void hk_qrtr_core_reset(struct hk_qrtr_core *);
++/* The transport went away; keep local ports/lookups so an existing client can
++ * rediscover its services after the link comes back. */
++void hk_qrtr_core_link_down(struct hk_qrtr_core *);
++
++struct hk_qrtr_core_port *hk_qrtr_core_open(struct hk_qrtr_core *,
++	hk_qrtr_receive_t, hk_qrtr_server_t, void *context);
++int hk_qrtr_core_send(struct hk_qrtr_core *, struct hk_qrtr_core_port *,
++	uint32_t node, uint32_t to_port, const void *, size_t length);
++int hk_qrtr_core_lookup(struct hk_qrtr_core *, struct hk_qrtr_core_port *,
++	uint32_t service, uint32_t version, uint32_t instance);
++void hk_qrtr_core_close(struct hk_qrtr_core *, struct hk_qrtr_core_port *);
++void hk_qrtr_core_fresh(struct hk_qrtr_core *);
++int hk_qrtr_core_input(struct hk_qrtr_core *, const void *, size_t length);
++unsigned hk_qrtr_core_live_services(const struct hk_qrtr_core *);
++
++#endif /* _SYS_HK_QRTR_CORE_H_ */
+--- /dev/null
++++ b/bsd/sys/hk_qrtr.h
+@@ -0,0 +1,50 @@
++/* kebab 0014: from Evsio0n/instantnoodle-xnu 7ae24f5 (APSL-2.0), unchanged. */
++/*
++ * QRTR as the QMI helpers (sys/hk_qmi.h) need it: datagrams to and from a port of a node of
++ * Qualcomm's IPC router, and the question "where is that service".
++ *
++ * On the phone the router's other nodes are the processors beside ours (the Wi-Fi DSP is one), and
++ * the datagrams travel over GLINK; whoever implements that hands these four calls to the QMI
++ * helpers with hk_qmi_set_transport(). On a development machine a test puts a fake in the
++ * same place. Nothing here knows what is inside a datagram.
++ */
++#ifndef _SYS_HK_QRTR_H_
++#define _SYS_HK_QRTR_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++struct hk_qrtr_port;
++
++/*
++ * A datagram for the port has arrived from (node, port). The data is the caller's again on return.
++ */
++typedef void (*hk_qrtr_receive_t)(void *context, uint32_t node, uint32_t port, const void *data, size_t length);
++/*
++ * A server of a service that was asked for with lookup() has appeared at (node, port), or the one
++ * that was there has gone. Called once for each that exists when the question is asked, too.
++ */
++typedef void (*hk_qrtr_server_t)(void *context, bool arrived, uint32_t service, uint32_t version, uint32_t instance,
++    uint32_t node, uint32_t port);
++
++/*
++ * Both callbacks come from one thread at a time, never from interrupt context, and may sleep
++ * (the QMI helpers take a mutex in them and call their user's handlers from them). `context` is
++ * what open() was given.
++ */
++struct hk_qrtr_ops {
++	/* A port of our own node; NULL if there is none to be had. */
++	struct hk_qrtr_port *(*open)(hk_qrtr_receive_t receive, hk_qrtr_server_t server, void *context);
++	/* One datagram to (node, port); 0, or an errno. May sleep. Up to 8192 bytes. */
++	int (*send)(struct hk_qrtr_port *port, uint32_t node, uint32_t to_port, const void *data, size_t length);
++	/* Tell this port's `server` callback about the servers of that service, now and from now on; 0, or an errno. */
++	int (*lookup)(struct hk_qrtr_port *port, uint32_t service, uint32_t version, uint32_t instance);
++	/* No callback comes after this has returned. */
++	void (*close)(struct hk_qrtr_port *port);
++};
++
++/* The transport there is; NULL takes it away (handles made before keep the one they were made with). */
++void hk_qmi_set_transport(const struct hk_qrtr_ops *ops);
++
++#endif /* _SYS_HK_QRTR_H_ */
+--- /dev/null
++++ b/bsd/sys/hk_qrtr_mhi.h
+@@ -0,0 +1,45 @@
++/* kebab 0014: from Evsio0n/instantnoodle-xnu 7ae24f5 (APSL-2.0), unchanged. */
++/*
++ * QRTR over an MHI/IPCR channel.
++ *
++ * The MHI owner supplies one send callback and calls input() for complete
++ * inbound datagrams.  The adapter owns the transport-independent QRTR core;
++ * callers use ops() as the hk_qmi transport for this modem link.
++ */
++#ifndef _SYS_HK_QRTR_MHI_H_
++#define _SYS_HK_QRTR_MHI_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include <sys/hk_qrtr.h>
++#include <sys/hk_qrtr_core.h>
++
++typedef int (*hk_qrtr_mhi_send_t)(void *context, const void *packet, size_t length);
++
++struct hk_qrtr_mhi;
++struct hk_qrtr_mhi_port {
++	struct hk_qrtr_core_port *core_port;
++	struct hk_qrtr_mhi *owner;
++};
++
++struct hk_qrtr_mhi {
++	struct hk_qrtr_core core;
++	hk_qrtr_mhi_send_t send;
++	void *send_context;
++	bool up;
++	uint32_t dropped;
++	struct hk_qrtr_mhi_port ports[HK_QRTR_CORE_MAX_PORTS];
++};
++
++void hk_qrtr_mhi_init(struct hk_qrtr_mhi *, uint32_t local_node,
++	 hk_qrtr_mhi_send_t, void *send_context);
++void hk_qrtr_mhi_set_up(struct hk_qrtr_mhi *, bool up);
++void hk_qrtr_mhi_set_active(struct hk_qrtr_mhi *);
++int hk_qrtr_mhi_input(struct hk_qrtr_mhi *, const void *packet, size_t length);
++/* Deliver the current service snapshot to lookups made after discovery. */
++void hk_qrtr_mhi_fresh(struct hk_qrtr_mhi *);
++const struct hk_qrtr_ops *hk_qrtr_mhi_ops(void);
++
++#endif /* _SYS_HK_QRTR_MHI_H_ */
+--- /dev/null
++++ b/bsd/sys/hk_qrtr_wire.h
+@@ -0,0 +1,156 @@
++/* kebab 0014: from Evsio0n/instantnoodle-xnu 7ae24f5 (APSL-2.0), unchanged. */
++/*
++ * Strict, allocation-free QRTR wire decoding shared by the GLINK and MHI
++ * transports.  This file knows the packet header only; service tables,
++ * ports, callbacks and QMI remain above it.
++ */
++#ifndef _SYS_HK_QRTR_WIRE_H_
++#define _SYS_HK_QRTR_WIRE_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define HK_QRTR_WIRE_VERSION_1       1u
++#define HK_QRTR_WIRE_VERSION_2       3u
++#define HK_QRTR_WIRE_PORT_CONTROL    0xfffffffeu
++#define HK_QRTR_WIRE_PORT_CONTROL_16 0xfffeu
++#define HK_QRTR_WIRE_PORT_LEGACY     0xffffu
++
++enum hk_qrtr_wire_type {
++	HK_QRTR_WIRE_DATA        = 1,
++	HK_QRTR_WIRE_HELLO       = 2,
++	HK_QRTR_WIRE_BYE         = 3,
++	HK_QRTR_WIRE_NEW_SERVER  = 4,
++	HK_QRTR_WIRE_DEL_SERVER  = 5,
++	HK_QRTR_WIRE_DEL_CLIENT  = 6,
++	HK_QRTR_WIRE_RESUME_TX   = 7,
++	HK_QRTR_WIRE_NEW_LOOKUP  = 10,
++	HK_QRTR_WIRE_DEL_LOOKUP  = 11,
++};
++
++struct hk_qrtr_wire_datagram {
++	uint32_t version;
++	uint32_t type;
++	uint32_t from_node;
++	uint32_t from_port;
++	uint32_t to_node;
++	uint32_t to_port;
++	bool confirm;
++	size_t header_length;
++	size_t payload_length;
++	const uint8_t *payload;
++};
++
++struct hk_qrtr_wire_control {
++	uint32_t command;
++	uint32_t words[4];
++};
++
++static inline uint16_t
++hk_qrtr_wire_le16(const uint8_t *p)
++{
++	return (uint16_t)p[0] | (uint16_t)p[1] << 8;
++}
++
++static inline uint32_t
++hk_qrtr_wire_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++static inline uint32_t
++hk_qrtr_wire_port(uint32_t port)
++{
++	return port == HK_QRTR_WIRE_PORT_CONTROL || port == HK_QRTR_WIRE_PORT_CONTROL_16 ||
++	    port == HK_QRTR_WIRE_PORT_LEGACY ?
++	    HK_QRTR_WIRE_PORT_CONTROL : port;
++}
++
++/*
++ * Decode one complete datagram. QRTR v2 counts optional header bytes in
++ * optlen. The payload size excludes the fixed header and options. The wire packet must contain
++ * exactly the four-byte-aligned payload; a truncated or trailing packet is
++ * rejected.  max_payload is a caller-owned bound, normally 8192.
++ */
++static inline int
++hk_qrtr_wire_decode(const void *packet, size_t length, size_t max_payload,
++    struct hk_qrtr_wire_datagram *out)
++{
++	const uint8_t *p = packet;
++	size_t header_length, padded;
++	uint32_t size;
++
++	if (p == NULL || out == NULL || length == 0 || (length & 3u) != 0) {
++		return -1;
++	}
++	if (p[0] == HK_QRTR_WIRE_VERSION_1) {
++		if (length < 32) {
++			return -1;
++		}
++		out->version = hk_qrtr_wire_le32(p);
++		if (out->version != HK_QRTR_WIRE_VERSION_1) {
++			return -1;
++		}
++		out->type = hk_qrtr_wire_le32(p + 4);
++		out->from_node = hk_qrtr_wire_le32(p + 8);
++		out->from_port = hk_qrtr_wire_port(hk_qrtr_wire_le32(p + 12));
++		out->confirm = hk_qrtr_wire_le32(p + 16) != 0;
++		size = hk_qrtr_wire_le32(p + 20);
++		out->to_node = hk_qrtr_wire_le32(p + 24);
++		out->to_port = hk_qrtr_wire_port(hk_qrtr_wire_le32(p + 28));
++		header_length = 32;
++	} else if (p[0] == HK_QRTR_WIRE_VERSION_2) {
++		uint32_t from_port, to_port;
++
++		if (length < 16) {
++			return -1;
++		}
++		header_length = 16u + (size_t)p[3];
++		if (header_length > length) {
++			return -1;
++		}
++		out->version = p[0];
++		out->type = p[1];
++		out->confirm = (p[2] & 1u) != 0;
++		size = hk_qrtr_wire_le32(p + 4);
++		out->from_node = hk_qrtr_wire_le16(p + 8);
++		from_port = hk_qrtr_wire_le16(p + 10);
++		out->to_node = hk_qrtr_wire_le16(p + 12);
++		to_port = hk_qrtr_wire_le16(p + 14);
++		out->from_port = hk_qrtr_wire_port(from_port);
++		out->to_port = hk_qrtr_wire_port(to_port);
++	} else {
++		return -1;
++	}
++
++	if (size == 0 || size > max_payload || size > length - header_length) {
++		return -1;
++	}
++	padded = (size + 3u) & ~(size_t)3u;
++	if (padded > length - header_length || length != header_length + padded) {
++		return -1;
++	}
++	out->header_length = header_length;
++	out->payload_length = size;
++	out->payload = p + header_length;
++	return 0;
++}
++
++/* Decode the command and up to four little-endian control words. */
++static inline int
++hk_qrtr_wire_control_decode(const struct hk_qrtr_wire_datagram *datagram,
++    struct hk_qrtr_wire_control *out)
++{
++	if (datagram == NULL || out == NULL || datagram->payload == NULL || datagram->payload_length < 4) {
++		return -1;
++	}
++	out->command = hk_qrtr_wire_le32(datagram->payload);
++	for (unsigned i = 0; i < 4; i++) {
++		out->words[i] = datagram->payload_length >= 8 + (size_t)i * 4 ?
++		    hk_qrtr_wire_le32(datagram->payload + 4 + (size_t)i * 4) : 0;
++	}
++	return 0;
++}
++
++#endif /* _SYS_HK_QRTR_WIRE_H_ */
+--- /dev/null
++++ b/bsd/sys/hk_sta.h
+@@ -0,0 +1,132 @@
++/* kebab 0014: from Evsio0n/instantnoodle-xnu 7ae24f5 (APSL-2.0), unchanged. */
++/*
++ * Darwin-on-redwood: the station boundary.
++ *
++ * On one side whatever does the scanning and the joining with a radio: the station logic over
++ * ath11k on the phone (wifi/lx in the repository). On the other whoever wants a network: the
++ * Apple80211 requests of iOS's Wi-Fi side, answered in bsd/dev/hk_apple80211.c, and the
++ * kernel's own join of the network it was given in a file (bsd/dev/hk_wifi.c). Frames do
++ * not pass here, and neither does "the link is up": those go through bsd/sys/hk_net.h,
++ * which the station side calls itself.
++ *
++ * Between the two stands bsd/dev/hk_sta.c: one thread, on which every call into the station
++ * side is made, one at a time, and what the last scan heard, kept for whoever asks.
++ *
++ * Nothing but C's own types here: the station side is not compiled as XNU's code.
++ */
++#ifndef _SYS_HK_STA_H_
++#define _SYS_HK_STA_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define HK_STA_ELEMENTS_MOST       1024
++
++/* One access point, as a scan heard it. */
++struct hk_sta_bss {
++	uint8_t bssid[6];
++	uint8_t ssid[32], ssid_length;
++	uint16_t frequency;                     /* MHz */
++	int16_t rssi;                           /* dBm */
++	uint16_t beacon_interval;               /* in units of 1024 microseconds */
++	uint16_t capability;                    /* the beacon's capability field */
++	uint32_t age_ms;                        /* how long ago it was last heard */
++	uint16_t elements_length;               /* the beacon's information elements as received: who asks */
++	uint8_t elements[HK_STA_ELEMENTS_MOST];    /* reads the network's protection out of them itself */
++};
++
++/* What to scan for. All zero: every channel, the radio's own way. */
++struct hk_sta_scan {
++	uint8_t ssid[32], ssid_length;          /* ask for this network by name (a hidden one answers only then) */
++	uint16_t frequencies[64], frequency_count;      /* only these channels */
++	bool passive;                           /* only listen */
++	uint16_t dwell_ms;                      /* on each channel; 0: the radio's own */
++};
++
++enum { HK_STA_OPEN, HK_STA_WPA2_PSK };     /* WPA2_PSK: a passphrase (or its key) -- WPA3's SAE too, which takes the passphrase */
++
++struct hk_sta_join {
++	uint8_t ssid[32], ssid_length;
++	uint8_t bssid[6];                       /* all zero: the access point of that name heard best */
++	int security;
++	int akm;                                /* the key management asked for (00-0f-ac-n: 2 PSK, 6 PSK-SHA256, 8 SAE); 0: the station's choice */
++	uint8_t address[6];                     /* ours for this network (iOS's private Wi-Fi address); all zero: the radio's own */
++	uint8_t pmk[32];                        /* WPA2 with a passphrase: the key made of the passphrase and the name ... */
++	uint8_t passphrase[64], passphrase_length;      /* ... or, if this is not empty, the passphrase itself */
++};
++
++enum hk_sta_phase { HK_STA_OFF, HK_STA_IDLE, HK_STA_SCANNING, HK_STA_JOINING, HK_STA_JOINED };
++
++struct hk_sta_state {
++	enum hk_sta_phase phase;
++	struct hk_sta_bss bss;             /* the network joined or being joined */
++	int last_error;                         /* why the last join failed or the network was lost (an errno); 0: it was not */
++};
++
++#define HK_STA_CHANNEL_PASSIVE     1u      /* the radio may only listen there */
++#define HK_STA_CHANNEL_RADAR       2u      /* ... and has to look out for radar */
++
++struct hk_sta_channel {
++	uint16_t frequency;                     /* MHz */
++	uint16_t flags;
++};
++
++/*
++ * What the station side supplies. All but state() are called on one thread, one at a time, and
++ * may take as long as the thing takes: scan() returns when the scan is over, join() when frames
++ * can pass or it is known why not. Each gives 0 or an errno.
++ */
++struct hk_sta_ops {
++	int (*power)(bool on);                  /* off: leave the network, stop the radio; on: start it */
++	int (*scan)(const struct hk_sta_scan *what);
++	void (*heard)(void (*each)(const struct hk_sta_bss *bss, void *context), void *context);   /* by the last scan */
++	int (*join)(const struct hk_sta_join *what);
++	int (*leave)(void);
++	void (*state)(struct hk_sta_state *state);         /* on any thread; does not sleep */
++	unsigned (*channels)(struct hk_sta_channel *channels, unsigned most);      /* what the radio may tune to */
++	uint8_t address[6];
++};
++
++/* What happens, said to whoever listens (the Apple80211 side). */
++enum hk_sta_event {
++	HK_STA_POWER,                      /* status: 1 on, 0 off */
++	HK_STA_SCAN_DONE,                  /* status: 0, or the scan's errno */
++	HK_STA_JOIN_DONE,                  /* status: 0, or the join's errno */
++	HK_STA_LINK,                       /* status: 1 a network is joined, 0 it has been left when asked,
++	                                         * an errno: it was lost (the access point showed us the door) */
++};
++
++#ifdef KERNEL
++/* ---- the station side ---- */
++void     hk_sta_attach(const struct hk_sta_ops *ops);         /* NULL: it is going away (waits for a call under way) */
++void     hk_sta_lost(int error);                                   /* the network joined is gone by itself */
++
++/* ---- who wants a network: each asks and returns; the outcome is an event. 0, or an errno ---- */
++bool     hk_sta_present(void);
++int      hk_sta_ask_power(bool on);
++int      hk_sta_ask_scan(const struct hk_sta_scan *what);
++int      hk_sta_ask_join(const struct hk_sta_join *what);
++/* ... and joined again whenever the radio is turned on, until some other network is asked for */
++int      hk_sta_ask_join_standing(const struct hk_sta_join *what);
++int      hk_sta_ask_leave(void);
++bool     hk_sta_busy(void);                                        /* something asked for is not over yet */
++bool     hk_sta_powered(void);
++/* the `index`th access point the last scan heard: true, or false when there are not that many */
++bool     hk_sta_heard(unsigned index, struct hk_sta_bss *bss);
++void     hk_sta_state(struct hk_sta_state *state);
++unsigned hk_sta_channels(struct hk_sta_channel *channels, unsigned most);
++bool     hk_sta_address(uint8_t *address);
++/*
++ * The system's sleep (bsd/dev/hk_wifi.c): the station's calls held, the network left and the radio stopped -- iOS
++ * is told the link is down, not that the radio is off; true if it was on. And after it: the calls go on, the radio
++ * is on again if it was, and the standing network is joined again.
++ */
++bool     hk_sta_suspend(void);
++void     hk_sta_resume(bool was_on);
++
++/* ---- the listener: bsd/dev/hk_apple80211.c ---- */
++void     hk_apple80211_event(enum hk_sta_event event, int status);
++void     hk_apple80211_summary(void);                              /* what was asked in this run, to the log */
++#endif
++
++#endif
