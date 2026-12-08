@@ -1356,6 +1356,51 @@ Sources: our device tree (`work/wifi-research/kebab-live.dts`), the fork's `docs
 
 **Seen 2026-12-07 (owner's pointer): [atomsprout/vphone-windows](https://github.com/atomsprout/vphone-windows)** (MIT). It runs an iOS 27 virtual iPhone in QEMU TCG on Windows. Its GPU path is paravirtual: Apple's `apple-gfx` guest driver (taken from cloudOS) feeds a host-side Metal-to-Vulkan layer (reims-vgpu, metal2vulkan). On bare-metal SM8250 there is no host side, so it doesn't drop in. At most its Metal-to-Vulkan translator could be a reference if we ever run Mesa/Turnip under route 2. Its README says nothing about Wi-Fi or activation. Only the README was read.
 
+### GPU feasibility under this route's rules (2026-12-08)
+
+The question (owner): would GPU rendering fix the display bands properly, and is it within reach? The bands, the wrong blurs and the grey app-switcher snapshots all come from CoreAnimation's CPU renderer (Phase 8 notes), which a Metal renderer would replace. The rules in force: real AMFI, only Apple's trust caches ("no cdhash is added or rewritten", `tools/kebab-trust-bundle.py`), an unmodified System volume, no code injected into Apple's processes.
+
+Sources:
+- Read-only on the Mac: the 20H392 root and OS-cryptex images mounted at `/tmp/rootfs20H392` and `/tmp/cryptex20H392`, and the upstream UniXNU checkout (`f383c9f`).
+- On the web, by a research agent (pages read, nothing cloned): HakiOS branch `main` (the iOS 16.5 line), UniXNU's docs and patches, `yecw/UniXNU-kebab-4k`, `rui12366B/UniXNU-gts7xlwifi` and the Adreno650 forks.
+
+**How iOS 16.7.16 loads a GPU driver (our image):**
+- **Metal's `MTLRegisterDevices`** matches `IOAcceleratorES` services. It reads their `MetalPluginName` and loads `/System/Library/Extensions/<name>.bundle`, then the class named by `MetalPluginClassName`.
+  - Our kernel would publish that service, so the name is ours to choose, but the folder is fixed on the System volume.
+  - OpenGL ES offers no way round this: it is `AppleMetalGLRenderer.bundle`, running on Metal.
+- **backboardd** (the render server) is an Apple platform binary: ad hoc, trusted through the trust cache, sandboxed, with no library-validation exemption. Any GPU driver it loads must therefore be platform-trusted code too.
+- **QuartzCore 16.7.16 ships `default.metallib`** with 141 AIR functions (`air64-apple-ios16.7.0`). HakiOS on 16.5 had only a pipeline library and had to build a metallib from a later OS; we would not.
+
+**How every port with a GPU UI does it:**
+
+| Port | OS | How the GPU driver gets into backboardd | Code signing |
+|---|---|---|---|
+| HakiOS / OnePlus 8 | iOS 16.5 | Kernel-forced `DYLD_INSERT_LIBRARIES`; GLES by swapping EAGLContext methods; Metal through a `MetalPluginName` bundle symlinked into a rebuilt, unsealed system image | AMFI replaced by an allow-all stand-in; own code unsigned |
+| UniXNU (Tab S7+, alioth, the 8 Pro) | iPadOS 17 | `MetalPluginName=NativeAdrenoMetal`. A kernel patch union-mounts `/private/var/ngpu/addons` (Data) over `/System/Library/Extensions`. The accelerator is named `AGXAccelerator` so Apple's sandbox profiles accept it, plus a sandbox-grant patch. | Apple's AMFI kept, but with an owner trust module (the plug-in's, Turnip's and adrenoprobed's cdhashes) added to Apple's caches; `no-lc=1` (launch constraints off) for some daemons; `text_fixups` patching signed QuartzCore pages (the Tab S7+ has 12) |
+
+- The Tab S7+ has log evidence (backboardd, SpringBoard and others open the GPU client, with 0 refusals). Rotation resets the SoC.
+- None of them loads its own GPU driver with only Apple's trust caches and an unchanged `/System`.
+
+**The 8T on iPadOS 17** (`yecw/UniXNU-kebab-4k`, last commit 2026-12-06):
+- SpringBoard is exec'd, and the display hardware starts and paints test bands, but no client opens the display: no UI on screen yet.
+- The GPU has never been tried there (`CONFIG_XNU_NATIVE_ADRENO=n`). No touch, Wi-Fi or battery.
+- It runs with an owner trust cache, `no-lc=1`, an unsealed root and a shared-cache signature-check bypass.
+- Switching would still erase our install (see the evaluation below).
+
+**Verdict:**
+1. **Under the current rules, a GPU is not possible on this route, however much kernel work goes in.** Metal only loads from the sealed System volume, and backboardd only maps Apple-trusted code.
+2. **With UniXNU's model it becomes possible on iOS 16.7.16.** That means an owner trust module with only our own GPU code (the Metal plug-in, Turnip), an overlay or link for the bundle under `/System/Library/Extensions`, and the accelerator named so that Apple's sandbox accepts it. AMFI stays on and no Apple code is patched. The work:
+   - **Kernel:** an A650 driver in our 16K-page fork (the fork's GPU bring-up isn't reproducible here: the LOWDMA/ZAP prerequisites; the donors are the 4K-page UniXNU Adreno650 and HakiOS's `hk_adreno.c`).
+   - **Userland:** Turnip plus AdrenoMetal for 16.7.16 (HakiOS's `adrenometal-ios16.patch` shows AdrenoMetal builds against the 16.5 SDK).
+   - **Size:** months, as the earlier estimate said: the window server on the GPU in roughly 1–2, Metal for all apps in 2–4.
+   - **Open risk:** whether QuartzCore needs patching for a non-Apple device's display formats, as the Tab S7+'s text fixups suggest. That would be patching Apple's code: over the line.
+3. **iPadOS 17 is no shortcut today:** the 8T has no UI there yet, and no GPU has been tried on it.
+
+**Decision for the owner:**
+- **A:** keep the rules and accept the CPU renderer's limits.
+- **B:** allow a narrow owner trust module for our own GPU code and start a GPU project. The kernel driver needs no rule change and could come first; the rule change matters only when the userland driver loads.
+- **C:** revisit the iPadOS 17 route once the 8T shows UI there.
+
 ### iPadOS 17 route evaluation (2026-12-07)
 
 Sources: read-only review of `~/kebab/UniXNU` (upstream, f383c9f, 2026-12-04) and `~/kebab/UniXNU-kebab-4k` (yecw, 4e939b8, 2026-12-06) on the Mac, plus the public SM8250 port repos. "Claim" = README prose; "evidence" = committed logs or images.
