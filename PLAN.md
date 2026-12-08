@@ -1337,6 +1337,29 @@ The status bar's battery is drawn red and empty: iOS has no power source. The On
   - `BATTEMPTY`, then unplugging, powers it off cleanly.
   - The next boot mounts Data normally.
 
+**Cold starts (seen once 0027 made a real power-off possible, 2026-12-08):** until now every boot was a warm restart (fastboot, `REBOOT`). The power-key start after run 38's battery test showed two differences:
+- **Volume-down:** the boot chain left PM8150 GPIO7 with the pull-down (`DIG_PULL_CTL` 0xc642 = 0x04), so the fork's keys driver withheld volume-down. Warm starts, including one triggered by the cable, leave the pull-up (0x00). This explains the old note on the 7 December boot.
+  - **Compat patch 0028** (`tools/patch-kebab-keys-pullup.py`): `/chosen/hios-keys-pullup` = 1 also turns on the fork's existing gated repair (`kebab_keys_gpio_write`; the boot arguments are full).
+  - The repair writes `DIG_PULL_CTL` = 0x00 (`PMIC_GPIO_PULL_UP_30`, the vendor device tree's `bias-pull-up`), only when GPIO7 is an enabled input with the pull-down, and reads it back.
+  - A PMIC write: owner's OK needed. **Owner: "Yes, turn it on".**
+  - **Run 39** (kernel 38, `kebab-p39keys.img` 23475c9e…, ADT `kernel.macho-keys.adt` 65ee3175… = the battery ADT + `hios-keys-pullup` = 1):
+    - **Warm start:** the pull-up was already there; nothing was written.
+    - **Cold start** (powered off unplugged, started with the power key): "GPIO7 pull repair: DIG_PULL_CTL 0xc642 0x04 -> 0x00 … verified: readback 0x00", and volume-down was enabled.
+    - **But no presses arrived** (owner: "nothing"). The log is complete (power presses are in it), and GPIO7's `RT_STS` (0xc610) stayed 0x01. On warm starts a press reads 0x00.
+    - **Suspect:** the driver samples the interrupt real-time status, which follows the pin only once the pin's interrupt is set up. Linux reads `STATUS1` bit 0 instead, and a cold start may leave the interrupt unset.
+    - **0028 now also adds `KEYS?`:** GPIO6/GPIO7's status, interrupt, mode, power-source, pull and enable registers plus PON `RT_STS`, reads only, to compare warm and cold starts.
+  - **Run 40** (kernel 39, `kebab-p40keys.img` f71d5c35…, the same keys ADT): **volume-down works after a cold start.**
+    - **Warm start:** GPIO6 and GPIO7 are identical: `STATUS1` 0x81, `RT_STS` 0x01, no interrupt set up (0x11–0x15 all 0), mode 0, `DIG_VIN` 1, pull 0, `OUT_CTL` 1, EN 0x80. Holding volume-down drops GPIO7 to `STATUS1` 0x80 and `RT_STS` 0x00. So `RT_STS` follows the pin without an interrupt; the suspect was wrong.
+    - **Cold start:**
+      - The repair ran again (0x04 → 0x00, verified), after which every GPIO7 register matched the warm start.
+      - Held, GPIO7 read 0x80/0x00 and the driver logged "volume-down PRESSED".
+      - Each press went to iOS as a key report (`KEBAB HID: report role=1 … keys=4`, result 0).
+      - Owner: side + volume-down brings up the power-off slider.
+    - **Run 39's cold-start test logged no presses at all;** most likely the key was pressed before the keys driver was polling.
+    - **iOS can't change the volume, from the keys or from Control Center:** there is no audio on this route.
+- **Brightness:** the DSI probe that qualifies DCS 51 brightness writes refused (`DSIPROBE: result error=95 count=0`); warm boots pass (`error=0`, 399/349/399). So display-off is only a black frame at full brightness, and the panel's faulty columns stay bright when the screen is off (owner noticed).
+  - Error 95 is the fork's precondition check in `kebab_dsi_pio_transfer`. Which condition fails on a cold start is not yet known. Workaround: any warm restart.
+
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
 Sources: our device tree (`work/wifi-research/kebab-live.dts`), the fork's `docs/BLUETOOTH-*-20261031.md` and kernel tree, and the OnePlus 8 port's `docs/subsystems/power.md` and `bluetooth.md` (fetched read-only; its `HKBattery.cpp`, `instantnoodle_battery.c`, `hk_bt.c` aren't in our checkout).
