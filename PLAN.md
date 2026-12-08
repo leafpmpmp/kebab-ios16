@@ -1166,7 +1166,43 @@ Risks: heat (hence the guard, and watching the phone); a firmware limit on the t
     - `FBREPAINT`: `FBCHECK`, then the vsync timer copies the last swap again.
   - **Interpretation:** differing rows that a repaint clears mean a copy-time problem. A band with no differing rows is in iOS's own surface.
 - **Also seen (owner, 2026-12-08 afternoon, photo):** in the app switcher every card except the current app is a solid grey. Those cards are snapshots that iOS renders offscreen, so this is a different failure from the bands.
-  - Not yet looked into. Candidates: snapshot rendering in the software render server, or a missing hardware scaler (`IOSurfaceAccelerator`) that SpringBoard uses for snapshots.
+  - **Fixed 2026-12-08 (run 48):** both candidates were real. SpringBoard was refused the scaler (0031), and the CPU renderer can't draw into the 10-bit snapshot format that the P3 gamut asked for (0032, ADT gamut `sRGB` and a MobileGestalt cache reset). Details below.
+  - **Investigation (owner: "App switcher cards", 2026-12-08):**
+    - No userland message about snapshots, sandbox denials or scalers reaches the console (only launchd's do).
+    - The shared cache has SplashBoard's `XBApplicationSnapshot*` classes, `CARenderServerRenderDisplay`, `_UICreateScreenUIImage`, and `AppleM2ScalerCSCDriver` (the hardware scaler `IOSurfaceAccelerator` opens). That is a candidate, not proof.
+    - The fork's IOKit observer only watches FairPlay's daemon (32 events).
+    - **Compat patch 0030** (`tools/patch-kebab-iokit-misses.py`) records every IOKit lookup that finds nothing and every open that fails, by process and query, each once with a count. `IOMISS?` prints the table and empties it. Plan: dump, have an app open and the switcher shown, dump again.
+    - **Run 43** (kernel 42, `kebab-p43miss.img` ae2255c1…):
+      - **The boot dump:** 110 kinds of miss, mostly absent hardware (NFC, cameras, SMC, baseband). backboardd asked for `IOAcceleratorES` 302 times.
+      - **The dump after two apps and the switcher (64 kinds):** `SpringBoard open KebabSoftwareScaler type 0 -> 0xe00002e2` and the same from CollectionsPoster (`kIOReturnNotPermitted`).
+      - **What that is:** `KebabSoftwareScaler` (`KebabSoftwareScaler.cpp`) is the fork's CPU stand-in for `AppleM2ScalerCSCDriver`, i.e. iOS 16's `IOSurfaceAccelerator` ABI. Its `ksc_authorized()` admits exactly one executable, 20H392's backboardd (UUID 70B72340-737A-3973-8B47-4E9970F4ECB9, confirmed from the root image), as uid 501. So SpringBoard, which scales the app snapshots, is refused.
+      - The fork's reason ("both global IDs are only exposed to the exact original compositor task") protects nothing: its IOSurface root lets any client look up any surface by id (selector 4).
+    - **Compat patch 0031** (`tools/patch-kebab-scaler-springboard.py`) also admits 20H392's SpringBoard (UUID E1A4FE7D-29FF-3269-B3AB-50AED40C4495), uid 501. The open log names the process.
+    - **Run 44** (kernel 43, `kebab-p44scaler.img` e060e318…): **SpringBoard opens the scaler now** ("original SpringBoard CPU client opened", 6 times). Owner: the cards are still grey.
+      - **Its requests:** 1125×2436 → 787×1705 or → 282×609 (the snapshot sizes), flags 0x3000. Every one ends `result=0xe00002c7 validation=2` (`KSC_UNSUPPORTED`).
+      - **What passes:** the flags (0x3480 mask, filter 0x2000) and the reserved bytes (`reserved-first` none). Both layouts are 4 bytes per pixel, 1×1 elements, one plane.
+      - **What's left is the pixel format.** `ksc_extent()` takes only `BGRA` and the fork's `w40a`, and the log line didn't print the formats, so 0031 now adds them.
+      - **Also:** CollectionsPoster (the wallpaper extension) is still refused. The owner sees the grey placeholder dimmed more the further right the card sits.
+    - **Run 45** (kernel 44, `kebab-p45fmt.img` 5ab7112c…): every snapshot transfer is **`0x77333072` 'w30r' to 'w30r'**. That is CoreVideo's 30RGBLEPackedWideGamut, Metal's BGR10_XR: one LE 32-bit word per pixel, B bits 0–9, G 10–19, R 20–29, two padding bits. It uses w40a's extended-range code (384 = 0.0, 894 = 1.0). So the request is a plain downscale in the iPhone X's wide-colour format, which the scaler doesn't know.
+    - **Compat patch 0032** (`tools/patch-kebab-scaler-w30r.py`) makes w30r (4 bytes per element, one plane) a third scaler format, through the w40a path: code → linear (the existing table) → bilinear → nearest code. No alpha: it reads as opaque, and the padding is written as 11. `kpf_write_pixel()` stores a w30r pixel as one word. The first two transfers log the code ranges and padding values.
+      - **Host test** (the real headers, g++): all 1024 codes round-trip unchanged. A 1125×2436 → 787×1705 gradient lands on its exact corner codes in about 70 ms, and no byte past the row width is written. BGRA still validates, and w30r with 8 bytes per element is refused.
+    - **Run 46** (kernel 45, `kebab-p46w30r.img` 4d69868e…): every transfer now succeeds (`result=0x0`), but the cards are still grey (owner). The storage report shows why: **every source pixel is 0**, padding bits included (`code-min=0,0,0 code-max=0,0,0 padding-00=2740500` = 1125×2436). Nothing ever drew into SpringBoard's snapshot surface, so the scaler shrinks a blank image.
+    - **Why the snapshot is blank** (20H392 shared cache, extracted on the Mac to `/private/tmp/dsc20H392`, read with otool):
+      - FrontBoardServices `-[_FBSSnapshot _synchronizedCaptureWithCompletion:]` sets `kCASnapshotFormatWideGamut` = (display configuration `colorGamut` == P3) and `kCASnapshotFormatOpaque` = the scene's opacity. QuartzCore `CARenderServerCreateSnapshots` turns those into the surface format: wide and opaque → `w30r`, wide and not opaque → `b3a8`, otherwise `BGRA`. backboardd renders into it (`CARenderServerSnapshot`).
+      - The software renderer accepts only one destination format. `CA::OGL::SWContext::create_surface_from_iosurface` returns NULL unless the format index is 1, and `CA::Render::fourcc_to_format` maps only `BGRA` to 1. So a `w30r` snapshot is never drawn.
+      - The gamut chain: `FBSDisplayMode` ← `-[CADisplayMode colorGamut]` = P3 if `-[CADisplay supportsExtendedColors]`. On the server that is bit 3 of the `IOMFBDisplay` flags word (+0x220), set in the `AppleDisplay` constructor when **`CADeviceUseCIF10()`**, the deep framebuffer.
+      - `CADeviceUseCIF10()` = MobileGestalt `Aixt/MEN2O2B7f+8m4TxUA`. backboardd's preference `CAEnableDeepFramebuffer` (`kCFPreferencesCurrentApplication`) can override it. libMobileGestalt answers that key as **`IODeviceTree:/product/artwork-display-gamut` == "P3"** (absent → false; device class 6 shortcuts to P3).
+      - **Our ADT has `artwork-display-gamut = "P3"`**, inherited from the iPhone X tree. So the deep framebuffer is on, the display claims extended colour, SpringBoard asks for `w30r`, and the CPU renderer skips it.
+      - The fork knew this lever: `hios-ca-sdr-preference` (kebab_bootdiag.c) is a pinned rewrite of `com.apple.backboardd.plist` (backups named "sdr8"), and historical tests pass `-CAEnableDeepFramebuffer` to backboardd. CoreFoundation has no command-line preferences source, so only the file would work.
+      - **Read-only capture** (`captures/p46gamut`, gitignored): the MobileGestalt cache (7,980 B) has the key neither in `CacheExtra` nor visibly elsewhere. `com.apple.backboardd.plist` exists (175 B, uid 501, 0600, only `BKDigitizerPersistentServiceProperties`).
+    - **Run 47** (kernel 45, `kebab-p47srgb.img` 79f06086…): ADT `kernel.macho-srgb.adt` (d512e390…) = the panel-off ADT with **`/product/artwork-display-gamut` "P3" → "sRGB"** (`tools/kebab-adt-product.py`, checked by undoing). That is what our 8-bit BGRA display path really is, and nothing is written on the phone.
+      - **Result:** the snapshots are still `w30r` and blank. The owner sees the previous app's card white instead of grey (probably SplashBoard's fallback image; not checked). The MobileGestalt cache captured on run 47 (`captures/p47gamut`) is byte-identical to run 46's (inode 83886, 7,980 B, `648f26a4…`), so MobileGestalt never re-read the device tree and kept answering P3 from its cache.
+    - **Run 48** (kernel 45, `kebab-p48mg.img` 014f9e9c…): ADT `kernel.macho-srgbmg.adt` (3f40b91f…) = the sRGB ADT plus the fork's **`/chosen/hios-mg-cache-reset`**. That is 64 bytes, `'MGID'`, version 1, size 7,980, inode 83886, and the SHA-256 of the captured cache. It's built from `captures/p47gamut/s6-a0.bin` and added with `tools/kebab-adt-chosen.py`. The project did the same after the `display-scale` change.
+      - Kernel: `KEBAB MG RESET: exact old cache moved exclusively; backup digest verified and fsync complete`. The old cache stays on the phone as `com.apple.MobileGestalt.plist.hios-before-iphone-x-20261102`; the offline-Setup plan had used a different backup name. The boot was normal, with only bluetoothd's usual exit.
+      - **Owner, with a photo: the switcher cards show the apps** (Settings, Safari, Files). Log: every snapshot surface is `BGRA`, 1125×2436 → 787×1705 and 282×609 → 94×203. All 11 transfers end `result=0x0`, and SpringBoard also writes `JPEG` and `420f` copies.
+      - **Left over:** cards further left get a white haze; in iOS they should be dimmed darker (the owner noticed the same gradient on the grey cards). That is the switcher's dimming or material layer drawn by the CPU renderer, the same family as the wrong blurs. Not chased.
+      - **From now on**, images use `kernel.macho-srgb.adt` (no reset property). The reset is pinned to the old inode, so `kernel.macho-srgbmg.adt` would only log "differs; no cache changed".
+      - 0032 (w30r) is no longer exercised by snapshots now that they are BGRA. It stays as correct support for that format.
   - The same photo shows more vertical lines than the 11:30 one.
   - **Owner, later:** the vertical lines (10) are there all the time, including on the fastboot screen. A panel hardware fault, not ours.
 - **Band photos (owner, run 31):**
@@ -1432,7 +1468,7 @@ Sources: our device tree (`work/wifi-research/kebab-live.dts`), the fork's `docs
 
 ### GPU feasibility under this route's rules (2026-12-08)
 
-The question (owner): would GPU rendering fix the display bands properly, and is it within reach? The bands, the wrong blurs and the grey app-switcher snapshots all come from CoreAnimation's CPU renderer (Phase 8 notes), which a Metal renderer would replace. The rules in force: real AMFI, only Apple's trust caches ("no cdhash is added or rewritten", `tools/kebab-trust-bundle.py`), an unmodified System volume, no code injected into Apple's processes.
+The question (owner): would GPU rendering fix the display bands properly, and is it within reach? The bands, the wrong blurs and the grey app-switcher snapshots (fixed since without a GPU, see Phase 8) all come from CoreAnimation's CPU renderer (Phase 8 notes), which a Metal renderer would replace. The rules in force: real AMFI, only Apple's trust caches ("no cdhash is added or rewritten", `tools/kebab-trust-bundle.py`), an unmodified System volume, no code injected into Apple's processes.
 
 Sources:
 - Read-only on the Mac: the 20H392 root and OS-cryptex images mounted at `/tmp/rootfs20H392` and `/tmp/cryptex20H392`, and the upstream UniXNU checkout (`f383c9f`).
@@ -1474,6 +1510,24 @@ Sources:
 - **A:** keep the rules and accept the CPU renderer's limits.
 - **B:** allow a narrow owner trust module for our own GPU code and start a GPU project. The kernel driver needs no rule change and could come first; the rule change matters only when the userland driver loads.
 - **C:** revisit the iPadOS 17 route once the 8T shows UI there.
+
+**Second opinion (owner, 2026-12-08): Gemini deep research, "OnePlus 8T UniXNU GPU Acceleration" (PDF, 18 pages, written without our progress)**, checked against sources:
+- **Its route is UniXNU's:** AdrenoMetal → metal2vulkan → Turnip → a built-in Adreno650 kernel driver. Trust comes through `--owner-trust-cache` (Apple's caches plus an owner module with the plug-in and Turnip cdhashes), `--gpu-addon` (union-mounted over `/System/Library/Extensions` from Data) and `zzw-native-adreno-sandbox-grant`.
+  - It calls this "strict AMFI" because AMFI keeps enforcing. It is our option B: AMFI enforcing over a trust cache that includes owner-built code.
+- **It assumes UniXNU's 4K-page toolchain** (`./unixnu build payload`, the `native-4k-*` patches, DarwinBoot staging). Ours is the GFander fork's 16K-page kernel and boot images, so those steps would have to be ported, not run.
+- **It counts the fork's GPU milestone 0609** (command execution, ZAP authentication, an offscreen render) as available. It doesn't know those prerequisites (LOWDMA, firmware blobs in `/chosen`, a special DarwinBoot) are not reproducible on our boot setup.
+- **New, and verified (pages read 2026-12-08): `lonzzi/UniXNU-houji`**
+  - Xiaomi 14, SM8650 / Adreno 750, **iOS 16.7.16 20H392 with the iPhone X d22ap userspace, as ours**, XNU 8796.141.3, Mu-Silicium → DarwinBoot.
+  - It runs AdrenoMetal + metal2vulkan + Turnip for the desktop, rated "partly usable": real command submission, GPU write-back and desktop rendering, but frame drops, purple shadows, text anomalies, swipe tearing and heat (CPU near 98 °C).
+  - **Measurements:** submit-to-complete 17.9–28.2 ms means (not frame times; no FPS claimed).
+  - **iOS 16 work:** metal2vulkan 219f0136, a 138-metallib prime list (preheat incomplete in its logs), AdrenoMetal patches 0011/0013/0015/0021, and 406/248 non-optional imports checked.
+  - **How it installs:** it writes the Metal plug-in and Turnip **into the system volume itself**, the differing blocks only. Its signing approach isn't stated.
+  - **This corrects the verdict above:** an iOS 16 (20H392) AdrenoMetal build exists and partly works. The iOS-side ABI risk is smaller than written; the trust/installation rule and the kernel driver remain.
+- **Not verified:** Dracen-W/MaliMetal's 20H392 `_MTLDevice` size guard, and commit 9ddfaf2.
+- **Useful pitfalls from it:**
+  - The 8T's `a650_sqe.fw` v93 caused trouble with newer drivers (a postmarketOS log). The ZAP must be the 8T's own signed `a650_zap.mbn` (PAS 13).
+  - The Tab S7+ resets the SoC on rotation.
+  - There's no DPU scanout yet on SM8250 ports, so frames still go through a framebuffer copy, as ours do.
 
 ### iPadOS 17 route evaluation (2026-12-07)
 
