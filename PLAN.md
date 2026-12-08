@@ -1120,6 +1120,59 @@ Risks:
    **Network part DONE 2026-12-08 (runs 17–24).** Wi-Fi starts at boot. wifid runs under the real Sandbox/AMFI. Settings lists networks and joined the owner's WPA3 (SAE) network. DHCP, traffic (321 MB on run 18), auto-join after a reboot, and apps on the network (Maps search, TV). **Safari is parked (owner, 2026-12-08):** its History and bookmark daemons are in the App cryptex, whose launch constraint (category 1) needs a cryptex volume authorized by Apple's per-device ticket. The App cryptex is staged and mounted (0019, 0020), but AMFI still refuses them, and the only route left is an exception to that check, which the owner declined.
 5. **Robustness.** Keep system sleep off while Wi-Fi is up at first (the donor's firmware crashes on resume); then sleep, throughput, auto-join.
 
+## Phase 8: CPU clocks and a thermal guard (2026-12-08)
+
+**Why (owner: "CPU clocks first", over the GPU).** The UI is drawn on the CPU (`-cf`). Patch 0008's read-only EPSS report shows the boot firmware's clocks left in place: domain 0 (CPUs 0–3, A55) at step 13 = 1,516 MHz of 300–1,804 (17 steps); **domain 1 (CPUs 4–6, A77) at step 0 = 710 MHz of 710–2,419 (18 steps); domain 2 (CPU 7, prime A77) at step 0 = 844 MHz of 844–2,841 (20 steps).** Nothing in the kernel manages temperature either. On run 25 the framebuffer's perf lines show 10–38 presents/s on the home screen with a frame copy of 7–8 ms.
+
+**What the hardware wants (Linux `qcom-cpufreq-hw`, epss_soc_data):** one write of the step number to the domain's `REG_PERF_STATE` (+0x320); the EPSS firmware sets the voltage itself. The current frequency reads back from `REG_DOMAIN_STATE` (+0x20, ×19.2 MHz), and the frequency table is at +0x100. **Temperatures (our device tree):** TSENS0's status registers at 0x0c263000 + 0xA0 + 4·n (`qcom,tsens24xx`: bits 11:0 signed tenths of °C, bit 21 valid). Sensors 1–4 are the A55 cores, 5–6 the CPU subsystem, 7–14 the A77 cores, 15 the GPU. TSENS1 (0x0c265000) sensor 1 is the Wi-Fi chip. Device-tree trips are at 115 and 125 °C.
+
+**Plan (compat patch 0021, `osfmk/arm64/kebab_cpufreq.c`):**
+1. **Governor thread**, every 20 ms. Each CPU's busy fraction is 1 − Δidle/Δwall (`recount_processor_usage`, which counts the idle period in progress); a domain's load is its busiest CPU's. Next frequency = 1.25 × load × current (schedutil-like), straight to the top when load is over 90 %, and down only after 3 quiet periods. Take the lowest table step at or above it.
+2. **Thermal guard**, every 100 ms: the hottest valid CPU sensor caps every domain.
+   - Below 75 °C: no cap. 75–90 °C: the A77 domains are capped linearly from top to bottom. At or above 90 °C: A77 at their lowest steps, A55 no higher than the boot step. At or above 100 °C: everything at the lowest step, logged loudly.
+   - An unreadable sensor counts as hot.
+   - Hardware limits (LMh) may also lower the clock; a read-back below the request is logged.
+3. **Switch:** `/chosen/hios-cpufreq` (1 = governor; 2 = all domains at their top step, a test only); absent means as today. It starts from the bsdinit hook of 0015, before launchd.
+4. **Console `CPU?`** (85): per domain, step and MHz requested and read back, load, cap, and the hottest sensors. Plus one log line every 30 s: average MHz per domain, time at the top, step changes, hottest temperature.
+5. **Measure:** the framebuffer's perf lines (presents/s, copy time) on the same home-screen swipes before and after, the temperatures under load, and the owner's feel. If memory turns out to be the limit (the 8 ms copy), L3 and DRAM bandwidth votes are step 2. The OnePlus 8 port found DRAM votes mattered (`ddr_vote`).
+
+Risks: heat (hence the guard, and watching the phone); a firmware limit on the top steps (read back); scheduler interplay (XNU's AMP scheduler doesn't know about the frequency changes).
+
+**Progress (2026-12-08):**
+- **Compat patch 0021** (`tools/patch-kebab-cpufreq.py`, new `tools/kebab_cpufreq.c` → `osfmk/kern/kebab_cpufreq.c`). The ADT is `kernel.macho-cpufreq.adt` (`e1c55810…`) = the trace-free Wi-Fi ADT + `hios-cpufreq` = 1.
+- **Baseline (run 25, boot clocks 1,516/710/844 MHz, 11:15):** 15 s of continuous home-screen page swipes. 15 windows of 2 s: 5.5–26.5 presents/s, **median 8.9/s**; frame copy 7.2–8.6 ms on average.
+- **Run 26** (kernel 25 `ac5677e9…`, prelink `d09497ad…`, `kebab-p26cpu.img` `6dc4e84c…`, `logs/p26cpu.log`, 11:24):
+  - The governor started (three tables as above; 38.5 °C at start).
+  - **EPSS writes work:** `CPU?` shows step 16 = 1,804 MHz requested and read back on the A55s, and 825 MHz on the A77s. TSENS0 reads 38–45 °C, the Wi-Fi chip 39 °C.
+  - **But the A77 caps stood at 4 of 17 and 4 of 19,** and the 30 s summary said "hottest 95.0 C". Single TSENS reads sometimes find the valid bit clear (it drops for a few bus cycles while a reading is stored), and the guard treated each such read as unreadable, that is 95 °C. The caps then climbed back one step per 100 ms. The first summary: average 1,659/1,257/1,225 MHz, at the top 77/25/15 %.
+  - **Fix (0021 regenerated, kernel 26):** up to 100 re-reads, as Linux's `get_temp_tsens_valid()` does. A sensor counts as unreadable only after three guard ticks in a row.
+- **Run 27** (kernel 26 `13b21b08…`, prelink `3cea2934…`, `kebab-p27cpu.img` `ba7c197c…`, `logs/p27cpu.log`, 11:35): **the governor works as designed.**
+  - Caps 16/17/19 of 16/17/19; requests read back exactly; 39–47 °C at idle.
+  - At idle the A55s carry the load (75 % busy at 1,804 MHz) and the A77s idle low (14 % and 1 %): XNU's scheduler puts most work on cores 0–3.
+  - **The same 15 s home-screen swipe as the baseline (11:36):** 13 windows of 2 s at 10.4–32.0 presents/s, **median 14.4/s, against 8.9/s at boot clocks (about 1.6×)**. Frame copy averaged 3.2–5.0 ms while swiping (was 7.2–8.6 ms). Clocks mostly 1,804/2,419/2,841 MHz while swiping.
+  - 30 s summaries: averages 1,338–1,737 / 1,289–1,798 / 1,223–1,780 MHz; the A55s at the top 65–94 % of the time, the A77s 30–42 % and 17–22 %; **hottest 64.6–70.9 °C**, under the guard's 75 °C. The guard hasn't had to act yet.
+  - Owner, on run 26: "it is indeed a bit faster now". **Kept on the phone.**
+- **Seen meanwhile (owner, 11:30, photo):** horizontal bands of old content appear "in some places sometimes", Safari included, and go away when the page redraws. (The vertical lines are the known panel fault.)
+  - Likely mechanism, not yet proven: the driver queues a frame one deep and copies it at the next vsync, about 8 ms; it reports the displayed surface (selector 83) and completion only then. A frame read while iOS's strip-wise software renderer reuses that buffer, or partial updates applied against the wrong buffer, would leave strips from an older frame that last until a full redraw.
+  - Next: log swaps, presents and selector 83 answers with surface ids and times, and catch a banded frame.
+- **Still possible later for speed:** the 150 ms all-cores boost on touch (the OnePlus 8 port's), a DRAM bandwidth vote (`ddr_vote`), and scheduling the render threads onto the A77s.
+
+## Research: battery level and Bluetooth (2026-12-08, read-only)
+
+Sources: our device tree (`work/wifi-research/kebab-live.dts`), the fork's `docs/BLUETOOTH-*-20261031.md` and kernel tree, and the OnePlus 8 port's `docs/subsystems/power.md` and `bluetooth.md` (fetched read-only; its `HKBattery.cpp`, `instantnoodle_battery.c`, `hk_bt.c` aren't in our checkout).
+
+**Battery (worth doing next after CPU clocks: days, read-only hardware, visible result).**
+- **Hardware on the 8T:** a TI **bq27541** fuel gauge at I2C 0x55 on QUPv3 **SE16** (`i2c@888000`, 100 kHz). The same bus has the Warp fast-charge MCU (`rk826` 0x0a), a charge-pump divider (`da9313` 0x68) and an `hl6111r` (0x25); the charger is pm8150b's SMB5. The OnePlus 8 has the same gauge on the same bus.
+- **Kernel:** I2C reads of the gauge's standard registers (state of charge, voltage, average current, temperature, flags, remaining and full capacity) through the fork's GENI I2C code (used for touch on SE13), plus charger status (cable present, charge state) read over SPMI. Reads only; no charger writes at first.
+- **iOS:** an `IOPMPowerSource` stand-in with the properties powerd reads (current and maximum capacity, charging, external power, voltage, amperage, temperature), as the port's `HKBattery.cpp` does. The port reports level, charging and the status-bar percentage this way.
+- **Later and riskier:** an empty-battery shutdown (the port's: 0 % or under 3,300 mV three times in 15 s), and charger input limits (the port's never ran on a wall charger). OnePlus Warp charging stays out of scope.
+
+**Bluetooth (much bigger, and the iOS side is doubtful on this route).**
+- **Hardware:** the QCA6390's Bluetooth half is on the SE6 UART (0x998000, GPIO16–19), with `BT_EN` on GPIO21 and `SW_CTRL` on GPIO124. It shares rails with Wi-Fi (S6A 950 mV, S5A 1.9 V, S8C 1.35 V, which our milestone 1 already votes) and adds `ldoa16` (3.024 V) of its own. The firmware is in the phone's own Bluetooth partition (`htbtfw20.tlv`, `htnv20.bin`).
+- **What exists:** the fork verified the SE6 clock, an internal UART loopback, the rails from the board data and the firmware files, then deferred Bluetooth (2026-10-31: no ROM read, no firmware download, no HCI). The OnePlus 8 port has a full kernel side: power, UART, Linux btqca's TLV/NVM download (759 + 24 segments), Qualcomm in-band sleep, and an H4 serial socket.
+- **The blocker:** stock `bluetoothd` assumes an Apple/Broadcom controller. The port got pairing, BLE and A2DP to streaming only by changing `bluetoothd`'s launch environment (`BT_HCI_TRANSPORT`) and **injecting code** that edits its private HCI init table (five failures: optional command 0x0c5b, Broadcom vendor commands, multi-advertising, a mixed LE command family). Audio stayed silent there. With real AMFI and a sealed System volume we can do neither. The only kernel-side alternative is answering Broadcom vendor commands in the transport, which fabricates controller behaviour; the fork rejected that.
+- **Verdict:** the kernel side is weeks; whether iOS can use the result without injection is open. Not before the battery.
+
 ## Working rules from the projects
 
 - Change one thing per flash, and keep the image hash, boot arguments and full log for every boot.

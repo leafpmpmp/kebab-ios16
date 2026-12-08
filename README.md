@@ -12,7 +12,8 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 | Storage, Preboot, encrypted Data on the UFS userdata partition | Works |
 | Setup skipped offline, activation state, home screen | Works: the home screen, Settings and the built-in apps open |
 | Touch (Synaptics S3908), power and volume buttons | Works (volume-down needs a PMIC write that isn't enabled) |
-| Display | CPU-rendered (CoreAnimation `-cf`, no GPU): 35–52 presents/s while swiping in Setup, 7–13 frames/s for home-screen animations; blur and vibrancy materials draw wrong. The panel dims to 0 on display-off. |
+| Display | CPU-rendered (CoreAnimation `-cf`, no GPU); blur and vibrancy materials draw wrong; occasional bands of stale content until a redraw (open). The panel dims to 0 on display-off. |
+| CPU clocks and temperature | **Governor and thermal guard (0021, `/chosen/hios-cpufreq`).** Home-screen swipes went from a median of 8.9 to 14.4 presents/s, at up to about 71 °C |
 | CommCenter (no modem) | Disabled through launchd's disabled list, so Settings → About opens |
 | Wi-Fi, milestone 1: power and PCIe link | **Done.** QCA6390 `17cb:1101` on PCIe 0 at 5 GT/s |
 | Wi-Fi, milestone 2: SMMU, MSI, MHI, firmware, QRTR, QMI | **Done.** The chip runs its firmware and reports FW_INIT_DONE, with our own code |
@@ -32,7 +33,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 |---|---|
 | `PLAN.md` | The route map and the full progress log, phase by phase |
 | `tools/` | Image tools (`kebab-adt.py`, `kebab-payload.py`, `kebab-bootimg.sh`, `kebab-trust-bundle.py`, `kebab-userdata.py`, …), console and capture (`kebab-console.py`, `kebab-capture.py`), offline-Setup helpers, the compat-patch generators (`patch-kebab-*.py`) and the C sources they add (`kebab_wifi_*.c`, `kebab_lx.c`), and the ath11k build (`kebab-mk-ath11k.sh`) |
-| `local-changes/` | The generated patches: `0006`–`0020` for the kernel, plus the UEFI, DarwinBoot and Preboot diffs |
+| `local-changes/` | The generated patches: `0006`–`0021` for the kernel, plus the UEFI, DarwinBoot and Preboot diffs |
 | `build-records/` | One JSON per boot image: kernel arguments, hashes of the kernel, ADT and trust cache |
 | `owner/` | The owner-manifest (the private platform seed next to it is not committed) |
 
@@ -54,6 +55,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 | 0018 | `WEBKIT?`: thread snapshots of Safari's processes |
 | 0019 | The App cryptex's files staged on Preboot in the fork's Preboot maintenance mode |
 | 0020 | The App cryptex image staged and mounted read-only like SystemOS (a second `KebabBlockStorageDevice` slot) |
+| 0021 | CPU clocks: an EPSS governor (Linux `qcom-cpufreq-hw`'s register use) and a TSENS thermal guard (`CPU?`) |
 
 ## Not in the repository (and why)
 
@@ -85,4 +87,4 @@ Apple, iOS and XNU are trademarks of Apple Inc. This project is not affiliated w
 
 - Never write the modem, persist, EFS or other calibration partitions. Keep the backups off this PC as well.
 - Change one thing per flash; every image, its arguments and its log are recorded.
-- The phone has no battery or thermal management under iOS yet: watch it while it runs.
+- The phone has no battery management under iOS yet, and the thermal guard (0021) only lowers CPU clocks: watch it while it runs.
