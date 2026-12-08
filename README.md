@@ -34,7 +34,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 |---|---|
 | `PLAN.md` | The route map and the full progress log, phase by phase |
 | `tools/` | Image tools (`kebab-adt.py`, `kebab-payload.py`, `kebab-bootimg.sh`, `kebab-trust-bundle.py`, `kebab-userdata.py`, …), console and capture (`kebab-console.py`, `kebab-capture.py`), offline-Setup helpers, the compat-patch generators (`patch-kebab-*.py`) and the C sources they add (`kebab_wifi_*.c`, `kebab_lx.c`), and the ath11k build (`kebab-mk-ath11k.sh`) |
-| `local-changes/` | The generated patches: `0006`–`0032` for the kernel, plus the UEFI, DarwinBoot and Preboot diffs |
+| `local-changes/` | The generated patches: `0006`–`0033` for the kernel, plus the UEFI, DarwinBoot and Preboot diffs |
 | `build-records/` | One JSON per boot image: kernel arguments, hashes of the kernel, ADT and trust cache |
 | `owner/` | The owner-manifest (the private platform seed next to it is not committed) |
 
@@ -68,6 +68,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 | 0030 | The IOKit miss table: every lookup that finds nothing and every failed open, by process, with counts (`IOMISS?`) |
 | 0031 | SpringBoard may use the CPU scaler (`IOSurfaceAccelerator`) for app snapshots, admitted by its 20H392 executable UUID like backboardd; the transfer log names the pixel formats |
 | 0032 | The CPU scaler scales `w30r` (BGR10_XR, the snapshot format), through the extended-range path |
+| 0033 | UI threads prefer the A77 cores (`/chosen/hios-sched-a77`, console `SCHEDA77`/`SCHEDALL`/`SCHEDOFF`/`SCHED?`); off by default, about 6–9 % more frames while swiping |
 
 ## Not in the repository (and why)
 

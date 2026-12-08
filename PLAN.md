@@ -1279,6 +1279,24 @@ Risks: heat (hence the guard, and watching the phone); a firmware limit on the t
   - **DRAM vote:** the kernel already sends one RPMh BCM vote (`SN12`, the Wi-Fi PCIe NoC, `kebab_rpmh_vrm.c`), so `MC0`/`SH0` would reuse that path. The DDR frequency now is unknown. The AOP's `qcom,ddr-stats` block (`0x0c300000`, offset word at `0x0c3f001c`, Android DT) records time per DDR frequency and can be read without writing anything; measure before voting. A DDR vote is a new resource, so ask first.
   - **Wi-Fi interrupts:** the `wifi-irq` thread's `delay(1000)` blocks rather than spins (no CPU registers an idle latency, so `ml_delay_should_spin()` is false). It costs about 1,000 wakeups a second, not a busy core. The fork already dispatches two SPIs from `sleh_irq` (display INTID 115 and the GMU), which is the pattern a Wi-Fi dispatcher for INTIDs 800–831 would follow. The GPU's own interrupts are wired SPIs 332/336/337, so little of the MSI-specific part carries over to a GPU.
   - **Wi-Fi join/loss (run 20):** `lx_os_station_lost()` in `tools/kebab_lx.c` is still an empty stub.
+- **UI threads on the A77s (owner: "Yes, A77 first", 2026-12-08), compat patch 0033** (`tools/patch-kebab-sched-a77.py`):
+  - **The change:** in `choose_processor()`, a preferred thread takes the highest idle A77 (CPU 7, then 6–4) before an A55, including when its last CPU is an idle A55. A realtime thread takes an idle A77, then any A77 not running a realtime thread. Kernel threads and lower priorities keep the old choice.
+  - **The switch:** `/chosen/hios-sched-a77` = 1 (user threads at priority 46 and up) or 2 (every user thread); absent means off. The console has `SCHEDA77`, `SCHEDALL` and `SCHEDOFF`. `SCHED?` (93) prints the counters and the user-thread priorities seen, then empties them.
+  - **Run 49** (kernel 46: `kernel.macho` `c51c6eae…`, prelink `9c35848c…`, unmuted `700f2e7c…`; `kebab-p49sched.img` `c073614f…` with `kernel.macho-srgb.adt`, so the preference starts off; `logs/p49sched.log`).
+  - **Priorities seen:** backboardd's busiest threads run at 53–55 while swiping (63 at boot) and SpringBoard's main thread at 47, all inside mode 1. Priority 31 is the most frequent overall, with backboardd among its last users.
+  - **The same 15 s home-page swipe four times in one boot (owner), medians of the 2 s windows with full-frame copies:**
+
+    | Test | Preference | Median | Range |
+    |---|---|---|---|
+    | 1 | off (soon after boot) | 12.7/s | 11.7–15.8 |
+    | 2 | mode 1 (priority 46 and up) | 15.7/s | 11.5–16.8 |
+    | 3 | mode 2 (every user thread) | 16.2/s | 11.4–22.2 |
+    | 4 | off again (control) | 14.8/s | 13.7–15.6 |
+
+  - **Reading:** the real gain is about 6–9 % (tests 2/3 against test 4), within run-to-run noise. Test 1 was low because of work soon after boot. Copy times stayed at 3–6 ms (the copy is a kernel thread). The hottest sensor reached 72.4 °C, under the guard.
+  - **Why so small:** while swiping, all eight CPUs are busy most of the time (mode 2: 207k of 413k preferred choices found nothing idle). The A77s already run at their top steps because the A55s overflow. So placement matters little, and the CPU renderer is limited by total CPU throughput.
+  - **One visible effect:** with the preference on, the first window of each swipe was slow (11.4–11.5/s). Preferred threads land on A77s idling at 710/844 MHz, and the governor needs a tick or two to raise them. A touch boost targets exactly that.
+  - **Kept off by default** (the phone stays on run 49). Turn it on with the console or the ADT property once a touch boost is in.
 
 ## Phase 9: Battery level (owner: "Battery level first", 2026-12-08)
 
