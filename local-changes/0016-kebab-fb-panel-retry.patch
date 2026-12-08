@@ -1,0 +1,19 @@
+--- a/iokit/Kernel/arm/KebabFramebuffer.cpp
++++ b/iokit/Kernel/arm/KebabFramebuffer.cpp
+@@ -606,11 +606,11 @@
+     if (off && !kebab_fb_dark && !keep_boot_logo && kebab_brightness_ready) {
+         uint32_t level = kebab_brightness_applied;
+         int error = kebab_native_backlight_apply_locked(0);
+-        if (!error) {
+-            kebab_fb_dark = true;
+-            kebab_fb_dark_saved = level;
+-        }
+-        IOLog("KEBAB FB PANEL: display off, DCS51 %u -> 0 error %d\n", level, error);
++        /* kebab 0016: dark even if the write reports an error: it may have reached the panel (run 18) */
++        kebab_fb_dark = true;
++        kebab_fb_dark_saved = level;
++        IOLog("KEBAB FB PANEL: display off, DCS51 %u -> 0 error %d%s\n", level, error,
++            error ? "; counted as dark, display on restores" : "");
+     } else if (!off && kebab_fb_dark) {
+         int error = 5;
+         for (unsigned attempt = 0; attempt < 3 && error; attempt++) {
