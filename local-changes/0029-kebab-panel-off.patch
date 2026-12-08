@@ -1,0 +1,137 @@
+--- a/iokit/Kernel/arm/KebabDsiPioCore.h
++++ b/iokit/Kernel/arm/KebabDsiPioCore.h
+@@ -24,7 +24,8 @@
+  if(o)memset(o,0,sizeof *o);
+  if(!io||!o||!io->read32||!io->write_dsi||!io->delay_us)return 22;
+  o->command=command;o->requested=requested;o->phase=1;
+- if(writing){if(command!=0x51||requested||brightness>2047)return o->error=22;o->value=brightness;}
++ if(writing==2){if((command!=0x10&&command!=0x11&&command!=0x28&&command!=0x29)||requested||brightness)return o->error=22;} /* kebab 0029 */
++ else if(writing){if(command!=0x51||requested||brightness>2047)return o->error=22;o->value=brightness;}
+  else if(!((command==0x52&&requested==2)||((command==0x0a||command==0xda||command==0xdb||command==0xdc)&&requested==1)))return o->error=22;
+  uint32_t gcc,gdsc,ahb;static const size_t clocks[]={0x2028,0x202c,0x2004,0x2038};
+  if(io->read32(io->cookie,0,0xb00c,&gcc)||io->read32(io->cookie,1,0x3000,&gdsc)||io->read32(io->cookie,1,0x2080,&ahb))return o->error=5;
+@@ -44,8 +45,9 @@
+  o->phase=2;
+  if(kebab_dsi_pio_write(io,o,0x1d4,1)||kebab_dsi_pio_write(io,o,0x1d4,0)||
+     kebab_dsi_pio_write(io,o,0x15c,0x30006)||
+-    kebab_dsi_pio_write(io,o,0x17c,writing?0xc0390003u:0x00370002u)||
+-    kebab_dsi_pio_write(io,o,0x17c,writing?(0xff000051u|((brightness>>8)<<8)|((brightness&255)<<16)):(0xa0060000u|command))){o->error=5;goto restore;}
++    kebab_dsi_pio_write(io,o,0x17c,writing==2?0xc0390001u:writing?0xc0390003u:0x00370002u)||
++    kebab_dsi_pio_write(io,o,0x17c,writing==2?(0xffffff00u|command):
++        writing?(0xff000051u|((brightness>>8)<<8)|((brightness&255)<<16)):(0xa0060000u|command))){o->error=5;goto restore;}
+  o->phase=3;
+  if(kebab_dsi_pio_write(io,o,0x90,1)){o->error=5;goto restore;}
+  for(unsigned n=0;n<10000;n++){
+@@ -86,4 +88,9 @@
+ {return kebab_dsi_pio_transfer(io,command,requested,0,0,o);}
+ static int KebabDsiPioBrightness(const KebabDsiPioIo *io,unsigned value,KebabDsiPioObservation *o)
+ {return kebab_dsi_pio_transfer(io,0x51,0,value,1,o);}
++/* kebab 0029: DCS enter/exit_sleep_mode (0x10/0x11) and set_display_off/on (0x28/0x29), no
++ * parameters, sent as the brightness write is: one long-write header with a word count of 1, then
++ * the command byte. */
++static int KebabDsiPioCommand(const KebabDsiPioIo *io,unsigned command,KebabDsiPioObservation *o)
++{return kebab_dsi_pio_transfer(io,command,0,0,2,o);}
+ #endif
+--- a/iokit/Kernel/arm/KebabFramebuffer.cpp
++++ b/iokit/Kernel/arm/KebabFramebuffer.cpp
+@@ -163,6 +163,7 @@
+ #include "KebabDsiPowerSnapshot.h"
+ #include "KebabNativeMdpClockTest.h"
+ #include "KebabNativeAsidSnapshot.h"
++#include <pexpert/device_tree.h>        /* kebab 0029 */
+ #include "KebabNativeDsiProbe.h"
+ #include "KebabNativeBacklightService.h"
+ extern "C" void kebab_display_dsi_probe(void) { kebab_native_dsi_probe(); }
+@@ -660,6 +661,27 @@
+  */
+ static bool kebab_fb_dark;
+ static uint32_t kebab_fb_dark_saved;
++static bool kebab_fb_panel_dark;        /* kebab 0029: the panel's display is off (DCS 0x28) */
++
++/* kebab 0029: /chosen/hios-panel-off = 1: display off also switches the panel's display off. */
++static bool
++kebab_fb_panel_off_wanted(void)
++{
++    static int wanted = -1;
++    if (wanted < 0) {
++        DTEntry chosen;
++        const void *data = NULL;
++        unsigned int size = 0;
++        uint32_t on = 0;
++        if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
++            SecureDTGetProperty(chosen, "hios-panel-off", &data, &size) == kSuccess &&
++            data != NULL && size >= sizeof(on)) {
++            memcpy(&on, data, sizeof(on));
++        }
++        wanted = on == 1;
++    }
++    return wanted == 1;
++}
+ 
+ static void
+ kebab_fb_panel_power(bool off, bool keep_boot_logo)
+@@ -677,8 +699,23 @@
+         kebab_fb_dark_saved = level;
+         IOLog("KEBAB FB PANEL: display off, DCS51 %u -> 0 error %d%s\n", level, error,
+             error ? "; counted as dark, display on restores" : "");
++        if (!error && kebab_fb_panel_off_wanted()) {
++            uint32_t mode = 0;
++            int off_error = kebab_native_panel_display_locked(false, &mode);
++            if (!off_error) kebab_fb_panel_dark = true;
++            IOLog("KEBAB FB PANEL: display off, DCS28+10 error %d power mode 0x%02x\n", off_error, mode);
++        }
+     } else if (!off && kebab_fb_dark) {
+         int error = 5;
++        if (kebab_fb_panel_dark) {          /* kebab 0029: the panel's display first */
++            uint32_t mode = 0;
++            int on_error = 5;
++            for (unsigned attempt = 0; attempt < 3 && on_error; attempt++) {
++                on_error = kebab_native_panel_display_locked(true, &mode);
++            }
++            if (!on_error) kebab_fb_panel_dark = false;
++            IOLog("KEBAB FB PANEL: display on, DCS11+29 error %d power mode 0x%02x\n", on_error, mode);
++        }
+         for (unsigned attempt = 0; attempt < 3 && error; attempt++) {
+             error = kebab_native_backlight_apply_locked(kebab_fb_dark_saved);
+             if (!error) kebab_brightness_ready = 1;
+--- a/iokit/Kernel/arm/KebabNativeDsiProbe.h
++++ b/iokit/Kernel/arm/KebabNativeDsiProbe.h
+@@ -47,7 +47,8 @@
+  KebabNativeDisplayMaps *m=(KebabNativeDisplayMaps *)cookie;bool allowed=false;
+  if(off==0x1d4||off==0x1ec)allowed=value<=1;
+  if(off==0x15c)allowed=value==0||value==0x30006;
+- if(off==0x17c)allowed=value==0x00370002||value==0xa006000a||value==0xa0060052||value==0xa00600da||value==0xa00600db||value==0xa00600dc||value==0xc0390003||((value&0xff00f8ffu)==0xff000051u);
++ if(off==0x17c)allowed=value==0x00370002||value==0xa006000a||value==0xa0060052||value==0xa00600da||value==0xa00600db||value==0xa00600dc||value==0xc0390003||((value&0xff00f8ffu)==0xff000051u)||
++  value==0xc0390001||value==0xffffff10||value==0xffffff11||value==0xffffff28||value==0xffffff29; /* kebab 0029 */
+  if(off==0x90)allowed=value==1;
+  if(off==0x110)allowed=!(value&~0x100001u); /* No IRQ enable bits. */
+  if(!allowed||!m->address[2])return 22;
+@@ -78,6 +79,28 @@
+  }
+  kebab_dsi_probe_unmap(&m);if(kebab_brightness_error)kebab_brightness_ready=0;return(int)kebab_brightness_error;
+ }
++/* kebab 0029: the panel off: display off (DCS 0x28), then sleep (0x10, which also stops its booster);
++ * on: sleep out (0x11), the spec's 120 ms, then display on (0x29). Checked by the power mode (DCS
++ * 0x0a: bit 7 booster, bit 4 sleep out, bit 2 display on; awake and on reads 0x9c). Normal thread
++ * context with the DSI lock held. */
++static int kebab_native_panel_display_locked(bool on,uint32_t *mode)
++{
++ KebabNativeDisplayMaps m={};KebabDsiPioObservation sent={},read={};int error=12;
++ if(!panic_active()&&kebab_dsi_probe_maps(&m)){
++  KebabDsiPioIo io={&m,kebab_dsi_probe_read,kebab_dsi_probe_write,kebab_clock_test_delay};
++  if(on){
++   error=KebabDsiPioCommand(&io,0x11,&sent);
++   if(!error){IOSleep(120);error=KebabDsiPioCommand(&io,0x29,&sent);}
++  } else {
++   error=KebabDsiPioCommand(&io,0x28,&sent);
++   if(!error){error=KebabDsiPioCommand(&io,0x10,&sent);if(!error)IOSleep(10);}
++  }
++  if(!error)error=KebabDsiPioRead(&io,0x0a,1,&read);
++  if(!error&&mode)*mode=read.value;
++  if(!error&&(((read.value&0x14)==0x14)!=on))error=71;
++ }
++ kebab_dsi_probe_unmap(&m);return error;
++}
+ static int kebab_native_backlight_queue(const void *record,size_t bytes)
+ {
+  KebabBrightnessRecord value;int error=KebabBrightnessRecordDecode(record,bytes,&value);
