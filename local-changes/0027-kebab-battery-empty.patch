@@ -1,0 +1,282 @@
+--- a/bsd/dev/kebab_appos_media.c
++++ b/bsd/dev/kebab_appos_media.c
+@@ -52,6 +52,28 @@
+ static uint32_t appos_vid;
+ static mount_t appos_backing, appos_system;
+ static uint32_t appos_ready;
++
++/* kebab 0027: shutdown, as kebab_cryptex_media.c's (the image's iocount lasts the whole boot) */
++void kebab_appos_media_shutdown_hold(void);
++void
++kebab_appos_media_shutdown_hold(void)
++{
++	if (__atomic_load_n(&appos_ready, __ATOMIC_ACQUIRE) && appos_backing != NULL) {
++		vfs_setmntsystem(appos_backing);
++	}
++}
++
++void kebab_appos_media_shutdown_release(void);
++void
++kebab_appos_media_shutdown_release(void)
++{
++	if (!__atomic_exchange_n(&appos_ready, 0, __ATOMIC_ACQ_REL) || appos_file == NULLVP) {
++		return;
++	}
++	int error = vnode_close(appos_file, FREAD, vfs_context_kernel());
++	appos_file = NULLVP;
++	printf("KEBAB SHUTDOWN: AppOS image on Preboot closed (%d)\n", error);
++}
+ static LCK_GRP_DECLARE(appos_group, "kebab_appos");
+ static LCK_MTX_DECLARE(appos_lock, &appos_group);
+ 
+--- a/bsd/dev/kebab_battery.c
++++ b/bsd/dev/kebab_battery.c
+@@ -41,6 +41,7 @@
+ #include <pexpert/device_tree.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/errno.h>
++#include <sys/reboot.h>
+ #include <sys/systm.h>
+ #include "kebab_spmi_bus.h"
+ 
+@@ -63,6 +64,8 @@
+ #define USBIN_PLUGIN            (1u << 4)
+ #define CHGR_STATUS_1           0x1006u
+ #define PERIOD_MS               5000u
++#define EMPTY_MV                6500    /* kebab 0027: qcom,vbatt_power_off 3250 mV a cell, two cells */
++#define EMPTY_READINGS          3u      /* in a row: 15 s */
+ #define QUIET_READINGS          12u             /* a minute of readings with no charge going in */
+ 
+ /* The same as struct hk_battery_state of the port's HKBattery.cpp, and as KebabBattery.cpp's copy. */
+@@ -88,6 +91,9 @@
+ 	uint32_t apid_usbin, apid_chgr, apid_dcdc, apid_misc;
+ 	volatile bool dump_wanted;
+ 	uint32_t quiet;                 /* readings on a cable in a row with no charge going in */
++	uint32_t empty_readings;        /* kebab 0027 */
++	volatile bool empty_test;
++	bool shutting_down;
+ } kb;
+ 
+ /* ---- I2C by hand on GPIO48/49 ------------------------------------------------------------------- */
+@@ -406,6 +412,33 @@
+ 	say("%s\n", line);
+ }
+ 
++/*
++ * kebab 0027: no charger and the gauge empty (0 %, or the pack under EMPTY_MV) for EMPTY_READINGS
++ * readings in a row: shut the system down in order before the cells are drained further.
++ * BATTEMPTY's test mode counts every reading without a charger.
++ */
++static void
++empty_check(const struct kebab_battery_state *b)
++{
++	int mv = b->voltage_uv / 1000, percent = b->percent_hundredths / 100;
++	bool test = kb.empty_test;
++
++	if (b->external || (!test && percent > 0 && mv >= EMPTY_MV)) {
++		kb.empty_readings = 0;
++		return;
++	}
++	kb.empty_readings++;
++	say("%s: %d %%, %d mV, no charger (%u of %u readings)\n", test ? "empty test" : "empty", percent, mv,
++	    kb.empty_readings, EMPTY_READINGS);
++	if (kb.empty_readings >= EMPTY_READINGS && !kb.shutting_down) {
++		kb.shutting_down = true;
++		say("EMPTY%s: no charger for %u readings: the system shuts down and powers off\n",
++		    test ? " (test)" : "", EMPTY_READINGS);
++		kebab_usb_log_flush();
++		reboot_kernel(RB_HALT, (char *)(test ? "battery empty (test)" : "battery empty"));
++	}
++}
++
+ static void
+ battery_runs(__unused void *parameter, __unused wait_result_t result)
+ {
+@@ -429,6 +462,7 @@
+ 			kb.last = b;
+ 			kb.have = true;
+ 			KebabBatteryReport(&b, sizeof(b));
++			empty_check(&b);        /* kebab 0027 */
+ 			if (kb.readings == 1 || percent != said_percent || b.external != said_external || tick - said_at >= 12) {
+ 				say("%d %%, %s; %d mV, %d mA, %d.%d C, %d of %d mAh (design %d), %d cycles; flags 0x%04x, charger %d (%s)\n",
+ 				    percent, status_name(b.status), b.voltage_uv / 1000, b.current_ua / 1000, b.temperature_hundredths / 100,
+@@ -453,6 +487,21 @@
+ 	}
+ }
+ 
++/* kebab 0027: BATTEMPTY. For this boot, every reading without a charger counts as empty. */
++void kebab_battery_empty_test(void);
++void
++kebab_battery_empty_test(void)
++{
++	if (!kb.started) {
++		say("BATTEMPTY: the battery is not running\n");
++		return;
++	}
++	kb.empty_test = true;
++	say("BATTEMPTY: test armed: %u readings in a row without a charger (about 15 s after unplugging) shut the system down and power it off\n",
++	    EMPTY_READINGS);
++	kebab_usb_log_flush();
++}
++
+ void kebab_battery_boot(void);
+ void
+ kebab_battery_boot(void)
+--- a/bsd/dev/kebab_cryptex_media.c
++++ b/bsd/dev/kebab_cryptex_media.c
+@@ -34,6 +34,29 @@
+ static LCK_GRP_DECLARE(kcm_group, "kebab_cryptex");
+ static LCK_MTX_DECLARE(kcm_prepare_lock, &kcm_group);
+ 
++/*
++ * kebab 0027: shutdown. The image's iocount lasts the whole boot, so a forced unmount of Preboot
++ * would wait for it forever (run 37). Preboot sits out the first unmount pass as a system mount;
++ * after that pass, with the cryptex volume gone, the image is closed and the second pass takes
++ * Preboot.
++ */
++void kebab_cryptex_media_shutdown_hold(void);
++void
++kebab_cryptex_media_shutdown_hold(void)
++{
++ if (__atomic_load_n(&kcm_ready, __ATOMIC_ACQUIRE) && kcm_backing != NULL) vfs_setmntsystem(kcm_backing);
++}
++
++void kebab_cryptex_media_shutdown_release(void);
++void
++kebab_cryptex_media_shutdown_release(void)
++{
++ if (!__atomic_exchange_n(&kcm_ready, 0, __ATOMIC_ACQ_REL) || kcm_file == NULLVP) return;
++ int error = vnode_close(kcm_file, FREAD, vfs_context_kernel());
++ kcm_file = NULLVP;
++ printf("KEBAB SHUTDOWN: SystemOS image on Preboot closed (%d)\n", error);
++}
++
+ static dev_t
+ kcm_device(mount_t mounted)
+ {
+--- a/bsd/dev/kebab_reboot.c
++++ b/bsd/dev/kebab_reboot.c
+@@ -246,6 +246,11 @@
+ 	printf("KEBAB PSCI: FEATURES(0x%08x)=0x%08x SYSTEM_RESET2 %s\n",
+ 	    KEBAB_PSCI_RESET2, reset2,
+ 	    reset2 != KEBAB_PSCI_RET_NOT_SUPPORTED ? "supported" : "NOT_SUPPORTED");
++	{
++		uint32_t off = kebab_psci_features(0x84000008u);   /* kebab 0027: the halt path uses it */
++		printf("KEBAB PSCI: FEATURES(0x%08x)=0x%08x SYSTEM_OFF %s\n", 0x84000008u, off,
++		    off != KEBAB_PSCI_RET_NOT_SUPPORTED ? "supported" : "NOT_SUPPORTED");
++	}
+ 	if (!kr.psci_probe_sane) {
+ 		printf("KEBAB PSCI: negative control did not return 0xffffffff; "
+ 		    "the feature answers are not trustworthy and FASTBOOT2 is disabled\n");
+--- a/bsd/dev/kebab_usb.c
++++ b/bsd/dev/kebab_usb.c
+@@ -303,6 +303,7 @@
+ #define UD_FB_CHECK 87u   /* kebab 0023 */
+ #define UD_FB_REPAINT 88u   /* kebab 0023 */
+ #define UD_FB_RECORDS 89u   /* kebab 0025 */
++#define UD_BATTERY_EMPTY_TEST 90u   /* kebab 0027 */
+ #define UD_DMA_POOL_PREPARE 46u
+ #define UD_GPU_PAS_QUERY 47u
+ #define UD_GPU_POWER_PREPARE 48u
+@@ -403,6 +404,7 @@
+ extern void kebab_battery_report(void);   /* kebab 0022 */
+ extern void kebab_framebuffer_check(int repaint);   /* kebab 0023 */
+ extern void kebab_framebuffer_records(void);   /* kebab 0025 */
++extern void kebab_battery_empty_test(void);   /* kebab 0027 */
+ extern void kebab_display_clock_test(void);
+ extern void kebab_migrator_report(void);
+ extern void kebab_migration_status_report(void);
+@@ -1795,6 +1797,9 @@
+ 		if (ud_command_seen(buf, received, "FBREC\n", sizeof("FBREC\n") - 1)) {
+ 			return UD_FB_RECORDS;         /* kebab 0025 */
+ 		}
++		if (ud_command_seen(buf, received, "BATTEMPTY\n", sizeof("BATTEMPTY\n") - 1)) {
++			return UD_BATTERY_EMPTY_TEST; /* kebab 0027 */
++		}
+ 		if (ud_command_seen(buf, received, "BTUART\n", sizeof("BTUART\n") - 1)) {
+ 			return UD_REBOOT_BTUART_LOOPBACK;
+ 		}
+@@ -2203,6 +2208,8 @@
+ 		kebab_usb_log_flush();
+ 	} else if (command == UD_FB_RECORDS) {      /* kebab 0025 */
+ 		kebab_framebuffer_records();
++	} else if (command == UD_BATTERY_EMPTY_TEST) {      /* kebab 0027 */
++		kebab_battery_empty_test();
+ 		kebab_usb_log_flush();
+ 	} else if (command == UD_REBOOT_SPMI_REPORT) {
+ 		kebab_spmi_report();
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -232,6 +232,25 @@
+ 		startTime = mach_absolute_time();
+ 		proc_shutdown(TRUE);
+ 		halt_log_enter("proc_shutdown", 0, mach_absolute_time() - startTime);
++#if defined(KEBAB)
++		/*
++		 * kebab 0027: launchd runs from the fork's own mounts (the OS cryptex's shared cache,
++		 * /usr/lib's union), which vfs_unmountall(TRUE) unmounts; a launchd thread then faulted
++		 * and init's exit panicked (run 36). Suspend init now rather than in the second
++		 * proc_shutdown(); the calling thread, if it is init's, goes on in the kernel.
++		 */
++		if (initproc != PROC_NULL) {
++			task_suspend_internal(proc_task(initproc));
++			printf("KEBAB SHUTDOWN: init suspended before the file systems are unmounted\n");
++		}
++		{
++			/* kebab 0027: Preboot holds the cryptex images; it waits for the second pass */
++			extern void kebab_cryptex_media_shutdown_hold(void);
++			extern void kebab_appos_media_shutdown_hold(void);
++			kebab_cryptex_media_shutdown_hold();
++			kebab_appos_media_shutdown_hold();
++		}
++#endif
+ 
+ #if CONFIG_AUDIT
+ 		startTime = mach_absolute_time();
+@@ -273,6 +292,15 @@
+ 			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
+ 		}
+ 
++#if defined(KEBAB)
++		{
++			/* kebab 0027: the cryptex volumes are unmounted; close their images on Preboot */
++			extern void kebab_cryptex_media_shutdown_release(void);
++			extern void kebab_appos_media_shutdown_release(void);
++			kebab_cryptex_media_shutdown_release();
++			kebab_appos_media_shutdown_release();
++		}
++#endif
+ 		IOSystemShutdownNotification(howto, kIOSystemShutdownNotificationTerminateDEXTs);
+ 
+ 		startTime = mach_absolute_time();
+--- a/iokit/Kernel/arm/KebabPlatformExpert.cpp
++++ b/iokit/Kernel/arm/KebabPlatformExpert.cpp
+@@ -29,6 +29,7 @@
+ 
+ /* the driver is C; these have to be declared before use */
+ extern "C" bool kebab_usb_console_ready(void);
++extern "C" void kebab_usb_log_flush(void);      /* kebab 0027 */
+ extern "C" bool kebab_usb_restart_armed(void);
+ extern "C" void kebab_usb_panic_spin(void);
+ 
+@@ -370,6 +371,20 @@
+ 		printf("KEBAB PANIC: halt requested after a panic; rebooting via PSCI SYSTEM_RESET\n");
+ 		return kebab_psci_system_reset();
+ 	}
++	/*
++	 * kebab 0027: power off. The stock path returns -1 for a plain halt on this port and
++	 * halt_all_cpus() then parks the CPUs with the board still powered. PSCI SYSTEM_OFF
++	 * switches the board off and does not return; if it does, halt as before.
++	 */
++	if (type == kPEHaltCPU) {
++		uint32_t features = kebab_psci_features(0x84000008u);
++		printf("KEBAB POWER OFF: PSCI SYSTEM_OFF (PSCI_FEATURES 0x%08x)\n", features);
++		kebab_usb_log_flush();
++		delay(300000);
++		uint64_t rc = kebab_psci_call(0x84000008ULL, 0, 0);
++		printf("KEBAB POWER OFF: SYSTEM_OFF returned 0x%llx; the CPUs halt instead\n", rc);
++		kebab_usb_log_flush();
++	}
+ 	return IODTPlatformExpert::haltRestart(type);
+ }
+ 
