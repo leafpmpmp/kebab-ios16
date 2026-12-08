@@ -1297,6 +1297,29 @@ Risks: heat (hence the guard, and watching the phone); a firmware limit on the t
   - **Why so small:** while swiping, all eight CPUs are busy most of the time (mode 2: 207k of 413k preferred choices found nothing idle). The A77s already run at their top steps because the A55s overflow. So placement matters little, and the CPU renderer is limited by total CPU throughput.
   - **One visible effect:** with the preference on, the first window of each swipe was slow (11.4–11.5/s). Preferred threads land on A77s idling at 710/844 MHz, and the governor needs a tick or two to raise them. A touch boost targets exactly that.
   - **Kept off by default** (the phone stays on run 49). Turn it on with the console or the ADT property once a touch boost is in.
+- **DDR clock and memory bandwidth (owner: "Read DDR clock first", 2026-12-08/09), compat patch 0034** (`tools/patch-kebab-ddr-report.py`, `tools/kebab_ddr.c` → `osfmk/kern/kebab_ddr.c`). It adds console `DDR?` (97), which is read-only: no RPMh vote, QMP message or register write.
+  - **What it reads:** the AOP's DDR statistics. The message RAM base is `0x0c300000`, with the offset word at `0x0c3f001c` (the Android DT's `qcom,ddr-stats`). It uses Linux `qcom_stats.c`'s layout: magic `0xA1157A75`, count, then `{name, count, duration}` entries in 19.2 MHz ticks. The table is read twice, 1 s apart.
+  - **What it measures:** a 16 MiB memcpy and a 16 MiB read loop on CPU 0 (A55) and CPU 7 (A77), each after a 200 ms warm-up, with the thread bound to that CPU.
+  - **Run 50** (kernel 47, `kebab-p50ddr.img` c774080a…): the statistics printed, then the kernel panicked in `ddr_bandwidth()`. The fault was a synchronous external abort at EPSS domain 0 + 0x20.
+    - **Cause:** the compiler merged two volatile 32-bit register reads into SIMD lane loads (`ldr s0` / `ld1.s`), and the bus rejected them. The governor reads the same register with a scalar `ldr w` without trouble.
+    - **Fix:** every register read in `kebab_ddr.c` now goes through `ddr_rd32()`, one inline-asm `ldr w`. The object has no SIMD loads.
+    - **Recovery:** `FASTBOOT` sent through the panic console brought the phone back.
+  - **Run 51** (kernel 48: `kernel.macho` `f80f8a89…`, prelink `2abc7857…`, unmuted `699e33c9…`; `kebab-p51ddr.img` `15f3175d…`, `kernel.macho-srgb.adt`; `logs/p51ddr.log`). Booted normally, and `DDR?` ran without fault.
+    - **The DDR clock plan** (LPDDR4X): 100, 200, 300, 451, 547, 681, 768, 1017, 1353, **1555**, 1804 and 2092 MHz (2092 twice, at clock-plan indexes 12 and 13).
+    - **The only level ever entered is 1,555 MHz** (index 10): once at boot, 275 ms recorded (274 ms on run 50), and no change within the second. So DDR has run at 1,555 MHz since early boot, 74 % of its 2,092 MHz top. Nothing in our kernel votes for DDR. (Without the QMP `freqsync` message the current level's time isn't updated, but no other level was ever entered.)
+    - **DDR low-power modes** (types 0 and 2: 0xd0, 0xd3, 0xd4, 0x11, 0x0e–0x10) were entered 0 times. The SoC never puts DDR into a low-power state under our kernel, which fits having no system sleep. That costs battery, not speed.
+    - **Bandwidth:**
+
+      | CPU | memcpy | read | Clock during the test |
+      |---|---|---|---|
+      | 0 (A55) | 3,990 MB/s | 5,259 MB/s | 1,804 MHz |
+      | 7 (A77) | 9,577 MB/s | 19,391 MB/s | 2,841 MHz |
+
+  - **Reading:**
+    - DDR is not starved. At 1,555 MHz the LPDDR4X bus peaks at about 24.9 GB/s, and one A77 already reads 19.4 GB/s.
+    - The A55s are limited by their own cores (about 4–5 GB/s each, typical for that core).
+    - A vote for 2,092 MHz would raise the peak by about a third. It matters only where all eight cores together approach that limit, as during swipes, so the gain is uncertain and probably modest.
+    - The vote itself is an RPMh BCM command for `MC0` (and `SH0`) through the path the Wi-Fi `SN12` vote already uses. It is a new kind of hardware write, so the owner's OK comes first.
 
 ## Phase 9: Battery level (owner: "Battery level first", 2026-12-08)
 
