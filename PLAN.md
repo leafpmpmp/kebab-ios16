@@ -1359,6 +1359,24 @@ The status bar's battery is drawn red and empty: iOS has no power source. The On
     - **iOS can't change the volume, from the keys or from Control Center:** there is no audio on this route.
 - **Brightness:** the DSI probe that qualifies DCS 51 brightness writes refused (`DSIPROBE: result error=95 count=0`); warm boots pass (`error=0`, 399/349/399). So display-off is only a black frame at full brightness, and the panel's faulty columns stay bright when the screen is off (owner noticed).
   - Error 95 is the fork's precondition check in `kebab_dsi_pio_transfer`. Which condition fails on a cold start is not yet known. Workaround: any warm restart.
+  - **Not on every cold start:** runs 39/40's cold starts dimmed normally (`DCS51 399 -> 0 error 0`). Intermittent; not chased further.
+- **Screen off fully off (owner: "still welcome if you can make it entirely off"), compat patch 0029** (`tools/patch-kebab-panel-off.py`):
+  - **The problem:** at brightness 0 the panel still drives its pixels, so the faulty columns glow faintly.
+  - **The change:** with `/chosen/hios-panel-off` = 1, display off also sends DCS `set_display_off` (0x28) after the brightness write, and display on sends `set_display_on` (0x29, up to 3 tries) before brightness is restored.
+  - **How it is sent:** the fork's PIO path gains a no-parameter command mode for 0x28/0x29 only. It is a long write with a word count of 1 (header 0xc0390001, payload 0xffffff28/29, the same 8 bytes as the brightness write), with all preconditions, polls and restores unchanged; the allow-list gains exactly those three values.
+  - **The check:** the panel's power mode (DCS 0x0a), bit 2 = display on. Warm boots read 0x9c.
+  - **The ADT:** `kernel.macho-paneloff.adt` = the keys ADT + `hios-panel-off` = 1.
+  - **Run 41** (kernel 40, `kebab-p41panel.img` 5a63dd7f…): **both commands work, but the lines stay lit.**
+    - Every screen off logged `DCS28 error 0 power mode 0x98` (display-on bit cleared); every screen on, `DCS29 error 0 power mode 0x9c`, with brightness restored.
+    - **Owner: the lines are still there** with the display off. The faulty columns light while the panel's booster runs (power mode bit 7).
+  - **0029 extended:**
+    - Off is now 0x28 then `enter_sleep_mode` (0x10, which also stops the booster), with 10 ms settling.
+    - On is `exit_sleep_mode` (0x11), the spec's 120 ms, then 0x29.
+    - Checked by power mode bits 4 and 2 (sleep out, display on). Same long-write form; the allow-list gains 0xffffff10/11.
+    - **Risk:** if the panel or its Pixelworks Iris 5 bridge doesn't come out of sleep, the screen stays black until a restart.
+  - **Run 42** (kernel 41, `kebab-p42sleep.img` 31bc45e9…, ADT `kernel.macho-paneloff.adt` 87998071…): **done.**
+    - Screen off: `DCS28+10 error 0 power mode 0x88` (4 times). Screen on: `DCS11+29 error 0 power mode 0x9c` with brightness restored (3 times).
+    - **Owner: "Gone, wakes fine".** The faulty columns are dark while the screen is off.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
