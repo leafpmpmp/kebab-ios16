@@ -1529,6 +1529,42 @@ Sources:
   - The Tab S7+ resets the SoC on rotation.
   - There's no DPU scanout yet on SM8250 ports, so frames still go through a framebuffer copy, as ours do.
 
+**Gemini "Phase 10: Adreno 650 Gate 1 without LOWDMA" (owner, 2026-12-08), checked read-only against the fork's source:**
+- **The goal contradicts itself.** It wants to run the fork's existing chain (GPUPOWER → ZAPSTAGE → ZAPAUTH → ZAPEXIT → GPURENDER) "without LOWDMA" and with the owner manifest frozen. But the existing code can't run that way:
+  - `KebabNativeA650ZapStage.h` refuses unless the LOWDMA NC receipt (flags 15, 260 pages checked) and RAM receipt exist.
+  - GPURENDER's gate needs ZAPAUTH plus the secure exit.
+- **LOWDMA is not a kernel allocator; it consumes the loader's claim.** `KebabLowDmaConsumerCore.h` requires all of these:
+  - a claim the loader writes into the boot-args page;
+  - the loader's memory map (`KEBMMAP1` at boot-args +0x300);
+  - the loader binding `83cb2b16…`;
+  - a 72-byte `kebab-pas-dma-policy`;
+  - an owner manifest containing `adt-without-owner-manifest` and `firmware-prefix`, whose SHA-384 matches `boot-manifest-hash`.
+
+  DarwinBoot `8544957` writes none of this, and our manifest is empty. Adding the components means changing the manifest, which the proposal itself forbids.
+- **Why low memory.** The PAS 13 resource check in `KebabNativeA650ZapAuth.h` has two rules:
+  - The 1 MiB zap image (1 MiB-aligned) and the 16 KiB metadata must lie entirely below 4 GiB.
+  - The other 15 GPU ranges must lie between 0x200000000 and 0x1000000000.
+
+  Our kernel window starts at 0x200004000, so XNU owns nothing below 4 GiB except the boot framebuffer block at 0x9c000000. Android reserves an 8 KiB zap region at `0x8e21a000` (`pil_gpu_region`, no-map, PAS id 13). It is the natural fixed carve-out, but it doesn't fit the fork's 1 MiB image rule.
+- **Firmware.** `/chosen` needs:
+  - SQE firmware of exactly 31,964 bytes;
+  - GMU firmware;
+  - zap metadata (6,860 B) and load (1,676 B), both pinned by SHA-256.
+
+  We have none of them, and the backup has no vendor image. Getting them means reading `vendor_a` from the phone or downloading OxygenOS (needs the owner's OK). If the 8T's files don't match the pins, the pins change too.
+- **Interrupts.** From the Android DT: `kgsl_3d0` is SPI 300 (INTID 332); GMU HFI and GMU are SPIs 304/305 (INTIDs 336/337).
+  - Our kernel has no SPI dispatch for its own drivers; Wi-Fi also polls GICD pending bits (milestone 5).
+  - The render step requires `RBBM_INT_0_MASK == 0` as a pass condition. For a one-shot 32×32 render, polling is enough; interrupts only matter for a real driver.
+- **What "without LOWDMA" would really take:**
+  - a new low-memory source: a DarwinBoot change that allocates and hands over the two regions, or a fixed carve-out checked against UEFI's map;
+  - a simpler kernel consumer without the fork's owner-measurement gate (removing that gate is the owner's call);
+  - changed range checks in ZAPSTAGE/ZAPAUTH;
+  - the firmware.
+
+  Then comes a never-tested secure-world call, one try per boot. A bad range assignment can hang the phone or reset it from the secure world; recovery is a forced reboot, and no partition is written. Roughly weeks of hobby time.
+- **What it would buy: nothing visible.** CoreAnimation stays on the CPU renderer, so the bands, blurs and switcher haze stay, until a Metal plug-in loads. That needs option B. The one-shot bring-up is also not the kernel driver option B needs (user client, buffer and VM management, fences with interrupts).
+- **Verdict:** not possible as written. Possible with new loader and kernel code, but only worth doing as the first step of option B, not on its own.
+
 ### iPadOS 17 route evaluation (2026-12-07)
 
 Sources: read-only review of `~/kebab/UniXNU` (upstream, f383c9f, 2026-12-04) and `~/kebab/UniXNU-kebab-4k` (yecw, 4e939b8, 2026-12-06) on the Mac, plus the public SM8250 port repos. "Claim" = README prose; "evidence" = committed logs or images.
