@@ -1136,7 +1136,7 @@ Risks:
 4. **Console `CPU?`** (85): per domain, step and MHz requested and read back, load, cap, and the hottest sensors. Plus one log line every 30 s: average MHz per domain, time at the top, step changes, hottest temperature.
 5. **Measure:** the framebuffer's perf lines (presents/s, copy time) on the same home-screen swipes before and after, the temperatures under load, and the owner's feel. If memory turns out to be the limit (the 8 ms copy), L3 and DRAM bandwidth votes are step 2. The OnePlus 8 port found DRAM votes mattered (`ddr_vote`).
 
-Risks: heat (hence the guard, and watching the phone); a firmware limit on the top steps (read back); scheduler interplay (XNU's AMP scheduler doesn't know about the frequency changes).
+Risks: heat (hence the guard, and watching the phone); a firmware limit on the top steps (read back); scheduler interplay (XNU's scheduler doesn't know about the frequency changes; on this kernel it sees one SMP cluster, see "Speed options checked" below).
 
 **Progress (2026-12-08):**
 - **Compat patch 0021** (`tools/patch-kebab-cpufreq.py`, new `tools/kebab_cpufreq.c` → `osfmk/kern/kebab_cpufreq.c`). The ADT is `kernel.macho-cpufreq.adt` (`e1c55810…`) = the trace-free Wi-Fi ADT + `hios-cpufreq` = 1.
@@ -1201,6 +1201,7 @@ Risks: heat (hence the guard, and watching the phone); a firmware limit on the t
       - Kernel: `KEBAB MG RESET: exact old cache moved exclusively; backup digest verified and fsync complete`. The old cache stays on the phone as `com.apple.MobileGestalt.plist.hios-before-iphone-x-20261102`; the offline-Setup plan had used a different backup name. The boot was normal, with only bluetoothd's usual exit.
       - **Owner, with a photo: the switcher cards show the apps** (Settings, Safari, Files). Log: every snapshot surface is `BGRA`, 1125×2436 → 787×1705 and 282×609 → 94×203. All 11 transfers end `result=0x0`, and SpringBoard also writes `JPEG` and `420f` copies.
       - **Left over:** cards further left get a white haze; in iOS they should be dimmed darker (the owner noticed the same gradient on the grey cards). That is the switcher's dimming or material layer drawn by the CPU renderer, the same family as the wrong blurs. Not chased.
+      - **Owner, after run 48:** the App Library background is now black instead of white, and the bands still appear when the UI is stretched (rubber-band overscroll). So the deep-framebuffer change also altered how the CPU renderer fills material backdrops. It doesn't fix them: the bands are still the renderer's (conclusion below).
       - **From now on**, images use `kernel.macho-srgb.adt` (no reset property). The reset is pinned to the old inode, so `kernel.macho-srgbmg.adt` would only log "differs; no cache changed".
       - 0032 (w30r) is no longer exercised by snapshots now that they are BGRA. It stays as correct support for that format.
   - The same photo shows more vertical lines than the 11:30 one.
@@ -1271,6 +1272,13 @@ Risks: heat (hence the guard, and watching the phone); a firmware limit on the t
     - 0023/0025: the console checks.
   - **Not measured:** frame rate with 0024 and 0026.
 - **Still possible later for speed:** the 150 ms all-cores boost on touch (the OnePlus 8 port's), a DRAM bandwidth vote (`ddr_vote`), and scheduling the render threads onto the A77s.
+- **Speed options checked (2026-12-08, read-only, owner asked after a Gemini list):**
+  - **The scheduler fills the slow cores first.** `board_config.h` gives KEBAB `MAX_CPU_CLUSTERS 1` (so no `__AMP__`), and the ADT's `/cpus` nodes have no `cluster-type`, so all eight CPUs are one SMP processor set. `choose_processor()` (`sched_prim.c`) takes `lsb_first()` of the idle CPUs, which means CPUs 0–3 (the A55s) before the A77s. That matches run 27 (the A55s carry the load at idle). In run 48's screen-off summaries the A77 domains sit at their lowest steps (721/844 MHz average).
+    - **Fix candidate (kernel only, no hardware writes):** for UI-priority threads, take the highest-numbered idle CPU (7, then 6–4); everything else keeps `lsb_first`. Switched by a `/chosen` property, measured with the same 15 s swipe as runs 25/27. A real AMP setup (two clusters, the edge scheduler) is far larger and expects Apple's performance controller.
+  - **Touch boost:** the governor already reaches the top within one or two 20 ms ticks. It helps mostly together with the A77 preference, because those domains start from their lowest step.
+  - **DRAM vote:** the kernel already sends one RPMh BCM vote (`SN12`, the Wi-Fi PCIe NoC, `kebab_rpmh_vrm.c`), so `MC0`/`SH0` would reuse that path. The DDR frequency now is unknown. The AOP's `qcom,ddr-stats` block (`0x0c300000`, offset word at `0x0c3f001c`, Android DT) records time per DDR frequency and can be read without writing anything; measure before voting. A DDR vote is a new resource, so ask first.
+  - **Wi-Fi interrupts:** the `wifi-irq` thread's `delay(1000)` blocks rather than spins (no CPU registers an idle latency, so `ml_delay_should_spin()` is false). It costs about 1,000 wakeups a second, not a busy core. The fork already dispatches two SPIs from `sleh_irq` (display INTID 115 and the GMU), which is the pattern a Wi-Fi dispatcher for INTIDs 800–831 would follow. The GPU's own interrupts are wired SPIs 332/336/337, so little of the MSI-specific part carries over to a GPU.
+  - **Wi-Fi join/loss (run 20):** `lx_os_station_lost()` in `tools/kebab_lx.c` is still an empty stub.
 
 ## Phase 9: Battery level (owner: "Battery level first", 2026-12-08)
 
