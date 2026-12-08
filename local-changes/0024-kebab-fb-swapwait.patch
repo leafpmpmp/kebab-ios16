@@ -1,0 +1,190 @@
+--- a/iokit/Kernel/arm/KebabFramebuffer.cpp
++++ b/iokit/Kernel/arm/KebabFramebuffer.cpp
+@@ -278,6 +278,7 @@
+ 	uint64_t      fWaitOK, fWaitAlready, fWaitTimeout, fWaitNotFound;
+ 	uint32_t      fWaitNotFoundID, fWaitNotFoundQueued;
+ 	uint64_t      fWaitArgs[3];
++	uint64_t      fWaitBusy, fWaitModes[6], fReplaced;      /* kebab 0024 */
+ 
+ 	bool init(OSDictionary *properties = NULL) APPLE_KEXT_OVERRIDE;
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+@@ -554,6 +555,16 @@
+ 		fb->fPendingValid = false;
+ 		present = true;
+ 	}
++	if (fb->fPowerOff && fb->fPendingValid) {
++		/* kebab 0024: a dark panel shows nothing; complete the queued swap so that no SwapWait
++		 * waits on it. fPending keeps the record: display on presents it (powerChangeAction). */
++		fb->fPendingValid = false;
++		if (fb->fPendingID > fb->fCompletedID) {
++			fb->fCompletedID = fb->fPendingID;
++		}
++		fb->fCompletedTime = now;
++		IOLockWakeup(fb->fLock, &fb->fCompletedID, false);
++	}
+ 	bool repaint = false;   /* kebab 0023: FBREPAINT, only when no new swap replaces it */
+ 	if (!present && !fb->fPowerOff && fb->fRepaintWanted && fb->fHaveLast) {
+ 		memcpy(rec, fb->fLastRec, sizeof(rec));
+@@ -764,6 +775,9 @@
+ 	if (id == 0) {
+ 		id = fSwapID;
+ 	}
++	if (fPendingValid) {
++		fReplaced++;            /* kebab 0024: the waiting swap is replaced before its copy */
++	}
+ 	memcpy(fPending, rec, KEBAB_FB_SWAP_REC_SIZE);
+ 	fPendingID = id;
+ 	fTraceQueued++;
+@@ -1092,6 +1106,7 @@
+ 	uint32_t id, prev, queued, completed, nf_id, nf_queued;
+ 	bool have, off, pending;
+ 	uint64_t presented_at, swapped_at, ok, already, timedout, notfound, wargs[3];
++	uint64_t busy, modes[6], replaced;      /* kebab 0024 */
+ 
+ 	IOLockLock(fb->fLock);
+ 	have = fb->fHaveLast;
+@@ -1111,6 +1126,9 @@
+ 	nf_id = fb->fWaitNotFoundID;
+ 	nf_queued = fb->fWaitNotFoundQueued;
+ 	memcpy(wargs, fb->fWaitArgs, sizeof(wargs));
++	busy = fb->fWaitBusy;
++	memcpy(modes, fb->fWaitModes, sizeof(modes));
++	replaced = fb->fReplaced;
+ 	IOLockUnlock(fb->fLock);
+ 
+ 	uint64_t now = mach_absolute_time(), p_ns = 0, s_ns = 0;
+@@ -1118,8 +1136,13 @@
+ 	absolutetime_to_nanoseconds(now - swapped_at, &s_ns);
+ 	IOLog("KEBAB FB CHECK: last copied swap %u (%llu ms ago), last queued %u (%llu ms ago), completed %u, waiting %u, panel off %u\n",
+ 	    id, p_ns / 1000000, queued, s_ns / 1000000, completed, pending, off);
+-	IOLog("KEBAB FB CHECK: SwapWait %llu done after a wait, %llu already done, %llu timed out, %llu not found (last: id %u, %u queued); last call %llu/%llu/%llu\n",
+-	    ok, already, timedout, notfound, nf_id, nf_queued, wargs[0], wargs[1], wargs[2]);
++	IOLog("KEBAB FB CHECK: SwapWait %llu done after a wait, %llu nothing to wait for, %llu busy (no-block), %llu timed out; last call %llu/0x%llx/%llu\n",
++	    ok, already, busy, timedout, wargs[0], wargs[1], wargs[2]);
++	IOLog("KEBAB FB CHECK: SwapWait modes 0-4 %llu/%llu/%llu/%llu/%llu, other %llu; %llu swaps replaced before their copy\n",
++	    modes[0], modes[1], modes[2], modes[3], modes[4], modes[5], replaced);
++	(void)notfound;
++	(void)nf_id;
++	(void)nf_queued;
+ 	if (!have) {
+ 		IOLog("KEBAB FB CHECK: nothing copied yet\n");
+ 		OSSafeReleaseNULL(iterator);
+@@ -2023,52 +2046,79 @@
+ 		break;
+ 	}
+ 	case kKebabFBSwapWait: {
++		/*
++		 * kebab 0024: 20H392's IOMobileFramebufferLegacy::swap_wait / swap_wait_gated, read from
++		 * the donor kernelcache: [swap id, options, timeout ms]; options bit 31 = no-block, the
++		 * low bits the mode (0: until the swap's buffers are released, 1: until it has been shown,
++		 * 2: until nothing is queued -- iOS's usual 0/2/0 --, 3 and 4: never wait). Nothing to wait
++		 * for is success; no-block where a wait is needed is Busy. Shown = copied here: the panel
++		 * holds a copy, so a copied swap's surfaces are free at once.
++		 */
+ 		uint32_t swapID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
+-		uint32_t timeout = args->scalarInputCount > 1 ? (uint32_t)args->scalarInput[1] : 0;
+-		if (args->scalarInputCount > 1 && (int32_t)args->scalarInput[1] < 0) {
+-			timeout = 0;
+-		}
+-		if (timeout > KEBAB_FB_SWAP_WAIT_MAX_MS) {
+-			timeout = KEBAB_FB_SWAP_WAIT_MAX_MS;
++		uint32_t options = args->scalarInputCount > 1 ? (uint32_t)args->scalarInput[1] : 0;
++		uint32_t timeout = args->scalarInputCount > 2 ? (uint32_t)args->scalarInput[2] : 0;
++		bool noBlock = (options & 0x80000000u) != 0;
++		uint32_t mode = options & 0x7fffffffu;
++		uint64_t deadline = 0;
++		bool waited = false;
++		if (timeout == 0 || timeout > KEBAB_FB_SWAP_WAIT_MAX_MS) {
++			timeout = KEBAB_FB_SWAP_WAIT_MAX_MS;    /* Apple: no deadline, a 5 s guard */
+ 		}
++		clock_interval_to_deadline(timeout, kMillisecondScale, &deadline);
+ 		IOLockLock(fFB->fLock);
+-		for (uint32_t i = 0; i < 3; i++) {       /* kebab 0023 */
++		for (uint32_t i = 0; i < 3; i++) {
+ 			fFB->fWaitArgs[i] = i < args->scalarInputCount ? args->scalarInput[i] : 0;
+ 		}
+-		if (swapID == 0 || swapID > fFB->fQueuedID) {
+-			/* SwapBegin without SwapEnd, or a bogus id: nothing will ever
+-			 * complete it. A defined error, not a zeroed success. */
+-			fFB->fWaitNotFound++;           /* kebab 0023 */
+-			fFB->fWaitNotFoundID = swapID;
+-			fFB->fWaitNotFoundQueued = fFB->fQueuedID;
+-			IOLockUnlock(fFB->fLock);
+-			ret = kIOReturnNotFound;
+-			break;
+-		}
+-		if (swapID <= fFB->fCompletedID) {
+-			fFB->fWaitAlready++;            /* kebab 0023 */
+-			IOLockUnlock(fFB->fLock);
+-			break;
+-		}
+-		if (timeout > 0) {
+-			uint64_t deadline = 0;
+-			clock_interval_to_deadline(timeout, kMillisecondScale, &deadline);
+-			while (swapID > fFB->fCompletedID && fFB->availableLocked()) {
+-				int result = IOLockSleepDeadline(fFB->fLock, &fFB->fCompletedID,
+-				    deadline, THREAD_ABORTSAFE);
+-				if (result == THREAD_TIMED_OUT || result == THREAD_INTERRUPTED) {
+-					break;
++		fFB->fWaitModes[mode < 5 ? mode : 5]++;
++		for (;;) {
++			bool inflight = fFB->fPendingValid || fFB->fCompletedID < fFB->fQueuedID;
++			bool waiting;
++			if (!fFB->availableLocked()) {
++				ret = kIOReturnNoDevice;
++				break;
++			}
++			if (mode == 3 || mode == 4) {
++				ret = noBlock && inflight ? kIOReturnBusy : kIOReturnSuccess;
++				if (ret == kIOReturnBusy) {
++					fFB->fWaitBusy++;
++				} else {
++					fFB->fWaitAlready++;
+ 				}
++				break;
++			}
++			if (mode == 0 || mode == 1) {
++				waiting = swapID != 0 && swapID <= fFB->fQueuedID && swapID > fFB->fCompletedID;
++			} else if (mode == 2) {
++				waiting = inflight;
++			} else {
++				ret = kIOReturnBadArgument;
++				break;
++			}
++			if (!waiting) {
++				ret = kIOReturnSuccess;
++				if (waited) {
++					fFB->fWaitOK++;
++				} else {
++					fFB->fWaitAlready++;
++				}
++				break;
++			}
++			if (noBlock) {
++				ret = kIOReturnBusy;
++				fFB->fWaitBusy++;
++				break;
++			}
++			int result = IOLockSleepDeadline(fFB->fLock, &fFB->fCompletedID, deadline, THREAD_ABORTSAFE);
++			waited = true;
++			if (result == THREAD_TIMED_OUT) {
++				ret = kIOReturnTimeout;
++				fFB->fWaitTimeout++;
++				break;
++			}
++			if (result == THREAD_INTERRUPTED) {
++				ret = kIOReturnAborted;
++				break;
+ 			}
+-		}
+-		/* Three outcomes: completed (success), timed out, or the swap was
+-		 * never queued (not found, above). */
+-		ret = !fFB->availableLocked() ? kIOReturnNoDevice :
+-		    swapID <= fFB->fCompletedID ? kIOReturnSuccess : kIOReturnTimeout;
+-		if (ret == kIOReturnSuccess) {          /* kebab 0023 */
+-			fFB->fWaitOK++;
+-		} else if (ret == kIOReturnTimeout) {
+-			fFB->fWaitTimeout++;
+ 		}
+ 		IOLockUnlock(fFB->fLock);
+ 		break;

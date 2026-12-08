@@ -1,0 +1,225 @@
+--- a/iokit/Kernel/arm/KebabFramebuffer.cpp
++++ b/iokit/Kernel/arm/KebabFramebuffer.cpp
+@@ -282,6 +282,13 @@
+ 	uint8_t       fRecRing[8][KEBAB_FB_SWAP_REC_SIZE];      /* kebab 0025: the last queued swaps */
+ 	uint32_t      fRecRingID[8], fRecRingNext;
+ 	uint64_t      fRecRingTime[8];
++	/* kebab 0026: swaps queue in order; each copies only the region it changed */
++	uint8_t     (*fQRec)[KEBAB_FB_SWAP_REC_SIZE];       /* 8 queued records, allocated once */
++	uint8_t     (*fQWork)[KEBAB_FB_SWAP_REC_SIZE];      /* the work loop's copy of them (8 more) */
++	uint32_t      fQID[8], fQHead, fQCount, fQDepthMax;
++	bool          fQWhole;          /* the next copy is whole: display on, or a swap was lost */
++	uint32_t      fQWorkID[8];
++	uint64_t      fPartialCopies, fWholeCopies, fNoChangeSwaps, fQOverflows;
+ 
+ 	bool init(OSDictionary *properties = NULL) APPLE_KEXT_OVERRIDE;
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+@@ -293,7 +300,7 @@
+ 	bool addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+-	void present(const uint8_t *rec, uint32_t swapID);
++	void present(const uint8_t *rec, uint32_t swapID, bool partial = false);
+ 	void blank();
+ 	IOReturn requestPower(bool off);
+ };
+@@ -420,6 +427,10 @@
+ AppleCLCD::free()
+ {
+ 	releaseResources();
++	if (fQRec != NULL) {            /* kebab 0026 */
++		IOFree(fQRec, 16 * KEBAB_FB_SWAP_REC_SIZE);
++		fQRec = fQWork = NULL;
++	}
+ 	IOMobileFramebuffer::free();
+ }
+ 
+@@ -552,9 +563,24 @@
+ 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+ 		client->notify(KEBAB_FB_NOTIFY_VSYNC, values, 6);
+ 	}
++	uint32_t queued = 0;            /* kebab 0026 */
++	bool whole = false;
+ 	if (!fb->fPowerOff && fb->fPendingValid) {
+-		memcpy(rec, fb->fPending, sizeof(rec));
++		if (fb->fQCount > 0) {
++			queued = fb->fQCount;
++			for (uint32_t k = 0; k < queued; k++) {
++				uint32_t slot = (fb->fQHead + k) & 7;
++				memcpy(fb->fQWork[k], fb->fQRec[slot], KEBAB_FB_SWAP_REC_SIZE);
++				fb->fQWorkID[k] = fb->fQID[slot];
++			}
++			fb->fQHead = (fb->fQHead + queued) & 7;
++			fb->fQCount = 0;
++		} else {
++			memcpy(rec, fb->fPending, sizeof(rec));         /* display on: the kept swap */
++		}
+ 		id = fb->fPendingID;
++		whole = fb->fQWhole;
++		fb->fQWhole = false;
+ 		fb->fPendingValid = false;
+ 		present = true;
+ 	}
+@@ -562,6 +588,8 @@
+ 		/* kebab 0024: a dark panel shows nothing; complete the queued swap so that no SwapWait
+ 		 * waits on it. fPending keeps the record: display on presents it (powerChangeAction). */
+ 		fb->fPendingValid = false;
++		fb->fQHead = (fb->fQHead + fb->fQCount) & 7;      /* kebab 0026 */
++		fb->fQCount = 0;
+ 		if (fb->fPendingID > fb->fCompletedID) {
+ 			fb->fCompletedID = fb->fPendingID;
+ 		}
+@@ -591,7 +619,13 @@
+ 			fb->fOffApplied = true;
+ 		}
+ 	} else if (present) {
+-		fb->present(rec, id);
++		if (queued > 0) {       /* kebab 0026: every queued swap, oldest first, each its own region */
++			for (uint32_t k = 0; k < queued; k++) {
++				fb->present(fb->fQWork[k], fb->fQWorkID[k], !(whole && k == queued - 1));
++			}
++		} else {
++			fb->present(rec, id);   /* whole */
++		}
+         if(decision.hardware)(void)__atomic_add_fetch(&kebab_fb_hardware_copies,1,__ATOMIC_RELEASE);
+ 		IOLockLock(fb->fLock);
+ 		if (id > fb->fCompletedID) {
+@@ -672,6 +706,8 @@
+         memcpy(pending, fb->fPending, sizeof(pending));
+         id = fb->fPendingID;
+         fb->fPendingValid = false;
++        fb->fQHead = (fb->fQHead + fb->fQCount) & 7;      /* kebab 0026: the drain copies the newest whole */
++        fb->fQCount = 0;
+         drain = true;
+     }
+     IOLockUnlock(fb->fLock);
+@@ -696,6 +732,7 @@
+     if (off != fb->fPowerOff) {
+         fb->fPowerOff = off;
+         if (!off && !fb->fPendingValid && fb->fHaveFrame) fb->fPendingValid = true;
++        if (!off) fb->fQWhole = true;   /* kebab 0026: the panel was blanked; the first copy is whole */
+         fb->fOffApplied = false;
+         if (!off) fb->fBootLogoRetained = false;
+     }
+@@ -774,6 +811,20 @@
+ {
+ 	uint32_t id = get32(rec, 0x50);
+ 
++	if (fQRec == NULL) {    /* kebab 0026: the queue's records, once; the object must stay under 16 KB */
++		uint8_t (*q)[KEBAB_FB_SWAP_REC_SIZE] =
++		    (uint8_t (*)[KEBAB_FB_SWAP_REC_SIZE])IOMallocZero(16 * KEBAB_FB_SWAP_REC_SIZE);
++		IOLockLock(fLock);
++		if (fQRec == NULL && q != NULL) {
++			fQRec = q;
++			fQWork = q + 8;
++			q = NULL;
++		}
++		IOLockUnlock(fLock);
++		if (q != NULL) {
++			IOFree(q, 16 * KEBAB_FB_SWAP_REC_SIZE);
++		}
++	}
+ 	IOLockLock(fLock);
+ 	if (id == 0) {
+ 		id = fSwapID;
+@@ -783,6 +834,20 @@
+ 	}
+ 	memcpy(fPending, rec, KEBAB_FB_SWAP_REC_SIZE);
+ 	fPendingID = id;
++	if (fQRec != NULL && fQCount == 8) {             /* kebab 0026: full; the oldest is lost, the next copy is whole */
++		fQHead = (fQHead + 1) & 7;
++		fQCount--;
++		fQWhole = true;
++		fQOverflows++;
++	}
++	if (fQRec != NULL) {            /* (without it: the newest swap only, copied whole, as before) */
++		memcpy(fQRec[(fQHead + fQCount) & 7], rec, KEBAB_FB_SWAP_REC_SIZE);
++		fQID[(fQHead + fQCount) & 7] = id;
++		fQCount++;
++		if (fQCount > fQDepthMax) {
++			fQDepthMax = fQCount;
++		}
++	}
+ 	memcpy(fRecRing[fRecRingNext & 7], rec, KEBAB_FB_SWAP_REC_SIZE);     /* kebab 0025 */
+ 	fRecRingID[fRecRingNext & 7] = id;
+ 	fRecRingTime[fRecRingNext & 7] = mach_absolute_time();
+@@ -960,7 +1025,7 @@
+ 
+ /* Copy each enabled layer's surface into the panel memory (CPU backend). */
+ void
+-AppleCLCD::present(const uint8_t *rec, uint32_t swapID)
++AppleCLCD::present(const uint8_t *rec, uint32_t swapID, bool partial)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
+ 	uint32_t displayed[KEBAB_FB_LAYERS] = { 0, 0, 0, 0 };
+@@ -969,6 +1034,22 @@
+ 	/* Never overwrite the panic screen with a subsequent queued GUI frame. */
+ 	if (panic_active()) return;
+ 	uint64_t perf_t0 = mach_absolute_time();
++	/* kebab 0026: the panel pixels this swap changed (0x250 x, y, w, h and 0x260 = 1, in display
++	 * coordinates); 0x260 = 0: none; anything else, or a whole copy asked for: all of them. */
++	int32_t cl = 0, ct = 0, cr = (int32_t)fWidth, cb = (int32_t)fHeight;
++	if (partial && get32(rec, 0x260) == 0) {
++		cr = cb = 0;
++		fNoChangeSwaps++;
++	} else if (partial && get32(rec, 0x260) == 1 &&
++	    kebab_fb_panel_rect((int32_t)get32(rec, 0x250), (int32_t)get32(rec, 0x254), (int32_t)get32(rec, 0x258),
++	    (int32_t)get32(rec, 0x25c), fLogicalW, fLogicalH, fWidth, fHeight, &cl, &ct, &cr, &cb)) {
++		fPartialCopies++;
++	} else {
++		cl = ct = 0;
++		cr = (int32_t)fWidth;
++		cb = (int32_t)fHeight;
++		fWholeCopies++;
++	}
+ 
+ 	for (uint32_t layer = 0; layer < KEBAB_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+@@ -1024,6 +1105,13 @@
+         if (valid) {
+             kebab_fb_handoff_console(&fConsolePaused, s->pixelFormat, s->planeCount,
+                 left == 0 && top == 0 && right == (int32_t)fWidth && bottom == (int32_t)fHeight);
++            /* kebab 0026: only the changed region; the panel keeps the rest */
++            if (left < cl) left = cl;
++            if (top < ct) top = ct;
++            if (right > cr) right = cr;
++            if (bottom > cb) bottom = cb;
++            if (right < left) right = left;
++            if (bottom < top) bottom = top;
+             /* kebab 0008: the horizontal mapping once per layer, then one
+              * 32-bit load and one 32-bit volatile store per BGRA pixel. */
+             bool table = right <= KEBAB_FB_XOFF_MAX;
+@@ -1114,6 +1202,8 @@
+ 	bool have, off, pending;
+ 	uint64_t presented_at, swapped_at, ok, already, timedout, notfound, wargs[3];
+ 	uint64_t busy, modes[6], replaced;      /* kebab 0024 */
++	uint64_t partial_copies, whole_copies, nochange, overflows;     /* kebab 0026 */
++	uint32_t depth_max;
+ 
+ 	IOLockLock(fb->fLock);
+ 	have = fb->fHaveLast;
+@@ -1136,6 +1226,11 @@
+ 	busy = fb->fWaitBusy;
+ 	memcpy(modes, fb->fWaitModes, sizeof(modes));
+ 	replaced = fb->fReplaced;
++	partial_copies = fb->fPartialCopies;
++	whole_copies = fb->fWholeCopies;
++	nochange = fb->fNoChangeSwaps;
++	overflows = fb->fQOverflows;
++	depth_max = fb->fQDepthMax;
+ 	IOLockUnlock(fb->fLock);
+ 
+ 	uint64_t now = mach_absolute_time(), p_ns = 0, s_ns = 0;
+@@ -1145,8 +1240,10 @@
+ 	    id, p_ns / 1000000, queued, s_ns / 1000000, completed, pending, off);
+ 	IOLog("KEBAB FB CHECK: SwapWait %llu done after a wait, %llu nothing to wait for, %llu busy (no-block), %llu timed out; last call %llu/0x%llx/%llu\n",
+ 	    ok, already, busy, timedout, wargs[0], wargs[1], wargs[2]);
+-	IOLog("KEBAB FB CHECK: SwapWait modes 0-4 %llu/%llu/%llu/%llu/%llu, other %llu; %llu swaps replaced before their copy\n",
+-	    modes[0], modes[1], modes[2], modes[3], modes[4], modes[5], replaced);
++	IOLog("KEBAB FB CHECK: SwapWait modes 0-4 %llu/%llu/%llu/%llu/%llu, other %llu\n",
++	    modes[0], modes[1], modes[2], modes[3], modes[4], modes[5]);
++	IOLog("KEBAB FB CHECK: copies %llu of a changed region, %llu whole, %llu swaps with no change; %llu swaps queued behind another (deepest %u), %llu lost to a full queue\n",
++	    partial_copies, whole_copies, nochange, replaced, depth_max, overflows);
+ 	(void)notfound;
+ 	(void)nf_id;
+ 	(void)nf_queued;
