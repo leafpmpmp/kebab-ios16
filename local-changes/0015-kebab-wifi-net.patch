@@ -1,0 +1,2566 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -671,6 +671,10 @@
+ bsd/dev/hk_qrtr_core.c			standard
+ bsd/dev/hk_qrtr_mhi.c			standard
+ bsd/dev/kebab_lx.c			standard
++bsd/dev/hk_net.c			standard
++bsd/dev/hk_sta.c			standard
++bsd/dev/hk_apple80211.c			standard
++bsd/dev/kebab_wifi_net.c			standard
+ bsd/dev/kebab_bt_uart.c			standard
+ bsd/dev/kebab_board.c			standard
+ 
+--- /dev/null
++++ b/bsd/dev/hk_apple80211.c
+@@ -0,0 +1,893 @@
++/* kebab 0015: from Evsio0n/instantnoodle-xnu 7ae24f5 (APSL-2.0), unchanged but for: not used here; the driver's name; the port's loader log; said whenever WIFINET asks, not once. */
++/*
++ * Darwin-on-redwood: Apple80211, answered in the kernel.
++ *
++ * iOS's Wi-Fi side -- wifid, and through it Settings and the status bar -- talks to a Wi-Fi
++ * driver in requests that were once ioctls and are, where the driver offers no user client,
++ * ioctls still: SIOCGA80211 and SIOCSA80211 on any socket, with a struct apple80211req that
++ * names the interface, a request type, a value, and a buffer in the caller's memory
++ * (IO80211.framework: Apple80211Get/Set and their kin all end there). XNU hands an interface
++ * ioctl it does not know to the interface, so they arrive in bsd/dev/hk_net.c, which
++ * passes them here when its link is a radio.
++ *
++ * What is asked is answered from the station boundary (sys/hk_sta.h): the radio's power,
++ * its channels, a scan and what it heard, the network joined. What happens there by itself is
++ * told to iOS the way a driver tells it: kernel events of class 6 (IEEE 802.11), subclass 1,
++ * whose code is Apple80211's own event number and whose data begins with the interface's name
++ * in 16 bytes (IO80211.framework reads them from a PF_SYSTEM socket and compares the name).
++ *
++ * Every request is still written to the log -- who asks, get or set, the type, the value, the
++ * length -- because which of them wifid needs is found that way. Never what a request carries:
++ * a network's name or its key may be in there.
++ *
++ * The request types and the layouts are Apple's. The old ones are as the headers of its open
++ * IO80211 sources once described them (apple80211_ioctl.h, apple80211_var.h); where iOS 16.5
++ * differs the layout was read out of IO80211.framework of 16.5, which fills and reads the same
++ * structures on the other side (Apple80211GetWithIOCTL, _getScanData, _addScanResultToList,
++ * _performAssociation, _dispatchAsyncAssocEvent, _dispatchLinkChangedEvent).
++ *
++ * A join: ASSOCIATE (20) carries the network's name, perhaps its access point, and the
++ * passphrase as typed (the framework does not make the key of it), and is answered at once;
++ * when the station has joined or failed, event 9 says so, and ASSOCIATE_RESULT (21) gives the
++ * outcome as one of Apple80211's result numbers, which the framework turns into its errors:
++ * 1 success, 21 "invalid PMK" (a wrong passphrase), 9 a timeout, 2 anything else.
++ */
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/thread_call.h>
++#include <libkern/libkern.h>
++#include <sys/errno.h>
++#include <sys/kern_event.h>
++#include <sys/kernel.h>
++#include <sys/proc.h>
++#include <sys/hk_net.h>
++#include <sys/hk_sta.h>
++#include <sys/sockio.h>
++#include <sys/systm.h>
++
++/*
++ * (the kernel's printf no longer reaches the log once iOS runs -- the console is paused: what is said here
++ * goes into the loader's log itself, as the run's summary does)
++ */
++static void apple80211_summary_log(const char *format, ...) __printflike(1, 2);
++
++#define SIOCSA80211             0x802869c8u     /* _IOW('i', 200, struct apple80211req) */
++#define SIOCGA80211             0xc02869c9u     /* _IOWR('i', 201, struct apple80211req) */
++
++struct apple80211req {
++	char req_if_name[16];
++	int32_t req_type;
++	int32_t req_val;
++	uint32_t req_len;
++	user_addr_t req_data __attribute__((aligned(8)));
++};
++
++/* (as far as they have come by: the names help reading the log) */
++static const char *
++type_name(int32_t type)
++{
++	static const struct {
++		int32_t type;
++		const char *name;
++	} names[] = {
++		{ 1, "SSID" }, { 2, "AUTH_TYPE" }, { 3, "CIPHER_KEY" }, { 4, "CHANNEL" }, { 5, "POWERSAVE" }, { 6, "PROTMODE" },
++		{ 7, "TXPOWER" }, { 8, "RATE" }, { 9, "BSSID" }, { 10, "SCAN_REQ" }, { 11, "SCAN_RESULT" }, { 12, "CARD_CAPABILITIES" },
++		{ 13, "STATE" }, { 14, "PHY_MODE" }, { 15, "OP_MODE" }, { 16, "RSSI" }, { 17, "NOISE" }, { 18, "INT_MIT" }, { 19, "POWER" },
++		{ 20, "ASSOCIATE" }, { 21, "ASSOCIATE_RESULT" }, { 22, "DISASSOCIATE" }, { 23, "STATUS_DEV_NAME" }, { 24, "IBSS_MODE" },
++		{ 25, "HOST_AP_MODE" }, { 26, "AP_MODE" }, { 27, "SUPPORTED_CHANNELS" }, { 28, "LOCALE" }, { 29, "DEAUTH" },
++		{ 30, "COUNTERMEASURES" }, { 32, "RATE_SET" }, { 42, "STATION_LIST" }, { 43, "DRIVER_VERSION" },
++		{ 44, "HARDWARE_VERSION" }, { 46, "RSN_IE" }, { 47, "BACKGROUND_SCAN" }, { 48, "AP_IE_LIST" }, { 49, "STATS" },
++		{ 50, "ASSOCIATION_STATUS" }, { 51, "COUNTRY_CODE" }, { 54, "RADIO_INFO" }, { 57, "MCS" }, { 66, "MCS_INDEX_SET" },
++		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
++		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" }, { 103, "CURRENT_NETWORK" },
++		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
++	};
++
++	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
++		if (names[i].type == type) {
++			return names[i].name;
++		}
++	}
++	return "?";
++}
++
++/* ---- the layouts ------------------------------------------------------------------------------------------ */
++
++#define CHANNEL_20MHZ           0x2u
++#define CHANNEL_2GHZ            0x8u
++#define CHANNEL_5GHZ            0x10u
++#define CHANNEL_ACTIVE          0x80u           /* the radio may send there */
++#define CHANNEL_DFS             0x100u
++
++struct apple80211_channel {
++	uint32_t version, channel, flags;
++};
++
++/* SUPPORTED_CHANNELS (27) and HW_SUPPORTED_CHANNELS (254): 4824 bytes */
++struct apple80211_channels {
++	uint32_t version, count;
++	struct apple80211_channel channels[401];
++	uint32_t unused;
++};
++
++/* CHANNELS_INFO (207): 10016 bytes; of each channel a byte in each of several rows, and a word of flags */
++struct apple80211_channels_info {
++	uint8_t unknown_0[12];
++	uint16_t count;
++	uint8_t unknown_1[800];
++	uint8_t number[400], indoor[400], dfs[400], passive[400], wide_40[400], wide_80[400];
++	uint8_t unknown_2[1602];
++	uint32_t flags[400];
++	uint8_t unknown_3[3600];
++} __attribute__((packed));
++
++/* SCAN_REQ (10): 5456 bytes */
++struct apple80211_scan_request {
++	uint32_t version, bss_type;
++	uint8_t bssid[6], unused_0[2];
++	uint32_t ssid_length;
++	uint8_t ssid[32];
++	uint32_t scan_type;                     /* 1: asking, 2: listening only */
++	uint32_t phy_mode;
++	uint16_t dwell_ms, unused_1;
++	uint32_t rest_ms;
++	uint32_t channel_count;
++	struct apple80211_channel channels[400];
++	uint64_t flags;
++	uint32_t unused_2;
++	uint32_t name_count;                    /* networks asked for by name, each in 56 bytes */
++	uint8_t names[10][56];
++	uint32_t short_ssid, unused_3;
++};
++
++/* SCAN_RESULT (11) and CURRENT_NETWORK (103): 1164 bytes */
++struct apple80211_scan_result {
++	uint32_t version;
++	struct apple80211_channel channel;
++	uint16_t noise_known;
++	int16_t noise, snr, rssi;
++	uint16_t beacon_interval, capability;
++	uint8_t bssid[6];
++	uint8_t rate_count, unused_0;
++	uint32_t rates[15];                     /* Mbit/s */
++	uint8_t ssid_length, ssid[32], unused_1[3];
++	uint32_t age_ms;
++	uint8_t flags, unused_2;
++	uint16_t elements_length;               /* comes in as the room there is */
++	uint8_t elements[1024];
++};
++
++/* ASSOCIATE (20): 592 bytes; of what follows the key only the private address is used */
++struct apple80211_assoc {
++	uint32_t version;
++	uint16_t mode, auth_lower, auth_upper, unused_0;
++	uint32_t ssid_length;
++	uint8_t ssid[32];
++	uint8_t bssid[6], unused_1[2];
++	uint32_t key_version, key_length, key_cipher;   /* cipher 10: a passphrase as typed; 6: the key (from 64 hex digits) */
++	uint16_t key_flags, key_index;
++	uint8_t key[64];
++	uint8_t rest[0x1fc - 0x88];             /* the RSN element wifid built (0xcc), the colocated networks' scope, flags */
++	uint8_t private_address[6];             /* iOS's private Wi-Fi address for the network, or zeros */
++	uint8_t rest2[0x250 - 0x202];
++};
++
++#define CIPHER_PMK              6
++#define CIPHER_PASSPHRASE       10
++
++/* the link event's data (at least 32 bytes, or the framework drops the event) */
++struct apple80211_link_changed {
++	uint8_t down, unused_0[3];
++	int32_t rssi;
++	uint16_t snr, noise;
++	uint8_t unused_1[4];
++	uint8_t involuntary, unused_2[3];
++	uint32_t reason, subreason;
++	uint8_t unused_3[4];
++};
++
++_Static_assert(sizeof(struct apple80211_assoc) == 592 && offsetof(struct apple80211_assoc, key) == 0x48 &&
++    offsetof(struct apple80211_assoc, private_address) == 0x1fc,
++    "the association request as iOS 16.5 has it");
++_Static_assert(sizeof(struct apple80211_link_changed) == 32 && offsetof(struct apple80211_link_changed, reason) == 0x14,
++    "the link event as iOS 16.5 reads it");
++_Static_assert(sizeof(struct apple80211_channels) == 4824, "the channel list as iOS 16.5 has it");
++_Static_assert(sizeof(struct apple80211_channels_info) == 10016 && offsetof(struct apple80211_channels_info, number) == 0x32e &&
++    offsetof(struct apple80211_channels_info, flags) == 0x12d0, "the channels' description as iOS 16.5 has it");
++_Static_assert(sizeof(struct apple80211_scan_request) == 5456 && offsetof(struct apple80211_scan_request, channels) == 0x48 &&
++    offsetof(struct apple80211_scan_request, flags) == 0x1308 && offsetof(struct apple80211_scan_request, names) == 0x1318,
++    "the scan request as iOS 16.5 has it");
++_Static_assert(sizeof(struct apple80211_scan_result) == 1164 && offsetof(struct apple80211_scan_result, ssid_length) == 0x60 &&
++    offsetof(struct apple80211_scan_result, age_ms) == 0x84 && offsetof(struct apple80211_scan_result, elements) == 0x8c,
++    "a scan's result as iOS 16.5 has it");
++
++/* Apple80211's events (APPLE80211_M_...) */
++enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3, EVENT_LINK_CHANGED = 4, EVENT_ASSOC_DONE = 9,
++       EVENT_SCAN_DONE = 10, EVENT_RSSI_CHANGED = 39 };
++
++static const char interface_name[16] = "en0";   /* (bsd/dev/hk_net.c makes one interface, and that is its name) */
++
++static LCK_GRP_DECLARE(apple80211_lock_group, "hk-apple80211");
++static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
++static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
++static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
++static unsigned room_least = ~0u, elements_cut; /* the least room for elements a scan's result was given, and how often it was short */
++
++/* ---- channels ---------------------------------------------------------------------------------------- */
++
++static unsigned
++channel_number(unsigned frequency)
++{
++	return frequency == 2484 ? 14 : frequency < 4000 ? (frequency - 2407) / 5 : (frequency - 5000) / 5;
++}
++
++static unsigned
++channel_frequency(const struct apple80211_channel *channel)
++{
++	bool low = channel->flags & CHANNEL_2GHZ ? true : channel->flags & CHANNEL_5GHZ ? false : channel->channel <= 14;
++
++	if (channel->channel == 0 || channel->channel > 196 || (channel->flags & 0x2000)) {     /* (0x2000: 6 GHz) */
++		return 0;
++	}
++	return low ? (channel->channel == 14 ? 2484 : 2407 + 5 * channel->channel) : 5000 + 5 * channel->channel;
++}
++
++static void
++channel_fill(struct apple80211_channel *channel, unsigned frequency, unsigned flags)
++{
++	channel->version = 1;
++	channel->channel = channel_number(frequency);
++	channel->flags = CHANNEL_20MHZ | (frequency < 4000 ? CHANNEL_2GHZ : CHANNEL_5GHZ) | (flags & HK_STA_CHANNEL_PASSIVE ?
++	    0 : CHANNEL_ACTIVE) | (flags & HK_STA_CHANNEL_RADAR ? CHANNEL_DFS : 0);
++}
++
++/* ---- what the caller is given back ------------------------------------------------------------------- */
++
++/* At most as many bytes as it has room for. */
++static int
++give(const struct apple80211req *request, const void *data, size_t length)
++{
++	return request->req_data == USER_ADDR_NULL ? 0 : copyout(data, request->req_data, length < request->req_len ? length :
++	       request->req_len);
++}
++
++/* As many of a network's elements, whole, as there is room for: the length written. */
++static unsigned
++elements_for_ios(const uint8_t *in, unsigned length, uint8_t *out, unsigned room)
++{
++	unsigned written = 0;
++
++	for (unsigned at = 0; at + 2 <= length && at + 2 + in[at + 1] <= length && written + 2 + in[at + 1] <= room;
++	    at += 2 + in[at + 1]) {
++		memcpy(out + written, in + at, 2 + in[at + 1]);
++		written += 2 + in[at + 1];
++	}
++	return written;
++}
++
++/* An access point in the form a scan's result has; the caller has said how much room for elements there is. */
++static int
++give_network(const struct apple80211req *request, const struct hk_sta_bss *bss)
++{
++	struct apple80211_scan_result *result = kalloc_data(sizeof(*result), Z_WAITOK | Z_ZERO);
++	unsigned room = sizeof(result->elements);
++	int error;
++
++	if (result == NULL) {
++		return ENOMEM;
++	}
++	if (request->req_len >= sizeof(*result) && copyin(request->req_data, result, offsetof(struct apple80211_scan_result,
++	    elements)) == 0 && result->elements_length < room) {
++		room = result->elements_length;
++	}
++	bzero(result, sizeof(*result));
++	result->version = 1;
++	channel_fill(&result->channel, bss->frequency, 0);
++	result->rssi = bss->rssi;
++	result->beacon_interval = bss->beacon_interval;
++	result->capability = bss->capability;
++	memcpy(result->bssid, bss->bssid, sizeof(result->bssid));
++	result->ssid_length = bss->ssid_length;
++	memcpy(result->ssid, bss->ssid, bss->ssid_length);
++	result->age_ms = bss->age_ms;
++	/* as many whole elements as there is room for: never none of them, or the framework sees no RSN and builds no join */
++	room_least = room < room_least ? room : room_least;
++	result->elements_length = (uint16_t)elements_for_ios(bss->elements, bss->elements_length, result->elements, room);
++	elements_cut += result->elements_length < bss->elements_length && bss->elements_length > room;
++	/* the rates it says it has (elements 1 and 50: units of 500 kbit/s, the top bit marks the ones everybody must have) */
++	for (unsigned at = 0; at + 2 <= bss->elements_length && at + 2 + bss->elements[at + 1] <= bss->elements_length;
++	    at += 2 + bss->elements[at + 1]) {
++		for (unsigned i = 0; (bss->elements[at] == 1 || bss->elements[at] == 50) && i < bss->elements[at + 1]; i++) {
++			unsigned rate = (bss->elements[at + 2 + i] & 0x7f) / 2;
++
++			if (rate != 0 && rate <= 54 && result->rate_count < 15) {
++				result->rates[result->rate_count++] = rate;
++			}
++		}
++	}
++	error = give(request, result, sizeof(*result));
++	kfree_data(result, sizeof(*result));
++	return error;
++}
++
++/* ---- get ---------------------------------------------------------------------------------------------- */
++
++static int
++get(struct apple80211req *request)
++{
++	struct hk_sta_state *state;
++	int error = 0;
++
++	switch (request->req_type) {
++	case 43:
++	case 44: {                              /* the driver's and the hardware's name: the text alone, in 256 bytes */
++		static const char name[256] = "kebab: ath11k for the QCA6390";
++
++		return give(request, name, sizeof(name));
++	}
++	case 12: {
++		/*
++		 * What the card can do, a bit each (apple80211_var.h: APPLE80211_CAP_*): the 13 bytes are the
++		 * bits alone, from the first (the framework hands in a buffer that begins after the old
++		 * header's version word). TKIP and its Michael check, AES, AES-CCM, power management, short
++		 * slot and preamble, WPA2, WME, short guard interval at 20 MHz. Read wrong, the framework sees
++		 * no WPA2 and builds no join for a WPA2 network ("Unable to join"); without TKIP it builds none
++		 * for a "mixed" network, TKIP to everybody (-3903 before the ASSOCIATE: its group cipher is one
++		 * the card cannot do) -- the radio does TKIP, and the station takes such a group key.
++		 * Protected management frames (52: wifid's 80211W_ENABLED), SAE (75: the framework's
++		 * Apple80211IsAuthSelAllowed() for AKM 8; with it WPA3 and the WPA3 side of a transition
++		 * network) -- where the bits are as iOS 26's IO80211 and wifid read them, and Apple's own
++		 * driver sets them (AppleBCMWLANCore::getCARD_CAPABILITIES). Not FT (33): the station does
++		 * not do it, and iOS joins an FT network by its PSK then.
++		 */
++		uint8_t bits[13] = { 0 };
++		static const uint8_t has[] = { 1, 2, 3, 6, 9, 10, 12, 14, 17, 19, 52, 75 };
++
++		for (unsigned i = 0; i < sizeof(has); i++) {
++			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
++		}
++		return give(request, bits, sizeof(bits));
++	}
++	case 19: {                              /* the radio's power: one radio. Until the driver is up it counts as on: it */
++		struct {                        /* is being brought up, and iOS asks this once, early */
++			uint32_t version, radios, state[4];
++		} answer = { .version = 1, .radios = 1, .state = { !hk_sta_present() || hk_sta_powered() } };
++
++		return give(request, &answer, sizeof(answer));
++	}
++	case 15:                                /* the mode: a station (APPLE80211_M_STA) */
++		request->req_val = 1;
++		return 0;
++	case 27:
++	case 254: {                             /* the channels the radio may tune to */
++		struct apple80211_channels *answer;
++		struct hk_sta_channel channels[96];
++		unsigned count = hk_sta_channels(channels, 96);
++
++		if (count == 0 || (answer = kalloc_data(sizeof(*answer), Z_WAITOK | Z_ZERO)) == NULL) {
++			return count == 0 ? ENXIO : ENOMEM;
++		}
++		answer->version = 1;
++		answer->count = count;
++		for (unsigned i = 0; i < count; i++) {
++			channel_fill(&answer->channels[i], channels[i].frequency, channels[i].flags);
++		}
++		error = give(request, answer, sizeof(*answer));
++		kfree_data(answer, sizeof(*answer));
++		return error;
++	}
++	case 207: {                             /* ... and more of each */
++		struct apple80211_channels_info *answer;
++		struct hk_sta_channel channels[96];
++		unsigned count = hk_sta_channels(channels, 96);
++
++		if (count == 0 || (answer = kalloc_data(sizeof(*answer), Z_WAITOK | Z_ZERO)) == NULL) {
++			return count == 0 ? ENXIO : ENOMEM;
++		}
++		answer->count = (uint16_t)count;
++		for (unsigned i = 0; i < count; i++) {
++			struct apple80211_channel channel;
++
++			channel_fill(&channel, channels[i].frequency, channels[i].flags);
++			answer->number[i] = (uint8_t)channel.channel;
++			answer->dfs[i] = (channels[i].flags & HK_STA_CHANNEL_RADAR) != 0;
++			answer->passive[i] = (channels[i].flags & HK_STA_CHANNEL_PASSIVE) != 0;
++			answer->flags[i] = channel.flags;
++		}
++		error = give(request, answer, sizeof(*answer));
++		kfree_data(answer, sizeof(*answer));
++		return error;
++	}
++	case 21:                                /* how the last join went (0: not over yet) */
++		lck_mtx_lock(&apple80211_lock);
++		request->req_val = (int32_t)join_result;
++		lck_mtx_unlock(&apple80211_lock);
++		return 0;
++	case 11: {                              /* what the last scan heard, one access point a request; EIO: that was all */
++		struct hk_sta_bss *bss = kalloc_data(sizeof(*bss), Z_WAITOK);
++		unsigned index;
++		bool there;
++
++		if (bss == NULL) {
++			return ENOMEM;
++		}
++		lck_mtx_lock(&apple80211_lock);
++		index = result_next++;
++		lck_mtx_unlock(&apple80211_lock);
++		there = hk_sta_heard(index, bss);
++		error = there ? give_network(request, bss) : EIO;
++		if (!there) {
++			static unsigned said;
++
++			if (said < 30) {
++				said++;
++				apple80211_summary_log("apple80211: SCAN_RESULT: %u read, then the end\n", index);
++			}
++		}
++		kfree_data(bss, sizeof(*bss));
++		return error;
++	}
++	default:
++		break;
++	}
++
++	/* the rest is about the network joined, and there is none unless the station says so */
++	if ((state = kalloc_data(sizeof(*state), Z_WAITOK)) == NULL) {
++		return ENOMEM;
++	}
++	hk_sta_state(state);
++	switch (request->req_type) {
++	case 13:                                /* the state: APPLE80211_S_INIT 0, _SCAN 1, _AUTH 2, _ASSOC 3, _RUN 4 */
++		request->req_val = state->phase == HK_STA_JOINED ? 4 : state->phase == HK_STA_JOINING ? 2 :
++		    state->phase == HK_STA_SCANNING ? 1 : 0;
++		break;
++	case 1:                                 /* its name; the length goes back in the request */
++		if (state->phase != HK_STA_JOINED) {
++			error = ENXIO;
++		} else if ((error = give(request, state->bss.ssid, state->bss.ssid_length)) == 0) {
++			request->req_len = state->bss.ssid_length;
++		}
++		break;
++	case 9:                                 /* its access point's address */
++		error = state->phase != HK_STA_JOINED ? ENXIO : give(request, state->bss.bssid, 6);
++		break;
++	case 4: {                               /* its channel */
++		struct {
++			uint32_t version;
++			struct apple80211_channel channel;
++		} answer = { .version = 1 };
++
++		if (state->phase != HK_STA_JOINED) {
++			error = ENXIO;
++		} else {
++			channel_fill(&answer.channel, state->bss.frequency, 0);
++			error = give(request, &answer, sizeof(answer));
++		}
++		break;
++	}
++	case 16: {                              /* how strongly it is heard: dBm, per radio and all together, twice over */
++		struct {
++			uint32_t version, radios, unit;
++			int32_t each[4], all, each_ext[4], all_ext;
++		} answer = { .version = 1, .radios = 1, .each = { state->bss.rssi }, .all = state->bss.rssi,
++			     .each_ext = { state->bss.rssi }, .all_ext = state->bss.rssi };
++
++		error = state->phase != HK_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
++		break;
++	}
++	case 103:                               /* all of it, as a scan's result */
++		error = state->phase != HK_STA_JOINED ? ENXIO : give_network(request, &state->bss);
++		break;
++	case 2: {                               /* how it was joined: open system, then WPA2 with a passphrase */
++		struct {
++			uint32_t version, lower, upper, extended;
++		} answer = { .version = 1, .lower = 1, .upper = 8 };
++
++		error = state->phase != HK_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
++		break;
++	}
++	default:
++		error = EOPNOTSUPP;
++		break;
++	}
++	kfree_data(state, sizeof(*state));
++	return error;
++}
++
++/* ---- set ---------------------------------------------------------------------------------------------- */
++
++static int
++set_scan(const struct apple80211req *request, char *said, size_t said_size)
++{
++	struct apple80211_scan_request *asked;
++	struct hk_sta_scan *what;
++	unsigned unknown = 0;
++	int error;
++
++	if (request->req_len != sizeof(*asked)) {
++		return EINVAL;
++	}
++	if (!hk_sta_present()) {
++		return EBUSY;                   /* (the radio is still being brought up: the framework tries again) */
++	}
++	asked = kalloc_data(sizeof(*asked), Z_WAITOK);
++	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
++	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, sizeof(*asked))) != 0) {
++		error = asked == NULL || what == NULL ? ENOMEM : error;
++		goto out;
++	}
++	if (asked->ssid_length <= sizeof(what->ssid)) {
++		what->ssid_length = (uint8_t)asked->ssid_length;
++		memcpy(what->ssid, asked->ssid, asked->ssid_length);
++	}
++	what->passive = asked->scan_type == 2;
++	what->dwell_ms = asked->dwell_ms;
++	/* (more channels than there is room to name: every channel) */
++	for (unsigned i = 0; i < asked->channel_count && i < 400 && asked->channel_count <= 64; i++) {
++		unsigned frequency = channel_frequency(&asked->channels[i]);
++
++		if (frequency != 0) {
++			what->frequencies[what->frequency_count++] = (uint16_t)frequency;
++		} else {
++			unknown++;
++		}
++	}
++	snprintf(said, said_size, " (a scan: type %u, %u channels of which %u are not the radio's, %u ms on each, a name of %u bytes, "
++	    "%u more names, flags %#llx)", asked->scan_type, asked->channel_count, unknown, asked->dwell_ms, asked->ssid_length,
++	    asked->name_count, asked->flags);
++	if (asked->channel_count != 0 && asked->channel_count <= 64 && what->frequency_count == 0) {
++		error = EINVAL;                 /* (nothing of what is asked for is a channel of this radio's) */
++	} else {
++		lck_mtx_lock(&apple80211_lock);
++		result_next = 0;
++		lck_mtx_unlock(&apple80211_lock);
++		error = hk_sta_ask_scan(what);
++	}
++out:
++	if (asked != NULL) {
++		kfree_data(asked, sizeof(*asked));
++	}
++	if (what != NULL) {
++		kfree_data(what, sizeof(*what));
++	}
++	return error;
++}
++
++static int
++set_join(const struct apple80211req *request, char *said, size_t said_size)
++{
++	struct apple80211_assoc *asked;
++	struct hk_sta_join *what;
++	int error;
++
++	if (request->req_len < offsetof(struct apple80211_assoc, rest)) {
++		return EINVAL;
++	}
++	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
++	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
++	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
++		error = asked == NULL || what == NULL ? ENOMEM : error;
++		goto out;
++	}
++	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
++	snprintf(said, said_size, " (a join: a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u bytes of kind %u)",
++	    asked->ssid_length, asked->bssid[0] | asked->bssid[1] | asked->bssid[2] | asked->bssid[3] | asked->bssid[4] |
++	    asked->bssid[5] ? "a given" : "any", asked->auth_lower, asked->auth_upper, asked->key_length, asked->key_cipher);
++	if (asked->ssid_length == 0 || asked->ssid_length > sizeof(what->ssid)) {
++		error = EINVAL;
++		goto out;
++	}
++	/*
++	 * iOS's private Wi-Fi address for this network, if it uses one (found by its value: wifid's
++	 * "WFMacRandomisation: Private mac address being used" against the request's bytes). Taken as
++	 * the framework takes it: set, and locally administered unicast.
++	 */
++	if (request->req_len >= sizeof(*asked) && copyin(request->req_data + offsetof(struct apple80211_assoc, private_address),
++	    asked->private_address, sizeof(asked->private_address)) == 0 && (asked->private_address[0] & 3) == 2) {
++		memcpy(what->address, asked->private_address, sizeof(what->address));
++	}
++	what->ssid_length = (uint8_t)asked->ssid_length;
++	memcpy(what->ssid, asked->ssid, asked->ssid_length);
++	/* the key management the framework chose (APPLE80211_AUTHTYPE_*, one bit): the station joins with that one */
++	what->akm = asked->auth_upper == 0x0008 ? 2 : asked->auth_upper == 0x0400 ? 6 : asked->auth_upper == 0x1000 ? 8 : 0;
++	memcpy(what->bssid, asked->bssid, sizeof(what->bssid));
++	if (asked->key_length == 0) {
++		what->security = HK_STA_OPEN;
++	} else if (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length >= 8 && asked->key_length <= 63) {
++		what->security = HK_STA_WPA2_PSK;
++		what->passphrase_length = (uint8_t)asked->key_length;
++		memcpy(what->passphrase, asked->key, asked->key_length);
++	} else if (asked->key_cipher == CIPHER_PMK && asked->key_length == sizeof(what->pmk)) {
++		what->security = HK_STA_WPA2_PSK;
++		memcpy(what->pmk, asked->key, sizeof(what->pmk));
++	} else {
++		error = EINVAL;
++		goto out;
++	}
++	lck_mtx_lock(&apple80211_lock);
++	join_result = 0;
++	lck_mtx_unlock(&apple80211_lock);
++	error = hk_sta_ask_join(what);
++out:
++	if (asked != NULL) {
++		memset_s(asked, sizeof(*asked), 0, sizeof(*asked));
++		kfree_data(asked, sizeof(*asked));
++	}
++	if (what != NULL) {
++		memset_s(what, sizeof(*what), 0, sizeof(*what));
++		kfree_data(what, sizeof(*what));
++	}
++	return error;
++}
++
++static int
++set(const struct apple80211req *request, char *said, size_t said_size)
++{
++	switch (request->req_type) {
++	case 20:
++		return set_join(request, said, said_size);
++	case 22:                                /* leave the network */
++		return hk_sta_ask_leave();
++	case 19: {                              /* the radio's power */
++		struct {
++			uint32_t version, radios, state[4];
++		} asked;
++		int error;
++
++		if (request->req_len < sizeof(asked) || (error = copyin(request->req_data, &asked, sizeof(asked))) != 0) {
++			return request->req_len < sizeof(asked) ? EINVAL : error;
++		}
++		snprintf(said, said_size, " (power: %s)", asked.state[0] ? "on" : "off");
++		return hk_sta_ask_power(asked.state[0] != 0);
++	}
++	case 10:
++		return set_scan(request, said, said_size);
++	default:
++		return EOPNOTSUPP;
++	}
++}
++
++/* ---- events -------------------------------------------------------------------------------------------- */
++
++static void
++post(uint32_t code, const void *data, uint32_t length)
++{
++	struct kev_msg message = { .vendor_code = KEV_VENDOR_APPLE, .kev_class = KEV_IEEE80211_CLASS, .kev_subclass = 1,
++		                   .event_code = code };
++	char name[16];
++
++	memcpy(name, interface_name, sizeof(name));
++	message.dv[0].data_length = sizeof(name);
++	message.dv[0].data_ptr = name;
++	if (length != 0) {
++		message.dv[1].data_length = length;
++		message.dv[1].data_ptr = __DECONST(void *, data);
++	}
++	kev_post_msg(&message);
++}
++
++/*
++ * The link's quality while a network is joined: event 39, the one wifid's __WiFiDeviceProcessRSSIEvent takes
++ * (IO80211's __dispatchlqmChangedEvent: at least 0xb4 bytes after the name; byte 0 "the RSSI is there", the
++ * RSSI at 4; the rest -- SNR, noise, CCA, the counters, the flags at 0x5c -- left zero, as not there). Its
++ * scaled value is what the status bar's bars are made of (SpringBoard: 3 x it, 1 to 3); posted every
++ * three seconds from the join on. Without it the bars stayed grey (2026-11-04), the RSSI of the
++ * link-up event alone reaching wifid's own records only.
++ */
++static thread_call_t rssi_call;
++static bool rssi_running;
++
++static void
++rssi_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	static unsigned said;
++	struct hk_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
++	uint8_t lqm[0xb4];
++	uint64_t deadline;
++	bool joined = false;
++
++	if (state != NULL) {
++		hk_sta_state(state);
++		joined = state->phase == HK_STA_JOINED;
++		if (joined) {
++			int32_t rssi = state->bss.rssi;
++
++			bzero(lqm, sizeof(lqm));
++			lqm[0] = 1;
++			memcpy(lqm + 4, &rssi, sizeof(rssi));
++			post(EVENT_RSSI_CHANGED, lqm, sizeof(lqm));
++			if (said < 10) {
++				said++;
++				apple80211_summary_log("apple80211: the link's quality told (event 39): %d dBm\n", rssi);
++			}
++		}
++		kfree_data(state, sizeof(*state));
++	}
++	lck_mtx_lock(&apple80211_lock);
++	if (joined) {
++		clock_interval_to_deadline(3, NSEC_PER_SEC, &deadline);
++		thread_call_enter_delayed(rssi_call, deadline);
++	} else {
++		rssi_running = false;
++	}
++	lck_mtx_unlock(&apple80211_lock);
++}
++
++static void
++rssi_start(void)
++{
++	uint64_t deadline;
++
++	lck_mtx_lock(&apple80211_lock);
++	if (rssi_call == NULL) {
++		rssi_call = thread_call_allocate(rssi_tick, NULL);
++	}
++	if (rssi_call != NULL && !rssi_running) {
++		rssi_running = true;
++		clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
++		thread_call_enter_delayed(rssi_call, deadline);
++	}
++	lck_mtx_unlock(&apple80211_lock);
++}
++
++/* What the station side says has happened (bsd/dev/hk_sta.c calls this, on its thread or the station's). */
++void
++hk_apple80211_event(enum hk_sta_event event, int status)
++{
++	static unsigned said;
++
++	if (said < 200) {
++		said++;
++		apple80211_summary_log("apple80211: the station says: %s, %d\n", event == HK_STA_POWER ? "power" : event == HK_STA_SCAN_DONE ?
++		    "a scan is over" : event == HK_STA_JOIN_DONE ? "a join is over" : "the link", status);
++	}
++	switch (event) {
++	case HK_STA_POWER:
++		post(EVENT_POWER_CHANGED, NULL, 0);
++		break;
++	case HK_STA_SCAN_DONE:
++		lck_mtx_lock(&apple80211_lock);
++		result_next = 0;
++		lck_mtx_unlock(&apple80211_lock);
++		post(EVENT_SCAN_DONE, NULL, 0);
++		break;
++	case HK_STA_JOIN_DONE:
++		lck_mtx_lock(&apple80211_lock);
++		join_result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
++		lck_mtx_unlock(&apple80211_lock);
++		post(EVENT_ASSOC_DONE, NULL, 0);
++		break;
++	case HK_STA_LINK: {
++		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,
++			                                .reason = status != 1 && status != 0 ? 4 : 0 };      /* (4: gone, not asked) */
++		struct hk_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
++
++		if (state != NULL) {
++			hk_sta_state(state);
++			link.rssi = status == 1 ? state->bss.rssi : 0;
++			kfree_data(state, sizeof(*state));
++		}
++		post(EVENT_SSID_CHANGED, NULL, 0);
++		post(EVENT_BSSID_CHANGED, NULL, 0);
++		post(EVENT_LINK_CHANGED, &link, sizeof(link));
++		if (status == 1) {
++			rssi_start();
++		}
++		break;
++	}
++	}
++}
++
++/* ---- the requests as they arrive --------------------------------------------------------------------- */
++
++/*
++ * How often each kind of request came and how it fared: said when the run ends, because the
++ * lines said along the way can be lost with the middle of a long log.
++ */
++static struct {
++	int32_t type;
++	bool set;
++	unsigned times, answered;
++	int last_error;
++} kinds[96];
++static unsigned kind_count;
++
++/*
++ * The requests of the run in order, but for those asked for ever (the network joined, a scan and its
++ * results, the power, the channels, the country): what a join was preceded by, for the summary.
++ */
++static struct {
++	int32_t type, value;
++	uint32_t length;
++	int16_t error;
++	bool set;
++} trail[128];
++static unsigned trail_count;
++
++/* (how many times this kind has been asked, this one with them; 0 if there was no room to count it) */
++static unsigned
++note(const struct apple80211req *request, bool is_set, int error)
++{
++	unsigned i, times = 0;
++	int32_t t = request->req_type;
++
++	lck_mtx_lock(&apple80211_lock);
++	if (t != 103 && t != 11 && t != 10 && t != 383 && t != 51 && t != 19 && t != 254 && t != 27) {
++		trail[trail_count % 128] = (typeof(trail[0])) { .type = t, .value = request->req_val, .length = request->req_len,
++			                                        .error = (int16_t)error, .set = is_set };
++		trail_count++;
++	}
++	for (i = 0; i < kind_count && !(kinds[i].type == request->req_type && kinds[i].set == is_set); i++) {
++	}
++	if (i < sizeof(kinds) / sizeof(kinds[0])) {
++		if (i == kind_count) {
++			kinds[kind_count++] = (typeof(kinds[0])) { .type = request->req_type, .set = is_set };
++		}
++		kinds[i].times++;
++		kinds[i].answered += error == 0;
++		kinds[i].last_error = error != 0 ? error : kinds[i].last_error;
++		times = kinds[i].times;
++	}
++	lck_mtx_unlock(&apple80211_lock);
++	return times;
++}
++
++/* kebab 0015: this kernel's printf reaches the USB console while iOS runs: the line goes there */
++static void
++apple80211_summary_log(const char *format, ...)
++{
++	char line[400];
++	va_list args;
++
++	va_start(args, format);
++	vsnprintf(line, sizeof(line), format, args);
++	va_end(args);
++	printf("%s", line);
++}
++
++void
++hk_apple80211_summary(void)
++{
++	apple80211_summary_log("apple80211: in this run: a scan's result was given room for %u bytes of elements at the least; %u were cut short\n",
++	    room_least, elements_cut);
++	for (unsigned n = trail_count > 128 ? trail_count - 128 : 0; n < trail_count; n++) {
++		apple80211_summary_log("apple80211: trail %u: %s %d (%s), value %d, %u bytes: %d\n", n, trail[n % 128].set ? "set" : "get",
++		    trail[n % 128].type, type_name(trail[n % 128].type), trail[n % 128].value, trail[n % 128].length, trail[n % 128].error);
++	}
++	for (unsigned i = 0; i < kind_count; i++) {
++		apple80211_summary_log("apple80211: in this run: %s %d (%s) %u times, answered %u times%s", kinds[i].set ? "set" : "get", kinds[i].type,
++		    type_name(kinds[i].type), kinds[i].times, kinds[i].answered, kinds[i].last_error == 0 ? "\n" : "");
++		if (kinds[i].last_error != 0) {
++			apple80211_summary_log("; the last refusal: %d%s\n", kinds[i].last_error, kinds[i].last_error == EOPNOTSUPP ? " (not built)" : "");
++		}
++	}
++}
++
++/* An Apple80211 request for the radio's interface, from the process that is running now. */
++errno_t
++hk_apple80211_ioctl(u_long command, void *data)
++{
++	struct apple80211req *request = data;
++	char who[32] = "?", what[200] = "";
++	bool is_set = command == SIOCSA80211;
++	unsigned times;
++	int error;
++
++	if (command != SIOCSA80211 && command != SIOCGA80211) {
++		return EOPNOTSUPP;
++	}
++	proc_selfname(who, sizeof(who));
++	error = is_set ? set(request, what, sizeof(what)) : get(request);
++	times = note(request, is_set, error);
++	/* (a kind of request that is repeated for ever -- a scan's results, the network joined -- is said 40 times) */
++	if (times <= 40) {
++		apple80211_summary_log("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
++		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==
++		    EOPNOTSUPP ? "REFUSED\n" : "");
++		if (error != 0 && error != EOPNOTSUPP) {
++			apple80211_summary_log("error %d\n", error);
++		}
++	}
++	return error;
++}
+--- /dev/null
++++ b/bsd/dev/hk_net.c
+@@ -0,0 +1,390 @@
++/* kebab 0015: from Evsio0n/instantnoodle-xnu 7ae24f5 (APSL-2.0), unchanged but for: no virtio network device here; the length of the identifier it gives. */
++/*
++ * en0: a network interface that is Ethernet as far as the rest of the kernel and iOS can tell.
++ *
++ * iOS expects its interfaces from IONetworkingFamily, which this kernel does not have; the BSD
++ * half of the kernel does not need it. The interface is made with the kernel's own interface
++ * KPI, the way bsd/net/if_fake.c makes its "feth": family Ethernet, the stock Ethernet framing
++ * and demultiplexing, one function that is given a frame to send and one call to hand a frame
++ * that has arrived to the stack. What iOS's user space makes of an interface that has no
++ * IOKit object behind it is another matter: see userland/src/net_test.m.
++ *
++ * What carries the frames is a link driver's business; sys/hk_net.h is all that the two
++ * know of each other. The first link is QEMU's virtio network device (hk_virtio_net.c).
++ */
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <net/bpf.h>
++#include <net/ethernet.h>
++#include <net/if.h>
++#include <net/if_ether.h>
++#include <net/if_media.h>
++#include <net/if_types.h>
++#include <net/kpi_interface.h>
++#include <netinet/in.h>
++#include <pexpert/pexpert.h>
++#include <sys/kern_event.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/proc.h>
++#include <sys/hk_net.h>
++#include <sys/sockio.h>
++#include <sys/systm.h>
++
++extern void HKWLANStart(const char *interface, const uint8_t *address);  /* iokit/Kernel/HKWLAN.cpp */
++
++static LCK_GRP_DECLARE(net_lck_grp, "hk-net");
++static LCK_MTX_DECLARE(net_tx_lock, &net_lck_grp);
++static const struct hk_net_link *net_link;
++static bool net_link_up;
++static ifnet_t net_ifp;
++
++/* What has gone through: said once a minute while anything moves. */
++static struct {
++	uint64_t sent, received, sent_bytes, received_bytes, dropped_out, dropped_in;
++} net_count;
++
++/*
++ * Boot-arg net_trace=N: a line in the log for each of the first N frames, either way.
++ * Boot-arg net_names=1: a line for every name asked of a DNS server and for every TCP connection
++ * begun from here -- which is how to see what a system that has just been given a network does
++ * with it (up to NAMES_MAX lines).
++ */
++#define NAMES_MAX       3000
++static uint32_t net_trace, net_names;
++
++static void
++trace_frame(const char *way, const uint8_t *frame, size_t length, size_t whole)
++{
++	static uint32_t said, names;
++	const uint8_t *end = frame + length, *ip = frame + ETHER_HDR_LEN, *l4;
++	uint16_t type;
++	bool ports;
++
++	if (length < ETHER_HDR_LEN + 28 || (said >= net_trace && (!net_names || names >= NAMES_MAX))) {
++		return;
++	}
++	type = (uint16_t)(frame[12] << 8 | frame[13]);
++	l4 = ip + 4 * (ip[0] & 0xf);
++	ports = type == ETHERTYPE_IP && (ip[9] == IPPROTO_TCP || ip[9] == IPPROTO_UDP) && l4 + 4 <= end;
++	if (net_names && names < NAMES_MAX && ports && way[0] == 'o') {
++		if (ip[9] == IPPROTO_UDP && (l4[2] << 8 | l4[3]) == 53 && l4 + 8 + 12 < end) {
++			char name[128];
++			const uint8_t *label = l4 + 8 + 12;
++			size_t n = 0;
++
++			/* the question: lengths and labels, up to a zero */
++			while (label < end && *label != 0 && *label < 64 && label + 1 + *label < end && n + *label + 2 < sizeof(name)) {
++				memcpy(name + n, label + 1, *label);
++				n += *label;
++				name[n++] = '.';
++				label += 1 + *label;
++			}
++			name[n ? n - 1 : 0] = 0;
++			names++;
++			printf("net: asks for the name %s (type %u)\n", name, label + 2 < end ? label[1] << 8 | label[2] : 0);
++		} else if (ip[9] == IPPROTO_TCP && l4 + 14 <= end && (l4[13] & 0x12) == 0x02) {
++			names++;
++			printf("net: connects to %u.%u.%u.%u port %u\n", ip[16], ip[17], ip[18], ip[19], l4[2] << 8 | l4[3]);
++		}
++	}
++	if (said >= net_trace) {
++		return;
++	}
++	said++;
++	if (type == ETHERTYPE_IP) {
++		printf("net: %s %zu bytes: IPv4 %s %u.%u.%u.%u:%u -> %u.%u.%u.%u:%u%s\n", way, whole, ip[9] == IPPROTO_TCP ? "TCP" :
++		    ip[9] == IPPROTO_UDP ? "UDP" : ip[9] == IPPROTO_ICMP ? "ICMP" : "protocol?", ip[12], ip[13], ip[14], ip[15],
++		    ports ? l4[0] << 8 | l4[1] : 0, ip[16], ip[17], ip[18], ip[19], ports ? l4[2] << 8 | l4[3] : 0,
++		    ip[9] == IPPROTO_TCP && ports && l4 + 14 <= end ? (l4[13] & 2 ? " SYN" : l4[13] & 1 ? " FIN" : l4[13] & 4 ? " RST" : "") : "");
++	} else {
++		printf("net: %s %zu bytes: %s (type %#x) to %02x:%02x:%02x:%02x:%02x:%02x\n", way, whole, type == ETHERTYPE_ARP ? "ARP" :
++		    type == ETHERTYPE_IPV6 ? "IPv6" : "?", type, frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]);
++	}
++}
++
++/* ... of a frame on its way out: the start of it is enough */
++static void
++trace_packet(mbuf_t packet, size_t length)
++{
++	uint8_t start[192];
++	size_t have = length < sizeof(start) ? length : sizeof(start);
++
++	if ((net_trace || net_names) && mbuf_copydata(packet, 0, have, start) == 0) {
++		trace_frame("out", start, have, length);
++	}
++}
++
++/* ---- the interface -------------------------------------------------------------------------------- */
++
++/* The stack has a frame to send (a chain of mbufs that starts with the Ethernet header). */
++static errno_t
++net_output(ifnet_t ifp, mbuf_t packet)
++{
++	size_t length = mbuf_pkthdr_len(packet);
++	bool sent = false;
++
++	if (length <= HK_NET_FRAME_MAX && net_link_up) {
++		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
++		trace_packet(packet, length);
++		lck_mtx_lock(&net_tx_lock);
++		sent = net_link->transmit(packet, length);
++		lck_mtx_unlock(&net_tx_lock);
++	}
++	if (sent) {
++		net_count.sent++;
++		net_count.sent_bytes += length;
++		ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
++	} else {
++		net_count.dropped_out++;
++		ifnet_stat_increment_out(ifp, 0, 0, 1);
++	}
++	mbuf_freem(packet);
++	return 0;
++}
++
++/* A frame has arrived. */
++void
++hk_net_input(const uint8_t *frame, size_t length)
++{
++	struct ifnet_stat_increment_param stats = { .packets_in = 1, .bytes_in = (uint32_t)length };
++	unsigned int chunks = 1;
++	mbuf_t packet = NULL;
++	char *header;
++
++	trace_frame("in ", frame, length, length);
++	if (net_ifp == NULL || length < ETHER_HDR_LEN || length > HK_NET_FRAME_MAX ||
++	    mbuf_allocpacket(MBUF_DONTWAIT, length, &chunks, &packet) != 0) {
++		net_count.dropped_in++;
++		return;
++	}
++	if (mbuf_copyback(packet, 0, length, frame, MBUF_DONTWAIT) != 0) {
++		mbuf_freem(packet);
++		net_count.dropped_in++;
++		return;
++	}
++	/* as every Ethernet driver hands a frame up: the header noted and stepped over */
++	header = mbuf_data(packet);
++	mbuf_pkthdr_setrcvif(packet, net_ifp);
++	mbuf_pkthdr_setheader(packet, header);
++	mbuf_pkthdr_adjustlen(packet, -ETHER_HDR_LEN);
++	mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
++	bpf_tap_in(net_ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
++	net_count.received++;
++	net_count.received_bytes += length;
++	ifnet_input(net_ifp, packet, &stats);
++}
++
++static unsigned net_ioctls_said;
++
++static errno_t
++net_ioctl(ifnet_t ifp, u_long command, void *data)
++{
++	/* (a radio says it is one here too: IO80211.framework lists the interfaces whose media is 802.11) */
++	const int media[] = { (net_link->wireless ? IFM_IEEE80211 : IFM_ETHER) | IFM_AUTO };
++	struct ifreq *request = data;
++	struct ifmediareq *media_request = data;
++	user_addr_t list;
++	errno_t error = 0;
++
++	if (net_link->wireless && net_ioctls_said < 80) {
++		char who[32] = "?";
++
++		/* (while iOS's Wi-Fi side is being got to talk to this: who asks the interface what) */
++		proc_selfname(who, sizeof(who));
++		if (strcmp(who, "configd") != 0) {
++			net_ioctls_said++;
++			printf("net: en0 is asked %#lx by %s\n", command, who);
++		}
++	}
++	switch (command) {
++	case SIOCSIFADDR:
++		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
++		break;
++	case SIOCSIFFLAGS:
++		/* running whenever it is up: the link is there or it is not, nothing is switched on */
++		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
++		break;
++	case SIOCGIFMEDIA32:
++	case SIOCGIFMEDIA64:
++		/* what configd asks to learn whether the cable is in */
++		list = command == SIOCGIFMEDIA64 ? ((struct ifmediareq64 *)media_request)->ifmu_ulist :
++		    CAST_USER_ADDR_T(((struct ifmediareq32 *)media_request)->ifmu_ulist);
++		media_request->ifm_active = media_request->ifm_current = media[0];
++		media_request->ifm_mask = 0;
++		media_request->ifm_status = IFM_AVALID | (net_link_up ? IFM_ACTIVE : 0);
++		if (list != USER_ADDR_NULL && media_request->ifm_count > 0) {
++			error = copyout(media, list, sizeof(media));
++		}
++		media_request->ifm_count = 1;
++		break;
++	case SIOCGIFDEVMTU:
++		request->ifr_devmtu.ifdm_current = ifnet_mtu(ifp);
++		request->ifr_devmtu.ifdm_max = ETHERMTU;
++		request->ifr_devmtu.ifdm_min = IF_MINMTU;
++		break;
++	case SIOCSIFMTU:
++		error = request->ifr_mtu > ETHERMTU || request->ifr_mtu < IF_MINMTU ? EINVAL : ifnet_set_mtu(ifp, request->ifr_mtu);
++		break;
++	case SIOCADDMULTI:
++	case SIOCDELMULTI:
++		break;                          /* the link hands us everything anyway */
++	default:
++		/* what iOS's Wi-Fi side asks of a radio's interface: bsd/dev/hk_apple80211.c */
++		error = net_link->wireless ? hk_apple80211_ioctl(command, data) : EOPNOTSUPP;
++		break;
++	}
++	return error;
++}
++
++/* Tell whoever listens for kernel events (configd does) that the link is up, or down. */
++static void
++net_link_event(ifnet_t ifp, uint32_t code)
++{
++	_Alignas(struct kern_event_msg) char message[sizeof(struct kern_event_msg) + sizeof(struct net_event_data)] = { 0 };
++	struct kern_event_msg *header = (struct kern_event_msg *)message;
++	struct net_event_data *about = (struct net_event_data *)(header + 1);
++
++	header->total_size = sizeof(message);
++	header->vendor_code = KEV_VENDOR_APPLE;
++	header->kev_class = KEV_NETWORK_CLASS;
++	header->kev_subclass = KEV_DL_SUBCLASS;
++	header->event_code = code;
++	about->if_family = ifnet_family(ifp);
++	about->if_unit = ifnet_unit(ifp);
++	strlcpy(about->if_name, ifnet_name(ifp), IFNAMSIZ);
++	ifnet_event(ifp, header);
++}
++
++void
++hk_net_link_state(bool up)
++{
++	if (net_ifp == NULL || up == net_link_up) {
++		return;
++	}
++	net_link_up = up;
++	printf("net: the link (%s) is %s\n", net_link->name, up ? "up" : "down");
++	net_link_event(net_ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
++}
++
++void
++hk_net_address(const uint8_t address[6])
++{
++	uint8_t now[ETHER_ADDR_LEN];
++
++	if (net_ifp == NULL || (ifnet_lladdr_copy_bytes(net_ifp, now, sizeof(now)) == 0 && memcmp(now, address, sizeof(now)) == 0)) {
++		return;
++	}
++	/* (configd hears of it: the link layer posts KEV_DL_LINK_ADDRESS_CHANGED) */
++	ifnet_set_lladdr(net_ifp, address, ETHER_ADDR_LEN);
++	printf("net: en0's address is %s now\n", address[0] & 2 ? "a private one, for the network" : "the radio's own");
++}
++
++/* The interface's own thread: for a link that wants to be asked, and for the minute's line in the log. */
++static void
++net_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	uint64_t said = 0, total;
++	unsigned quiet = 0;
++
++	for (unsigned tick = 1;; tick++) {
++		quiet = net_link->poll != NULL && net_link->poll() ? 0 : quiet + 1;
++		/* about once a minute, if anything has moved since */
++		total = net_count.sent + net_count.received + net_count.dropped_out + net_count.dropped_in;
++		if (tick % 8192 == 0 && total != said) {
++			said = total;
++			printf("net: so far %llu frames sent (%llu bytes), %llu received (%llu bytes); dropped: %llu out, %llu in\n",
++			    net_count.sent, net_count.sent_bytes, net_count.received, net_count.received_bytes,
++			    net_count.dropped_out, net_count.dropped_in);
++		}
++		delay_for_interval(quiet < 100 ? 2 : 10, NSEC_PER_MSEC);
++	}
++}
++
++bool
++hk_net_attach(const struct hk_net_link *link)
++{
++	struct ifnet_init_eparams init = {
++		.ver = IFNET_INIT_CURRENT_VERSION,
++		.len = sizeof(init),
++		/*
++		 * The simple model: every frame straight to net_output(). And no Skywalk "nexus" made for
++		 * the interface by itself: sockets are all that is asked of it so far.
++		 */
++		.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO,
++		.uniqueid = "hk-en0",
++		.uniqueid_len = sizeof("hk-en0") - 1,
++		.name = "en",
++		.unit = 0,
++		.family = IFNET_FAMILY_ETHERNET,
++		.subfamily = link->wireless ? IFNET_SUBFAMILY_WIFI : IFNET_SUBFAMILY_ANY,
++		.type = IFT_ETHER,
++		.output = net_output,
++		.demux = ether_demux,
++		.add_proto = ether_add_proto,
++		.del_proto = ether_del_proto,
++		.check_multi = ether_check_multi,
++		.framer_extended = ether_frameout_extended,
++		.ioctl = net_ioctl,
++		.broadcast_addr = etherbroadcastaddr,
++		.broadcast_len = ETHER_ADDR_LEN,
++	};
++	const uint8_t *address = link->address;
++	ifnet_t ifp = NULL;
++	thread_t thread;
++	errno_t error;
++
++	if (net_link != NULL) {
++		printf("net: en0 is on %s already; %s is not attached\n", net_link->name, link->name);
++		return false;
++	}
++	net_link = link;
++	net_link_up = link->up;
++	error = ifnet_allocate_extended(&init, &ifp);
++	if (error != 0) {
++		printf("net: the interface cannot be made: error %d\n", error);
++		net_link = NULL;
++		return false;
++	}
++	ifnet_set_capabilities_enabled(ifp, 0, -1);
++	ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
++	ifnet_set_baudrate(ifp, 100 * 1000 * 1000);
++	ifnet_set_mtu(ifp, ETHERMTU);
++	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
++	ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
++	ifnet_set_offload(ifp, 0);
++	error = ifnet_attach(ifp, NULL);
++	if (error != 0) {
++		printf("net: the interface cannot be attached: error %d\n", error);
++		ifnet_release(ifp);
++		net_link = NULL;
++		return false;
++	}
++	ifnet_set_lladdr(ifp, address, ETHER_ADDR_LEN);
++	bpfattach(ifp, DLT_EN10MB, ETHER_HDR_LEN);
++	net_ifp = ifp;
++	if (net_link_up) {
++		net_link_event(ifp, KEV_DL_LINK_ON);
++	}
++	if (link->wireless) {
++		/* (a radio's address is the phone's own: not for the log; and iOS's Wi-Fi side finds the interface by a service) */
++		printf("net: en0 attached on %s (a radio), link %s\n", link->name, net_link_up ? "up" : "down");
++		HKWLANStart("en0", address);
++	} else {
++		printf("net: en0 attached on %s, address %02x:%02x:%02x:%02x:%02x:%02x, link %s\n", link->name, address[0],
++		    address[1], address[2], address[3], address[4], address[5], net_link_up ? "up" : "down");
++	}
++	if (kernel_thread_start(net_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++	return true;
++}
++
++void
++hk_net_init(void)
++{
++	PE_parse_boot_argn("net_trace", &net_trace, sizeof(net_trace));
++	PE_parse_boot_argn("net_names", &net_names, sizeof(net_names));
++}
+--- /dev/null
++++ b/bsd/dev/hk_sta.c
+@@ -0,0 +1,497 @@
++/* kebab 0015: from Evsio0n/instantnoodle-xnu 7ae24f5 (APSL-2.0), unchanged but for: the port's log call. */
++/*
++ * Darwin-on-redwood: what stands between the two sides of the station boundary
++ * (sys/hk_sta.h).
++ *
++ * Whoever wants a network asks from wherever it happens to be: an ioctl of wifid's, the thread
++ * that brings the radio up. The station side wants to be called by one thread, one call at a
++ * time, and a scan or a join takes seconds. So what is asked for is noted here and done by a
++ * thread of this file's; the asker returns at once and hears the outcome as an event. One
++ * request of each kind can wait: a second scan asked for while the first has not begun
++ * replaces it, as does a second join.
++ *
++ * What the scans heard is kept here, so that it can be read without entering the station
++ * side, and so is the list of channels. Not the last scan's alone: wifid scans the bands one at a
++ * time (2.4 GHz in 0.6 s, then 5 GHz in 3-4 s, 2026-11-04) and a scan hears a different few each
++ * time, so an access point heard in the last wifi_scan_keep seconds (120; 0: the last scan only)
++ * stays in what is read, with the age it has -- as a driver's scan cache does: Settings' list had
++ * networks missing, and the 5 GHz ones came seconds after the rest.
++ *
++ * The network the kernel was given in a file is a standing request: joined at the start, and
++ * again whenever the radio is turned back on (Settings' switch), until somebody asks for
++ * another network -- as iOS itself rejoins the networks it knows. If that other network cannot
++ * be joined (a wrong passphrase), the standing one is joined again.
++ */
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <pexpert/pexpert.h>
++#include <sys/errno.h>
++#define hk_wifi_tell(...) printf(__VA_ARGS__)   /* kebab 0015: the port's log is this kernel's printf */
++#include <sys/hk_sta.h>
++#include <sys/systm.h>
++
++extern void thread_set_thread_name(thread_t thread, const char *name);
++
++#define HEARD_MOST      128
++#define CHANNELS_MOST   96
++
++static LCK_GRP_DECLARE(sta_lock_group, "hk-sta");
++static LCK_MTX_DECLARE(sta_lock, &sta_lock_group);
++
++static const struct hk_sta_ops *sta_ops;   /* the station side, while there is one */
++static bool sta_thread_made;
++static bool sta_calls;                          /* the thread is in a call of the station side's */
++static unsigned sta_reads;                      /* ... and so many others are in its state() */
++static bool sta_on;                             /* the radio's power, as last asked for */
++static bool sta_held;                           /* the system sleeps: no call is begun (hk_sta_suspend()) */
++
++/* what has been asked for and not begun */
++static bool asked_power, asked_power_on, asked_scan, asked_join, asked_leave;
++static struct hk_sta_scan asked_scan_what;
++static struct hk_sta_join asked_join_what;
++static struct hk_sta_join standing;        /* the network joined whenever the radio comes on (ssid_length 0: none) */
++static struct hk_sta_join fallback;        /* ... as it was before a join that has not come through yet */
++
++static struct hk_sta_bss *heard;           /* by the scans that came to an end, the last wifi_scan_keep seconds */
++static uint64_t heard_at[HEARD_MOST];      /* when each was last heard (ns of uptime) */
++static unsigned heard_count;
++static uint64_t heard_keep_ns = 120ull * NSEC_PER_SEC;
++
++static uint64_t
++sta_now_ns(void)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns;
++}
++static struct hk_sta_channel channels[CHANNELS_MOST];
++static unsigned channel_count;
++
++static void
++heard_one(const struct hk_sta_bss *bss, void *context)
++{
++	uint64_t now = *(const uint64_t *)context, at = now - (uint64_t)bss->age_ms * NSEC_PER_MSEC;
++	unsigned i, oldest = 0;
++
++	/* (only the thread writes the list, and it reads the count without the lock) */
++	for (i = 0; i < heard_count && memcmp(heard[i].bssid, bss->bssid, sizeof(bss->bssid)) != 0; i++) {
++		oldest = heard_at[i] < heard_at[oldest] ? i : oldest;
++	}
++	if (i == heard_count && heard_count == HEARD_MOST) {
++		i = oldest;                     /* (full: the one heard longest ago gives way) */
++	}
++	lck_mtx_lock(&sta_lock);
++	heard[i] = *bss;
++	heard_at[i] = at;
++	heard_count += i == heard_count;
++	lck_mtx_unlock(&sta_lock);
++}
++
++/* Before a scan's are added: those heard longer ago than heard_keep_ns go (all of them with wifi_scan_keep=0). */
++static void
++heard_forget(uint64_t now)
++{
++	unsigned kept = 0;
++
++	lck_mtx_lock(&sta_lock);
++	for (unsigned i = 0; i < heard_count; i++) {
++		if (heard_keep_ns != 0 && now - heard_at[i] <= heard_keep_ns) {
++			if (kept != i) {
++				heard[kept] = heard[i];
++				heard_at[kept] = heard_at[i];
++			}
++			kept++;
++		}
++	}
++	heard_count = kept;
++	lck_mtx_unlock(&sta_lock);
++}
++
++static void
++sta_runs(__unused void *parameter, __unused wait_result_t result)
++{
++	static struct hk_sta_scan scan;
++	static struct hk_sta_join join;
++
++	for (;;) {
++		const struct hk_sta_ops *ops;
++		bool power = false, power_on = false, leave = false, do_join = false, do_scan = false;
++		int error = 0;
++
++		lck_mtx_lock(&sta_lock);
++		while (sta_ops == NULL || sta_held || !(asked_power || asked_leave || asked_join || asked_scan)) {
++			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_ops, THREAD_UNINT);
++		}
++		ops = sta_ops;
++		/* one thing at a time, in the order that makes sense when several wait */
++		if (asked_power) {
++			power = true;
++			power_on = asked_power_on;
++			asked_power = false;
++		} else if (asked_leave) {
++			leave = true;
++			asked_leave = false;
++		} else if (asked_join) {
++			do_join = true;
++			join = asked_join_what;
++			bzero(&asked_join_what, sizeof(asked_join_what));
++			asked_join = false;
++		} else {
++			do_scan = true;
++			scan = asked_scan_what;
++			asked_scan = false;
++		}
++		sta_calls = true;
++		lck_mtx_unlock(&sta_lock);
++
++		if (power) {
++			struct hk_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
++			bool was_joined = false;
++
++			if (state != NULL) {
++				ops->state(state);
++				was_joined = state->phase == HK_STA_JOINED;
++				kfree_data(state, sizeof(*state));
++			}
++			error = ops->power(power_on);
++			if (!power_on && was_joined) {
++				hk_apple80211_event(HK_STA_LINK, 0);
++			}
++			hk_apple80211_event(HK_STA_POWER, error == 0 ? power_on : !power_on);
++			lck_mtx_lock(&sta_lock);
++			if (error == 0 && power_on && standing.ssid_length != 0 && !asked_join) {
++				asked_join_what = standing;
++				asked_join = true;
++			}
++			lck_mtx_unlock(&sta_lock);
++		} else if (leave) {
++			ops->leave();
++			hk_apple80211_event(HK_STA_LINK, 0);
++		} else if (do_join) {
++			error = ops->join(&join);
++			bzero(&join, sizeof(join));
++			hk_apple80211_event(HK_STA_JOIN_DONE, error);
++			if (error == 0) {
++				hk_apple80211_event(HK_STA_LINK, 1);
++			}
++			/* a join that did not come through (a wrong passphrase) leaves things as they were: the standing network again */
++			lck_mtx_lock(&sta_lock);
++			if (error != 0 && fallback.ssid_length != 0 && !asked_join && !asked_leave && !asked_power) {
++				standing = asked_join_what = fallback;
++				asked_join = true;
++			}
++			bzero(&fallback, sizeof(fallback));
++			lck_mtx_unlock(&sta_lock);
++		} else if (do_scan) {
++			static unsigned said;
++			uint64_t now;
++			unsigned kept;
++
++			error = ops->scan(&scan);
++			now = sta_now_ns();
++			heard_forget(now);
++			kept = heard_count;
++			ops->heard(heard_one, &now);
++			if (said < 30) {
++				unsigned low = 0, high = 0, dfs = 0;
++
++				said++;
++				for (unsigned i = 0; i < heard_count; i++) {
++					low += heard[i].frequency < 4000;
++					high += heard[i].frequency >= 4000;
++					dfs += heard[i].frequency >= 5250 && heard[i].frequency <= 5730;      /* (channels 52-144) */
++				}
++				hk_wifi_tell("wifi: a scan of %u channels is over (%d): %u access points to read, %u on 2.4 GHz and %u on 5 GHz "
++				    "(%u of them on DFS channels), %u of them kept from the last %llu s\n", scan.frequency_count, error, heard_count,
++				    low, high, dfs, kept, heard_keep_ns / NSEC_PER_SEC);
++			}
++			hk_apple80211_event(HK_STA_SCAN_DONE, error);
++		}
++
++		lck_mtx_lock(&sta_lock);
++		sta_calls = false;
++		lck_mtx_unlock(&sta_lock);
++		thread_wakeup((event_t)&sta_calls);
++	}
++}
++
++/* ---- the station side ---------------------------------------------------------------------------------- */
++
++void
++hk_sta_attach(const struct hk_sta_ops *ops)
++{
++	thread_t thread;
++
++	if (ops == NULL) {
++		lck_mtx_lock(&sta_lock);
++		sta_ops = NULL;
++		asked_power = asked_scan = asked_join = asked_leave = false;
++		while (sta_calls || sta_reads != 0) {
++			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_calls, THREAD_UNINT);
++		}
++		heard_count = channel_count = 0;
++		lck_mtx_unlock(&sta_lock);
++		return;
++	}
++	if (heard == NULL) {
++		uint32_t keep;
++
++		heard = kalloc_data(HEARD_MOST * sizeof(*heard), Z_WAITOK | Z_ZERO);
++		if (PE_parse_boot_argn("wifi_scan_keep", &keep, sizeof(keep))) {
++			heard_keep_ns = (uint64_t)keep * NSEC_PER_SEC;
++		}
++	}
++	if (heard == NULL) {
++		hk_wifi_tell("wifi: no memory for what a scan hears: nobody can ask the radio for a network\n");
++		return;
++	}
++	if (!sta_thread_made) {
++		if (kernel_thread_start(sta_runs, NULL, &thread) != KERN_SUCCESS) {
++			hk_wifi_tell("wifi: no thread for the station: nobody can ask the radio for a network\n");
++			return;
++		}
++		thread_set_thread_name(thread, "wifi-station");
++		thread_deallocate(thread);
++		sta_thread_made = true;
++	}
++	channel_count = ops->channels(channels, CHANNELS_MOST);
++	lck_mtx_lock(&sta_lock);
++	sta_ops = ops;
++	sta_on = true;
++	lck_mtx_unlock(&sta_lock);
++	thread_wakeup((event_t)&sta_ops);
++	hk_apple80211_event(HK_STA_POWER, 1);
++}
++
++void
++hk_sta_lost(int error)
++{
++	hk_apple80211_event(HK_STA_LINK, error != 0 ? error : ECONNRESET);
++}
++
++/* ---- the system's sleep --------------------------------------------------------------------------------- */
++
++bool
++hk_sta_suspend(void)
++{
++	const struct hk_sta_ops *ops;
++	struct hk_sta_state *state;
++	bool on, joined = false;
++
++	lck_mtx_lock(&sta_lock);
++	if (sta_ops == NULL) {
++		lck_mtx_unlock(&sta_lock);
++		return false;
++	}
++	sta_held = true;
++	while (sta_calls) {
++		lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_calls, THREAD_UNINT);
++	}
++	ops = sta_ops;
++	on = sta_on;
++	sta_calls = true;                       /* (the station side is ours until resume: hk_sta_attach(NULL) waits) */
++	lck_mtx_unlock(&sta_lock);
++	if (on && ops != NULL) {
++		if ((state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO)) != NULL) {
++			ops->state(state);
++			joined = state->phase == HK_STA_JOINED;
++			kfree_data(state, sizeof(*state));
++		}
++		ops->power(false);
++		if (joined) {
++			hk_apple80211_event(HK_STA_LINK, ENETDOWN);
++		}
++	}
++	lck_mtx_lock(&sta_lock);
++	sta_calls = false;
++	lck_mtx_unlock(&sta_lock);
++	thread_wakeup((event_t)&sta_calls);
++	return on;
++}
++
++void
++hk_sta_resume(bool was_on)
++{
++	lck_mtx_lock(&sta_lock);
++	sta_held = false;
++	if (was_on && sta_ops != NULL && sta_on && !asked_power) {
++		/* (the power-on joins the standing network again, as after Settings' switch) */
++		asked_power = true;
++		asked_power_on = true;
++	}
++	lck_mtx_unlock(&sta_lock);
++	thread_wakeup((event_t)&sta_ops);
++}
++
++/* ---- who wants a network ------------------------------------------------------------------------------- */
++
++bool
++hk_sta_present(void)
++{
++	return sta_ops != NULL;
++}
++
++bool
++hk_sta_powered(void)
++{
++	return sta_ops != NULL && sta_on;
++}
++
++bool
++hk_sta_busy(void)
++{
++	bool busy;
++
++	lck_mtx_lock(&sta_lock);
++	busy = sta_ops != NULL && (sta_calls || asked_power || asked_leave || asked_join || asked_scan);
++	lck_mtx_unlock(&sta_lock);
++	return busy;
++}
++
++int
++hk_sta_ask_power(bool on)
++{
++	lck_mtx_lock(&sta_lock);
++	if (sta_ops == NULL) {
++		lck_mtx_unlock(&sta_lock);
++		return ENXIO;
++	}
++	sta_on = on;
++	asked_power = true;
++	asked_power_on = on;
++	if (!on) {
++		asked_scan = asked_join = asked_leave = false;
++	}
++	lck_mtx_unlock(&sta_lock);
++	thread_wakeup((event_t)&sta_ops);
++	return 0;
++}
++
++int
++hk_sta_ask_scan(const struct hk_sta_scan *what)
++{
++	lck_mtx_lock(&sta_lock);
++	if (sta_ops == NULL || !sta_on) {
++		lck_mtx_unlock(&sta_lock);
++		return sta_ops == NULL ? ENXIO : ENETDOWN;
++	}
++	asked_scan_what = *what;
++	asked_scan = true;
++	lck_mtx_unlock(&sta_lock);
++	thread_wakeup((event_t)&sta_ops);
++	return 0;
++}
++
++int
++hk_sta_ask_join_standing(const struct hk_sta_join *what)
++{
++	int error = hk_sta_ask_join(what);
++
++	lck_mtx_lock(&sta_lock);
++	if (error == 0) {
++		standing = *what;
++	}
++	lck_mtx_unlock(&sta_lock);
++	return error;
++}
++
++int
++hk_sta_ask_join(const struct hk_sta_join *what)
++{
++	lck_mtx_lock(&sta_lock);
++	if (sta_ops == NULL || !sta_on) {
++		lck_mtx_unlock(&sta_lock);
++		return sta_ops == NULL ? ENXIO : ENETDOWN;
++	}
++	if (standing.ssid_length != 0) {
++		fallback = standing;
++	}
++	bzero(&standing, sizeof(standing));     /* (whoever asks for a network now has the say) */
++	asked_join_what = *what;
++	asked_join = true;
++	asked_leave = false;
++	lck_mtx_unlock(&sta_lock);
++	thread_wakeup((event_t)&sta_ops);
++	return 0;
++}
++
++int
++hk_sta_ask_leave(void)
++{
++	lck_mtx_lock(&sta_lock);
++	if (sta_ops == NULL) {
++		lck_mtx_unlock(&sta_lock);
++		return ENXIO;
++	}
++	asked_leave = true;
++	asked_join = false;
++	bzero(&asked_join_what, sizeof(asked_join_what));
++	bzero(&fallback, sizeof(fallback));
++	lck_mtx_unlock(&sta_lock);
++	thread_wakeup((event_t)&sta_ops);
++	return 0;
++}
++
++bool
++hk_sta_heard(unsigned index, struct hk_sta_bss *bss)
++{
++	uint64_t now = sta_now_ns();
++	bool there;
++
++	lck_mtx_lock(&sta_lock);
++	if ((there = index < heard_count)) {
++		*bss = heard[index];
++		bss->age_ms = (uint32_t)((now - heard_at[index]) / NSEC_PER_MSEC);
++	}
++	lck_mtx_unlock(&sta_lock);
++	return there;
++}
++
++void
++hk_sta_state(struct hk_sta_state *state)
++{
++	const struct hk_sta_ops *ops;
++
++	bzero(state, sizeof(*state));
++	lck_mtx_lock(&sta_lock);
++	if ((ops = sta_ops) != NULL) {
++		sta_reads++;
++	}
++	lck_mtx_unlock(&sta_lock);
++	if (ops != NULL) {
++		ops->state(state);
++		lck_mtx_lock(&sta_lock);
++		sta_reads--;
++		lck_mtx_unlock(&sta_lock);
++		thread_wakeup((event_t)&sta_calls);
++	}
++}
++
++unsigned
++hk_sta_channels(struct hk_sta_channel *out, unsigned most)
++{
++	unsigned count;
++
++	lck_mtx_lock(&sta_lock);
++	count = channel_count < most ? channel_count : most;
++	memcpy(out, channels, count * sizeof(*out));
++	lck_mtx_unlock(&sta_lock);
++	return count;
++}
++
++bool
++hk_sta_address(uint8_t *address)
++{
++	const struct hk_sta_ops *ops = sta_ops;
++
++	if (ops != NULL) {
++		memcpy(address, ops->address, 6);
++	}
++	return ops != NULL;
++}
+--- a/bsd/dev/kebab_lx.c
++++ b/bsd/dev/kebab_lx.c
+@@ -23,11 +23,11 @@
+  *                                             they are, serialized here; datagrams from the radio go
+  *                                             through a queue to a thread of their own
+  *   the kernel's options                      fixed (the boot arguments have no room): see options[]
+- *   network interface, station                not yet (milestone 4): said once, nothing done
++ *   network interface, station                kebab_wifi_net.c (kebab 0015)
+  *
+  * Console: WIFIATH -- after WIFIUP, never in a boot that ran WIFIFW (both take the chip): lx_start()
+  * on a thread of its own: ath11k's PCI probe, MHI, QMI, the firmware ready, WMI, the radio
+- * registered, a scan, and down again.
++ * registered, and (kebab 0015) its station offered to iOS: the driver stays up.
+  */
+ #if defined(KEBAB)
+ #include <kern/clock.h>
+@@ -373,16 +373,17 @@
+ 
+ /*
+  * The options the port's kernel takes as boot arguments; this kernel's have no room (604 of 608 bytes),
+- * so they are fixed: the registers for real (wifi_lx=2), a scan in lx_start() (wifi_scan=1), Android's
+- * dwell for the QCA6390 (wifi_dwell=1, as the port's kernel does on its board); everything else 0
+- * (no interrupts mode of its own, no station, no joining, no diagnostics).
++ * so they are fixed: the registers for real (wifi_lx=2), the station kept up for iOS (wifi_station=1,
++ * kebab 0015; it was a scan, wifi_scan=1, on run 16), Android's dwell for the QCA6390 (wifi_dwell=1, as
++ * the port's kernel does on its board); everything else 0 (no interrupts mode of its own, no block ack
++ * or wide channels yet, no joining by the kernel itself, no diagnostics).
+  */
+ static const struct {
+ 	const char *name;
+ 	unsigned value;
+ } options[] = {
+ 	{ "wifi_lx", 2 },
+-	{ "wifi_scan", 1 },
++	{ "wifi_station", 1 },
+ 	{ "wifi_dwell", 1 },
+ };
+ 
+@@ -669,41 +670,7 @@
+ 	}
+ }
+ 
+-/* ---- the network interface and the station: milestone 4 ----------------------------------------- */
+-
+-void
+-lx_os_net_attach(__unused const unsigned char *address)
+-{
+-	say("the driver offers a network interface: not yet (milestone 4)\n");
+-}
+-
+-void
+-lx_os_net_link(__unused int up)
+-{
+-}
+-
+-void
+-lx_os_net_address(__unused const unsigned char address[6])
+-{
+-}
+-
+-void
+-lx_os_net_input(__unused const unsigned char *frame, __unused unsigned long length)
+-{
+-}
+-
+-void
+-lx_os_station(const struct hk_sta_ops *ops)
+-{
+-	if (ops != NULL) {
+-		say("the driver offers its station: not yet (milestone 4)\n");
+-	}
+-}
+-
+-void
+-lx_os_station_lost(__unused int error)
+-{
+-}
++/* (the network interface and the station: kebab_wifi_net.c, kebab 0015) */
+ 
+ /* ---- the radio's interrupts: the GIC's pending bits, looked at every millisecond ------------------- */
+ 
+@@ -888,7 +855,7 @@
+ 	uint64_t start = mach_absolute_time(), ns = 0;
+ 	int error;
+ 
+-	say("lx_start(): ath11k's PCI probe, MHI, QMI, the firmware, WMI, the radio, a scan\n");
++	say("lx_start(): ath11k's PCI probe, MHI, QMI, the firmware, WMI, the radio, the station\n");
+ 	kebab_usb_log_flush();
+ 	error = lx_start();
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+--- a/bsd/dev/kebab_usb.c
++++ b/bsd/dev/kebab_usb.c
+@@ -296,6 +296,7 @@
+ #define UD_WIFI_QRTR 80u
+ #define UD_WIFI_QMI 81u
+ #define UD_WIFI_ATH 82u   /* kebab 0014 */
++#define UD_WIFI_NET 83u   /* kebab 0015 */
+ #define UD_DMA_POOL_PREPARE 46u
+ #define UD_GPU_PAS_QUERY 47u
+ #define UD_GPU_POWER_PREPARE 48u
+@@ -390,6 +391,7 @@
+ extern void kebab_wifi_qrtr_run(void);
+ extern void kebab_wifi_qmi_run(void);
+ extern void kebab_wifi_ath_run(void);   /* kebab 0014 */
++extern void kebab_wifi_net_report(void);   /* kebab 0015 */
+ extern void kebab_display_clock_test(void);
+ extern void kebab_migrator_report(void);
+ extern void kebab_migration_status_report(void);
+@@ -1761,6 +1763,9 @@
+ 		if (ud_command_seen(buf, received, "WIFIATH\n", sizeof("WIFIATH\n") - 1)) {
+ 			return UD_WIFI_ATH;     /* kebab 0014 */
+ 		}
++		if (ud_command_seen(buf, received, "WIFINET\n", sizeof("WIFINET\n") - 1)) {
++			return UD_WIFI_NET;     /* kebab 0015 */
++		}
+ 		if (ud_command_seen(buf, received, "BTUART\n", sizeof("BTUART\n") - 1)) {
+ 			return UD_REBOOT_BTUART_LOOPBACK;
+ 		}
+@@ -2156,6 +2161,8 @@
+ 		kebab_wifi_qmi_run();
+ 	} else if (command == UD_WIFI_ATH) {      /* kebab 0014 */
+ 		kebab_wifi_ath_run();
++	} else if (command == UD_WIFI_NET) {      /* kebab 0015 */
++		kebab_wifi_net_report();
+ 	} else if (command == UD_REBOOT_SPMI_REPORT) {
+ 		kebab_spmi_report();
+ 	} else if (command == UD_REBOOT_PON_REPORT) {
+--- /dev/null
++++ b/bsd/dev/kebab_wifi_net.c
+@@ -0,0 +1,276 @@
++/*
++ * bsd/dev/kebab_wifi_net.c -- kebab 0015: Wi-Fi milestone 4, the radio as iOS's network.
++ *
++ * What the Wi-Fi driver's object (ath11k.o, kebab_lx.c) offers once its radio is registered, given to
++ * the parts of the OnePlus 8 HackiOS port (Evsio0n/instantnoodle-xnu 7ae24f5, APSL-2.0) that make it
++ * iOS's: en0 (hk_net.c), the station boundary (hk_sta.c), Apple80211 answered in the kernel
++ * (hk_apple80211.c), and the registry entries iOS looks for (iokit/Kernel/HKWLAN.cpp,
++ * MiniIONetworkStack.cpp). Adapted from that port's bsd/dev/hk_lx.c (frames) and hk_wifi.c (the start):
++ *
++ *   lx_os_net_*        en0's link: frames to send go through a queue to one thread (the runtime keeps a
++ *                      record of each thread that enters it), frames that arrive straight to the stack
++ *   lx_os_station*     the station's calls, to hk_sta.c
++ *   kebab_wifi_boot()  from bsdinit_task(), before launchd: if /chosen/hios-wifi-auto is not 0, the
++ *                      IONetworkStack stand-in, en0 and its registry entries with the radio's address
++ *                      (wifid looks for its device once, when it starts), and on a thread of its own
++ *                      WIFIUP's bring-up and WIFIATH: the driver comes up beside the system's start and
++ *                      stays up as the station (kebab_lx.c's option wifi_station). Without the property
++ *                      nothing is done, and the boot is as before.
++ *   WIFINET            console: the station's state, the scan cache, the frames, and the Apple80211
++ *                      requests iOS has made so far (never what they carry)
++ *
++ * The radio's address is never printed, and neither is a network's name or key.
++ */
++#if defined(KEBAB)
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <sys/errno.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/systm.h>
++#include <sys/hk_lx.h>
++#include <sys/hk_net.h>
++#include <sys/hk_sta.h>
++
++extern kern_return_t thread_terminate(thread_t thread);
++extern void thread_set_thread_name(thread_t thread, const char *name);
++extern void kebab_usb_log_flush(void);
++extern void kebab_wifi_pcie_up(void);
++extern bool kebab_wifi_pcie_is_up(void);
++extern void kebab_wifi_ath_run(void);
++extern void MiniIONetworkStackStart(void);      /* iokit/Kernel/MiniIONetworkStack.cpp */
++
++#define say(...) printf("KEBAB WIFI NET: " __VA_ARGS__)
++
++static LCK_GRP_DECLARE(net_lock_group, "kebab-wifi-net");
++
++/* ---- frames: the radio as the link behind en0 (sys/hk_net.h) -------------------------------------- */
++
++#define LX_QUEUE        256
++
++struct lx_frame {
++	uint16_t length;
++	uint8_t bytes[HK_NET_FRAME_MAX];
++};
++
++static bool lx_link_attached;
++static LCK_MTX_DECLARE(lx_queue_lock, &net_lock_group);
++static struct lx_frame *lx_queue;
++static uint32_t lx_queue_in, lx_queue_out;      /* frames put in and taken out, counted from the start */
++static uint64_t lx_queue_dropped, lx_refused;
++
++static void
++lx_queue_runs(__unused void *parameter, __unused wait_result_t result)
++{
++	for (;;) {
++		struct lx_frame *frame;
++
++		lck_mtx_lock(&lx_queue_lock);
++		while (lx_queue_in == lx_queue_out) {
++			lck_mtx_sleep(&lx_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&lx_queue_in, THREAD_UNINT);
++		}
++		frame = &lx_queue[lx_queue_out % LX_QUEUE];     /* (stays ours until lx_queue_out moves) */
++		lck_mtx_unlock(&lx_queue_lock);
++		if (lx_transmit(frame->bytes, frame->length) != 0) {
++			lx_refused++;
++		}
++		lck_mtx_lock(&lx_queue_lock);
++		lx_queue_out++;
++		lck_mtx_unlock(&lx_queue_lock);
++	}
++}
++
++static bool
++lx_link_transmit(mbuf_t packet, size_t length)
++{
++	struct lx_frame *frame;
++
++	lck_mtx_lock(&lx_queue_lock);
++	if (length > HK_NET_FRAME_MAX || lx_queue_in - lx_queue_out == LX_QUEUE) {
++		lx_queue_dropped++;
++		lck_mtx_unlock(&lx_queue_lock);
++		return false;
++	}
++	frame = &lx_queue[lx_queue_in % LX_QUEUE];
++	if (mbuf_copydata(packet, 0, length, frame->bytes) != 0) {
++		lck_mtx_unlock(&lx_queue_lock);
++		return false;
++	}
++	frame->length = (uint16_t)length;
++	lx_queue_in++;
++	lck_mtx_unlock(&lx_queue_lock);
++	thread_wakeup((event_t)&lx_queue_in);
++	return true;
++}
++
++static struct hk_net_link lx_link = {
++	.name = "the QCA6390 (ath11k)",
++	.wireless = true,
++	.transmit = lx_link_transmit,
++};
++
++/* There is a radio, and this is its address: en0 on it (once; the second call, the driver's, finds it made). */
++void
++lx_os_net_attach(const unsigned char *address)
++{
++	thread_t thread;
++
++	if (lx_link_attached) {
++		return;
++	}
++	lx_queue = kalloc_data(LX_QUEUE * sizeof(*lx_queue), Z_WAITOK | Z_ZERO);
++	if (lx_queue == NULL || kernel_thread_start(lx_queue_runs, NULL, &thread) != KERN_SUCCESS) {
++		say("no memory or no thread for the frames to send: no en0\n");
++		return;
++	}
++	thread_set_thread_name(thread, "wifi-send");
++	thread_deallocate(thread);
++	memcpy(lx_link.address, address, sizeof(lx_link.address));
++	lx_link_attached = hk_net_attach(&lx_link);
++	say("%s\n", lx_link_attached ? "en0 is on the radio" : "EN0 CANNOT BE MADE: the radio's frames go nowhere");
++}
++
++void
++lx_os_net_link(int up)
++{
++	if (lx_link_attached) {
++		hk_net_link_state(up != 0);
++	}
++}
++
++void
++lx_os_net_address(const unsigned char address[6])
++{
++	if (lx_link_attached) {
++		hk_net_address(address);
++	}
++}
++
++void
++lx_os_net_input(const unsigned char *frame, unsigned long length)
++{
++	if (lx_link_attached && length <= HK_NET_FRAME_MAX) {
++		hk_net_input(frame, length);
++	}
++}
++
++/* ---- the station (sys/hk_sta.h) ------------------------------------------------------------------- */
++
++void
++lx_os_station(const struct hk_sta_ops *ops)
++{
++	say("the driver's station is %s\n", ops != NULL ? "offered: iOS's requests go to it" : "withdrawn");
++	hk_sta_attach(ops);
++}
++
++void
++lx_os_station_lost(int error)
++{
++	hk_sta_lost(error);
++}
++
++/* ---- Wi-Fi at boot ---------------------------------------------------------------------------------- */
++
++static uint32_t
++chosen_u32(const char *property)
++{
++	DTEntry entry;
++	const void *data = NULL;
++	unsigned int size = 0;
++	uint32_t value = 0;
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &entry) == kSuccess &&
++	    SecureDTGetProperty(entry, property, &data, &size) == kSuccess && data != NULL && size >= sizeof(value)) {
++		memcpy(&value, data, sizeof(value));
++	}
++	return value;
++}
++
++static void
++boot_runs(__unused void *parameter, __unused wait_result_t result)
++{
++	kebab_wifi_pcie_up();
++	if (kebab_wifi_pcie_is_up()) {
++		kebab_wifi_ath_run();
++	} else {
++		say("the link did not come up: no Wi-Fi this boot (en0 stays, without a radio)\n");
++	}
++	kebab_usb_log_flush();
++	thread_terminate(current_thread());
++}
++
++void kebab_wifi_boot(void);
++void
++kebab_wifi_boot(void)
++{
++	uint8_t address[6];
++	thread_t thread;
++
++	if (chosen_u32("hios-wifi-auto") == 0) {
++		return;
++	}
++	say("=== Wi-Fi at boot (/chosen/hios-wifi-auto): IONetworkStack, en0, then the radio beside the start ===\n");
++	hk_net_init();
++	MiniIONetworkStackStart();
++	if (lx_os_radio_address(address)) {
++		lx_os_net_attach(address);
++	} else {
++		say("no radio address in the ADT: en0 is made when the driver offers one\n");
++	}
++	bzero(address, sizeof(address));
++	if (kernel_thread_start(boot_runs, NULL, &thread) != KERN_SUCCESS) {
++		say("no thread: the radio is not brought up\n");
++		return;
++	}
++	thread_set_thread_name(thread, "wifi-boot");
++	thread_deallocate(thread);
++}
++
++/* ---- WIFINET ---------------------------------------------------------------------------------------- */
++
++void kebab_wifi_net_report(void);
++void
++kebab_wifi_net_report(void)
++{
++	static const char *const phases[] = { "off", "idle", "scanning", "joining", "joined" };
++	struct hk_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
++	struct hk_sta_bss *bss = kalloc_data(sizeof(*bss), Z_WAITOK | Z_ZERO);
++	unsigned heard = 0, low = 0, high = 0;
++
++	say("=== WIFINET ===\n");
++	say("en0 %s; the station %s, %s\n", lx_link_attached ? "made" : "not made", hk_sta_present() ? "offered" : "not offered",
++	    hk_sta_powered() ? "powered" : "not powered");
++	if (state != NULL) {
++		hk_sta_state(state);
++		say("phase %s, last error %d", (unsigned)state->phase < 5 ? phases[state->phase] : "?", state->last_error);
++		if (state->phase == HK_STA_JOINED || state->phase == HK_STA_JOINING) {
++			printf(", the network at %u MHz, %d dBm", state->bss.frequency, state->bss.rssi);
++		}
++		printf("\n");
++		bzero(state, sizeof(*state));
++	}
++	while (bss != NULL && hk_sta_heard(heard, bss)) {
++		heard++;
++		low += bss->frequency < 4000;
++		high += bss->frequency >= 4000;
++	}
++	say("scan cache: %u access points, %u at 2.4 GHz and %u at 5 GHz\n", heard, low, high);
++	say("frames to send: %u queued, %u taken, %llu dropped (queue full), %llu refused by the driver\n", lx_queue_in,
++	    lx_queue_out, lx_queue_dropped, lx_refused);
++	hk_apple80211_summary();
++	say("=== WIFINET end ===\n");
++	if (state != NULL) {
++		kfree_data(state, sizeof(*state));
++	}
++	if (bss != NULL) {
++		bzero(bss, sizeof(*bss));
++		kfree_data(bss, sizeof(*bss));
++	}
++	kebab_usb_log_flush();
++}
++#endif /* KEBAB */
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1189,6 +1189,16 @@
+ 	kebab_cs_trustcache_load();
+ 
+ 	/*
++	 * kebab 0015: Wi-Fi at boot, if the ADT asks for it (/chosen/hios-wifi-auto): en0 and the registry
++	 * entries iOS looks for are made now, before launchd, and the radio comes up on a thread beside the
++	 * system's start (bsd/dev/kebab_wifi_net.c). Without the property, nothing.
++	 */
++	{
++		extern void kebab_wifi_boot(void);
++		kebab_wifi_boot();
++	}
++
++	/*
+ 	 * The sparse prelink parse runs during startup, long before this console
+ 	 * exists.  Report the mode it chose here, where the host can read it, so
+ 	 * a boot log says whether the component walk ran.
+--- /dev/null
++++ b/bsd/sys/hk_net.h
+@@ -0,0 +1,66 @@
++/* kebab 0015: from Evsio0n/instantnoodle-xnu 7ae24f5 (APSL-2.0), unchanged. */
++/*
++ * en0, and what stands behind it.
++ *
++ * The network interface iOS uses here is made in bsd/dev/hk_net.c with the kernel's own
++ * interface KPI: Ethernet as far as the rest of the kernel and user space can tell. What carries
++ * the frames is a "link", a driver of its own that knows nothing about interfaces: QEMU's virtio
++ * network device today (bsd/dev/hk_virtio_net.c), the phone's radio or frames carried over
++ * the boot loader's USB channel tomorrow. This is all the two know of each other.
++ *
++ * A link driver
++ *   - fills in a struct hk_net_link and calls hk_net_attach() once, when it is ready
++ *     to carry frames (for a radio: when its firmware is up, not when it has joined a network);
++ *   - hands every frame that arrives to hk_net_input(): from its own thread, or from
++ *     the poll function the interface's thread calls for it. Not from interrupt context;
++ *   - says with hk_net_link_state() when frames can pass and when they no longer can
++ *     (the cable, or for a radio: associated and the keys set). configd starts DHCP on that.
++ * A frame is what goes over an Ethernet cable without the checksum at its end: destination,
++ * source, type, payload; at most HK_NET_FRAME_MAX bytes. A radio whose frames are 802.11
++ * converts in its driver (or has its firmware do it: "Ethernet decap/encap").
++ */
++#ifndef _SYS_HK_NET_H_
++#define _SYS_HK_NET_H_
++
++#ifdef KERNEL
++#include <sys/kpi_mbuf.h>
++
++#define HK_NET_FRAME_MAX   1514
++
++struct hk_net_link {
++	const char *    name;           /* for the log */
++	uint8_t         address[6];     /* the interface's Ethernet address */
++	bool            wireless;       /* the interface is told to be Wi-Fi (its "subfamily"), which is how the
++	                                 * network stack and configd tell a radio from a cable */
++	bool            up;             /* frames can pass from the start (else: wait for hk_net_link_state()) */
++	/*
++	 * Send one frame: a chain of mbufs, `length` bytes in all, the Ethernet header first. The
++	 * packet stays the caller's: copy it (mbuf_copydata()). Returns false if it had to be dropped.
++	 * Called by one thread at a time, never from interrupt context.
++	 */
++	bool            (*transmit)(mbuf_t packet, size_t length);
++	/*
++	 * Optional. Look whether frames have arrived and call hk_net_input() for each; returns
++	 * how many there were. The interface's thread calls it every 2 ms while frames are coming and
++	 * every 10 ms when none has for a while. A link that has a thread or an interrupt of its own
++	 * leaves it NULL.
++	 */
++	unsigned        (*poll)(void);
++};
++
++/* Make en0 on top of that link (the structure must stay). One link, once: false if there is one already. */
++bool hk_net_attach(const struct hk_net_link *link);
++/* A frame has arrived. Copied; the buffer is the caller's again on return. */
++void hk_net_input(const uint8_t *frame, size_t length);
++/* Frames can pass now / can no longer pass. */
++void hk_net_link_state(bool up);
++/* The interface's address from now on (a radio's private address for a network; the IOKit controller's stays the hardware's) */
++void hk_net_address(const uint8_t address[6]);
++
++void hk_net_init(void);            /* the links there are: each looks for its hardware (or its boot-arg) */
++/* an Apple80211 request (SIOCGA80211, SIOCSA80211) for the interface of a radio: hk_apple80211.c */
++errno_t hk_apple80211_ioctl(u_long command, void *data);
++void hk_virtio_net_init(void);     /* boot-arg virtio_net=1: QEMU's virtio network device */
++#endif /* KERNEL */
++
++#endif /* _SYS_HK_NET_H_ */
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -79,6 +79,8 @@
+ iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
+ 
+ iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
++iokit/Kernel/HKWLAN.cpp			optional iokitcpp
++iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
+ iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
+ 
+ iokit/Kernel/IOCPU.cpp					optional iokitcpp
+--- /dev/null
++++ b/iokit/Kernel/HKWLAN.cpp
+@@ -0,0 +1,138 @@
++/* kebab 0015: from Evsio0n/instantnoodle-xnu 7ae24f5 (APSL-2.0), unchanged. */
++/*
++ * HKWLAN: the registry entries by which iOS finds the Wi-Fi interface.
++ *
++ * en0 is made with the BSD interface KPI (bsd/dev/hk_net.c) and has no IOKit object behind
++ * it of its own; iOS looks for two, as IO80211Family would have made them:
++ *
++ *   - wifid's device is whatever service has the property IO80211InterfaceRole =
++ *     "Infrastructure", and IO80211.framework binds to an interface through a service whose
++ *     IOInterfaceName is the interface's name. The service has no user client, on purpose:
++ *     the framework's attempt to open one fails, it says "Falling back to IOCTL path", and
++ *     from then on every request is an ioctl on a socket, which bsd/dev/hk_apple80211.c
++ *     answers.
++ *   - SystemConfiguration (SCNetworkInterfaceCopyAll) lists the network interfaces it finds as
++ *     objects of the class IONetworkInterface, and calls one a Wi-Fi interface when its parent
++ *     is of the class IO80211Controller; type, unit, name and built-in-ness are properties of
++ *     the interface, the hardware address one of the controller. configd makes a network
++ *     service (DHCP and the rest) for an interface it has listed, and only an interface with a
++ *     service can be the one the system routes through -- which wifid waits for after a join
++ *     ("failed to become routable interface") before Settings ticks the network.
++ *
++ * So: a controller of the class IO80211Controller under the platform, and below it one object
++ * that is both, an IONetworkInterface with wifid's properties. Both classes are ours, named as
++ * IO80211Family and IONetworkingFamily name theirs; neither has anything but properties.
++ */
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSNumber.h>
++
++extern "C" void HKWLANStart(const char * interface, const uint8_t * address);
++
++class IO80211Controller : public IOService
++{
++	OSDeclareDefaultStructors(IO80211Controller);
++};
++
++OSDefineMetaClassAndStructors(IO80211Controller, IOService);
++
++class IONetworkInterface : public IOService
++{
++	OSDeclareDefaultStructors(IONetworkInterface);
++};
++
++OSDefineMetaClassAndStructors(IONetworkInterface, IOService);
++
++class HKWLAN : public IONetworkInterface
++{
++	OSDeclareDefaultStructors(HKWLAN);
++
++public:
++	virtual IOReturn newUserClient(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties,
++	    IOUserClient ** handler) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(HKWLAN, IONetworkInterface);
++
++/* There is none (see the top); that somebody asked shows that the service was found. */
++IOReturn
++HKWLAN::newUserClient(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties, IOUserClient ** handler)
++{
++	static unsigned said;
++
++	if (said++ < 8) {
++		IOLog("HKWLAN: a user client of type %u is asked for: there is none\n", (unsigned) type);
++	}
++	return kIOReturnUnsupported;
++}
++
++/* attach, start, register: the service, or NULL */
++static IOService *
++publish(IOService * service, IOService * provider, const char * name)
++{
++	if (service == NULL || !service->attach(provider)) {
++		OSSafeReleaseNULL(service);
++		return NULL;
++	}
++	service->setName(name);
++	if (!service->start(provider)) {
++		service->detach(provider);
++		service->release();
++		return NULL;
++	}
++	service->registerService();
++	return service;
++}
++
++/* Once, when the interface of a radio exists. */
++void
++HKWLANStart(const char * interface, const uint8_t * address)
++{
++	IOService * platform = IOService::getPlatform();
++	IO80211Controller * controller = OSTypeAlloc(IO80211Controller);
++	HKWLAN * wlan = OSTypeAlloc(HKWLAN);
++	OSData * mac;
++	OSNumber * number;
++
++	if (platform == NULL || controller == NULL || wlan == NULL || !controller->init() || !wlan->init()) {
++		OSSafeReleaseNULL(controller);
++		OSSafeReleaseNULL(wlan);
++		IOLog("HKWLAN: cannot create the services\n");
++		return;
++	}
++	if ((mac = OSData::withBytes(address, 6)) != NULL) {
++		controller->setProperty("IOMACAddress", mac);
++		mac->release();
++	}
++	controller->setProperty("IOBuiltin", true);
++	if ((controller = (IO80211Controller *) publish(controller, platform, "HKWLANController")) == NULL) {
++		wlan->release();
++		IOLog("HKWLAN: the controller did not start\n");
++		return;
++	}
++
++	wlan->setProperty("IOInterfaceName", interface);
++	wlan->setProperty("BSD Name", interface);
++	wlan->setProperty("IOInterfaceNamePrefix", "en");
++	if ((number = OSNumber::withNumber(6ULL, 32)) != NULL) {        /* IFT_ETHER */
++		wlan->setProperty("IOInterfaceType", number);
++		number->release();
++	}
++	if ((number = OSNumber::withNumber((unsigned long long) (interface[2] - '0'), 32)) != NULL) {
++		wlan->setProperty("IOInterfaceUnit", number);
++		number->release();
++	}
++	wlan->setProperty("IOBuiltin", true);
++	wlan->setProperty("IOPrimaryInterface", true);
++	wlan->setProperty("IO80211InterfaceRole", "Infrastructure");
++	if (publish(wlan, controller, "HKWLAN") == NULL) {
++		IOLog("HKWLAN: the service did not start\n");
++	} else {
++		wlan->release();
++	}
++	controller->release();
++}
+--- /dev/null
++++ b/iokit/Kernel/MiniIONetworkStack.cpp
+@@ -0,0 +1,115 @@
++/* kebab 0015: from Evsio0n/instantnoodle-xnu 7ae24f5 (APSL-2.0), unchanged but for: the port's list of its stand-ins. */
++/*
++ * MiniIONetworkStack: a stand-in for IONetworkStack of Apple's IONetworkingFamily, as seen by
++ * configd's interface namer.
++ *
++ * The real one gives the BSD names (en0, en1, ...) to the IONetworkInterface objects of the
++ * drivers, when the interface namer asks. Here interfaces are made with the BSD interface KPI
++ * (bsd/dev/hk_net.c) and are born with their names, so there is never anything to name.
++ * But the namer wants this object all the same: until it has opened it, it does not say in
++ * configd's store that the registry has gone quiet (the key Plugin:InterfaceNamer, "*QUIET*"),
++ * and gives up only after five minutes ("*TIMEOUT*"). SystemConfiguration's
++ * SCNetworkInterfaceCopyAll() waits for one of the two, and with it whoever asks for the list of
++ * interfaces: wifid as soon as it has a device, and behind wifid SpringBoard.
++ *
++ * So: the service, a user client that can be opened, and a refusal of the naming request.
++ */
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++
++extern "C" void MiniIONetworkStackStart(void);   /* kebab 0015: bsd/dev/kebab_wifi_net.c calls it */
++
++class IONetworkStack : public IOService
++{
++	OSDeclareDefaultStructors(IONetworkStack);
++
++public:
++	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IONetworkStack, IOService);
++
++bool
++IONetworkStack::start(IOService * provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "IONetworkStackUserClient");
++	setName("IONetworkStack");
++	registerService();
++	return true;
++}
++
++class IONetworkStackUserClient : public IOUserClient
++{
++	OSDeclareDefaultStructors(IONetworkStackUserClient);
++
++public:
++	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IONetworkStackUserClient, IOUserClient);
++
++bool
++IONetworkStackUserClient::start(IOService * provider)
++{
++	char who[32] = "?";
++
++	if (!IOUserClient::start(provider)) {
++		return false;
++	}
++	/* whether the registry is quiet at this moment is what the namer goes on to ask */
++	proc_selfname(who, sizeof(who));
++	IOLog("MiniIONetworkStack: opened by %s; the registry's busy state is %u\n", who,
++	    (unsigned) IOService::getServiceRoot()->getBusyState());
++	return true;
++}
++
++IOReturn
++IONetworkStackUserClient::clientClose(void)
++{
++	if (!isInactive()) {
++		terminate();
++	}
++	return kIOReturnSuccess;
++}
++
++/* "Name this interface" (a dictionary: IONetworkStackUserCommand, IOPathMatch, IOInterfaceUnit). */
++IOReturn
++IONetworkStackUserClient::setProperties(OSObject * properties)
++{
++	static unsigned said;
++
++	if (said++ < 4) {
++		IOLog("MiniIONetworkStack: asked to name an interface: there are none of that kind\n");
++	}
++	return kIOReturnUnsupported;
++}
++
++/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
++
++void
++MiniIONetworkStackStart(void)
++{
++	/* where the real one is: IOService:/IOResources/IONetworkStack */
++	IOService * resources = IOService::getResourceService();
++	IONetworkStack * stack = OSTypeAlloc(IONetworkStack);
++
++	if (resources == NULL || stack == NULL || !stack->init() || !stack->attach(resources)) {
++		OSSafeReleaseNULL(stack);
++		IOLog("MiniIONetworkStack: cannot create the service\n");
++		return;
++	}
++	if (!stack->start(resources)) {
++		stack->detach(resources);
++	}
++	stack->release();
++}
