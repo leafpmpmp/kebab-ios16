@@ -1157,6 +1157,74 @@ Risks: heat (hence the guard, and watching the phone); a firmware limit on the t
   - Next: log swaps, presents and selector 83 answers with surface ids and times, and catch a banded frame.
 - **Still possible later for speed:** the 150 ms all-cores boost on touch (the OnePlus 8 port's), a DRAM bandwidth vote (`ddr_vote`), and scheduling the render threads onto the A77s.
 
+## Phase 9: Battery level (owner: "Battery level first", 2026-12-08)
+
+The status bar's battery is drawn red and empty: iOS has no power source. The OnePlus 8 port's `instantnoodle_battery.c`, `hk_battery.c` and `HKBattery.cpp` (APSL-2.0, read from its public repository) show the whole path on the same gauge.
+
+**Plan (compat patch 0022):**
+1. **`bsd/dev/kebab_battery.c`:**
+   - **I2C:** bit-banged on SE16's pins, GPIO48 (data) and GPIO49 (clock), SOUTH tile (registers at 0x0f500000 + n·0x1000, so 0x0f530000 and 0x0f531000. Qualcomm's kona pinctrl tiles are WEST +0x100000, SOUTH +0x500000 and NORTH +0x900000 in the TLMM block; the fork's touch code adds the same `TLMM_TILE_SOUTH` for GPIO36–39, and the OnePlus 8 port uses the same), as the port does. That means no QUP clocks or engine. The pins go to GPIO function with the internal pull-up, as the port found necessary. A line is released by turning its output off and pulled low by driving 0. About 100 kHz, waiting while the clock is stretched, with the usual 9-clock bus recovery.
+   - **This is the one new kind of hardware write:** the mux and output-enable of these two pins. **Nothing is written to the gauge or to the charger.** The port's one control subcommand (asking the gauge its type) is left out, and the bq27541 map is assumed, as our device tree's `oplus,bq27541-battery` says. Only address 0x55 is ever addressed; the Warp MCU (0x0a), the charge-pump divider (0x68) and the `hl6111r` (0x25) on the same bus are not.
+   - **Gauge reads (bq27541 map):** state of charge 0x2c, voltage 0x08, average current 0x14 (signed, positive while charging), temperature 0x06 (0.1 K), flags 0x0a, remaining 0x10 and full 0x12 capacity (mAh), cycles 0x2a, design capacity 0x3c.
+   - **Charger, over SPMI** (pm8150b SID 2, read twice and compared, as `kebab_spmi_power.c` does): USBIN real-time status 0x1310 bit 4 (cable in), and the charger state 0x1006 [2:0] (Linux `smb5-reg.h`).
+   - **A thread every 5 s;** a log line every minute or when the cable changes. Console `BATT?` (86) reports the last reading.
+   - The dual-cell 8T may report one cell's or the pack's voltage; the first readings will tell. The percentage comes from the gauge's own state of charge either way.
+2. **`iokit/Kernel/KebabBattery.cpp`:** the port's `HKBattery.cpp` almost unchanged. An `IOPMPowerSource` under the platform, with `CurrentCapacity` = percent of `MaxCapacity` 100, charging, external power, voltage, amperage, temperature, raw and design mAh, cycles and adapter details, then `updateStatus()`. powerd builds the status bar, the lock screen's "Charging" and Settings → Battery from it.
+3. **Switch:** `/chosen/hios-battery` = 1, started from the bsdinit hook.
+4. **Not now:** the empty-battery shutdown and charger input limits (both never run on the port's phone), and Warp fast charging.
+
+**Done when** the status bar shows the real percentage and the charging state follows the cable.
+
+**Progress:**
+- **Run 28** (kernel 27, `kebab-p28batt.img` 47874b42…, ADT `kernel.macho-battery.adt` e0bcad05… = the CPU-clock ADT + `hios-battery` = 1, normal 604-byte arguments):
+  - The pins were left by the boot chain in their I2C function (cfg 0x7, function 1). From then on they are driven by hand.
+  - The gauge answers from the first reading: 100 %, 8,679 mV, 27.6 °C, 1,796 of 1,796 mAh (design 2,220), 1,080 cycles. In 5 readings there were no bus recoveries and no clock-stretch timeouts.
+  - KebabBattery comes up under the platform, and iOS uses it. Control Center shows 100 %, and the status bar shows a full green battery with the bolt (on the charger, fully charged).
+  - A second bolt beside it went away after a lock and unlock, so it was the stale-content display bug, not the battery.
+- **The gauge is the two-cell kind:**
+  - It reports the pack voltage (8.7 V, about 4.34 V a cell), and the design capacity 2,220 mAh is one cell's (the 4,500 mAh total is two cells in series).
+  - Register 0x0a reads 0x0080 at rest and 0x00c0 while discharging. That is TI's BatteryStatus layout (as on the bq28z610: INIT bit 7, DSG bit 6, FC bit 5), not the bq27541's FLAGS, whose full-charge bit 9 is the remaining-capacity alarm here.
+  - The other registers are the same. Fixed in the source for kernel 28: the full-charge test now uses bit 5, and the log names the charger state.
+- **Charging is not proven yet:**
+  - The PM8150B reports charger state 7 ("disabled" in Linux `smb5-reg.h`).
+  - On USB the gauge current moved between +4 and −192 mA at 100 %. The cable is in (USBIN bit 4), but the battery is partly carrying the load.
+  - The 2:1 divider (`da9313`) on the gauge's bus suggests the PM8150B does charge the pack through it. Then state 7 would mean charging is switched off under our kernel.
+  - **Next:** an unplug test (10–15 min off USB, then plugged back in) to see whether the current turns positive once the battery is below 100 %. If charging stays disabled, enabling it is a PMIC write: a new kind of hardware write, so ask first.
+- **Unplug test (run 28, 12:06–12:32):**
+  - **Unplugged:** "on battery", 100 %, −191 mA.
+  - **Plugged back in at 94 %:** "charging", +66 to +99 mA on the computer's port with the screen on, voltage rising 8,462 → 8,532 mV, DSG cleared.
+  - **The owner saw** the status-bar bolt follow the cable both ways, a few seconds late (the 5 s reading interval).
+  - **So the phone charges under our kernel, and the done criterion is met.** Charging is slow: the charger stays in "USB 500" mode, so a wall charger gets 500 mA too until the input limit is raised (the OnePlus 8 port's 2,000 mA for a wall charger; a PMIC write, ask first).
+  - **The PM8150B reads state 7 the whole time while charging.** A failed read would show 255, so the 7 is read, but it doesn't mean "not charging" here. The status reported to iOS goes by the gauge's current.
+- **Research while waiting (read-only):**
+  - **The live device tree's smb5 node** (`work/wifi-research/kebab-live.dts`) settles that the PM8150B is the pack's charger. It has `qcom,vbatt_num = 2`, per-cell float voltages (4,435 mV), `qcom,auto-recharge-soc = 98` and `recharge-mv = 100`, so test charging below 98 %. It also has `qcom,wd-bark-time-secs = 16`, and USB limits of SDP 500 mA, CDP 1,500 mA and a wall charger 2,000 mA.
+  - **The OnePlus 8 port's notes:**
+    - Its kernel leaves the charger as the boot chain set it.
+    - On a computer's port the charger stays in "USB 500" mode, which drains a busy phone and charges a sleeping one. That fits our −192 mA with the screen on.
+    - Its phone showed charger state 3 (full-on), not 7.
+  - **The UEFI (`SILICIUM_UEFI-fw10.fd`, decompressed volume)** contains Qualcomm's charger app. Its config reads `EnableChargerWdog = 0`, with an OEM comment that the watchdog is disabled, so the UEFI does not arm the charger watchdog.
+  - **Linux's smb5** (LineageOS sm8250 `qpnp-smb5.c` and `smb5-reg.h`) does arm it:
+    - It sets bark and bite timers with `BITE_WDOG_DISABLE_CHARGING_CFG_BIT` (MISC 0x1653 bit 7).
+    - It sets `WDOG_TIMER_EN_ON_PLUGIN_BIT` (MISC 0x1651 bit 1), so the watchdog starts on each plug-in.
+    - It resets the watchdog only from the bark interrupt (`BARK_BITE_WDOG_PET_REG` 0x1643).
+    - If those bits survived in the PMIC from the last Android boot, a plug-in under our kernel would end in a bite that disables charging. The registers will tell.
+  - **Other reasons for state 7 to tell apart:** the enable command (0x1042 bit 0), pause (0x1043), inhibit (0x1051 bit 0), battery over-voltage (0x1007 bit 1), temperature (0x100d, 0x1606) and input suspend (0x1340 bit 0, 0x110b bit 6).
+- **Kernel 29:** `BATT?` and every cable change now also log one line with these PM8150B registers, reads only, from the battery thread.
+- **Run 30** (kernel 29, `kebab-p30batt.img` b61c0fa9…): the dump explains state 7.
+  - **The PM8150B is not the charger on the 8T.** Its USB input is suspended by command (USBIN_CMD_IL 0x1340 = 01; power path 0x110b = 0x52: USBIN suspended, no valid input), with charging enabled (0x1042 = 01, no pause, no inhibit) and status1 0x47 (state 7). It only watches the port (APSD 0x1308 = 01, SDP; USBIN_RT bit 4).
+  - **The two-cell pack is charged by an MPS MP2650 buck-boost charger** (I2C 0x5c on SE5 `i2c@994000`, `oplus,mp2650-charger` in the live device tree). It charges on its own as the boot chain leaves it, so state 7 is normal here and only logged. Faster charging would mean talking to the MP2650 on another bus (later, and a write, so ask first).
+  - **Net current follows the load:** +169 mA at the first reading, −280 and −207 mA while iOS started (CPUs busy; caps 16/17/19), then +69 mA. Judged by the current's sign, the status would flicker during load.
+  - The dump line was cut after about 320 characters, at `icl_cfg`.
+- **Kernel 30:**
+  - **Steadier status:** on a cable and below full is "charging" unless no charge has gone in for a whole minute (12 readings).
+  - **The PM8150B state is no longer used** for the status.
+  - **The dump is split** into lines of 12 registers.
+- **Run 31** (kernel 30, `kebab-p31batt.img` ffcb458b…; the image kept on the phone):
+  - **The status holds "charging" through iOS start-up:** 96 %, +172, −176, −155 and +71 mA, all reported as charging.
+  - **The full dump:** the PM8150B watchdog is off (`wd_cfg` 00, timers 0x0c), its temperature is within range (`temp_range` 02), and there are no interrupts pending (`misc_rt` 00). The watchdog theory is ruled out; the suspended USB input was the whole story.
+- **Phase 9 done (2026-12-08).**
+  - **Left for later:** a low-battery shutdown (reads only), faster charging through the MP2650 (I2C 0x5c on SE5, a write, so ask first), and reacting to the cable at once instead of within 5 s.
+
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
 Sources: our device tree (`work/wifi-research/kebab-live.dts`), the fork's `docs/BLUETOOTH-*-20261031.md` and kernel tree, and the OnePlus 8 port's `docs/subsystems/power.md` and `bluetooth.md` (fetched read-only; its `HKBattery.cpp`, `instantnoodle_battery.c`, `hk_bt.c` aren't in our checkout).
