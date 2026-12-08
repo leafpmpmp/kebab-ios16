@@ -1,0 +1,203 @@
+--- a/bsd/dev/kebab_usb.c
++++ b/bsd/dev/kebab_usb.c
+@@ -305,6 +305,7 @@
+ #define UD_FB_RECORDS 89u   /* kebab 0025 */
+ #define UD_BATTERY_EMPTY_TEST 90u   /* kebab 0027 */
+ #define UD_KEYS_DUMP 91u   /* kebab 0028 */
++#define UD_IOKIT_MISSES 92u   /* kebab 0030 */
+ #define UD_DMA_POOL_PREPARE 46u
+ #define UD_GPU_PAS_QUERY 47u
+ #define UD_GPU_POWER_PREPARE 48u
+@@ -407,6 +408,7 @@
+ extern void kebab_framebuffer_records(void);   /* kebab 0025 */
+ extern void kebab_battery_empty_test(void);   /* kebab 0027 */
+ extern void kebab_spmi_keys_dump(void);   /* kebab 0028 */
++extern void kebab_iokit_miss_report(void);   /* kebab 0030 */
+ extern void kebab_display_clock_test(void);
+ extern void kebab_migrator_report(void);
+ extern void kebab_migration_status_report(void);
+@@ -1805,6 +1807,9 @@
+ 		if (ud_command_seen(buf, received, "KEYS?\n", sizeof("KEYS?\n") - 1)) {
+ 			return UD_KEYS_DUMP;          /* kebab 0028 */
+ 		}
++		if (ud_command_seen(buf, received, "IOMISS?\n", sizeof("IOMISS?\n") - 1)) {
++			return UD_IOKIT_MISSES;       /* kebab 0030 */
++		}
+ 		if (ud_command_seen(buf, received, "BTUART\n", sizeof("BTUART\n") - 1)) {
+ 			return UD_REBOOT_BTUART_LOOPBACK;
+ 		}
+@@ -2218,6 +2223,9 @@
+ 	} else if (command == UD_KEYS_DUMP) {      /* kebab 0028 */
+ 		kebab_spmi_keys_dump();
+ 		kebab_usb_log_flush();
++	} else if (command == UD_IOKIT_MISSES) {      /* kebab 0030 */
++		kebab_iokit_miss_report();
++		kebab_usb_log_flush();
+ 		kebab_usb_log_flush();
+ 	} else if (command == UD_REBOOT_SPMI_REPORT) {
+ 		kebab_spmi_report();
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2619,6 +2619,116 @@
+ }
+ #endif
+ 
++#if defined(KEBAB)
++/* kebab 0030: lookups that find nothing and opens that fail, by process and query, each once. */
++extern "C" void proc_selfname(char *buf, int size);
++#define KEBAB_IOMISS_MAX 160u
++static struct {
++	char proc[17], what[72];
++	uint32_t kind, count;
++	int result;
++} kebab_iomiss[KEBAB_IOMISS_MAX];
++static uint32_t kebab_iomiss_used, kebab_iomiss_dropped;
++static LCK_GRP_DECLARE(kebab_iomiss_grp, "kebab_iomiss");
++static LCK_MTX_DECLARE(kebab_iomiss_lock, &kebab_iomiss_grp);
++
++static void
++kebab_iomiss_describe(OSDictionary *dict, char *out, size_t size)
++{
++	static const char *const keys[] = {
++		"IOProviderClass", "IONameMatch", "IOPropertyMatch", "IOResourceMatch",
++		"IOPathMatch", "IOParentMatch", "IOLocationMatch", "IOPropertyExistsMatch",
++	};
++	size_t n = 0;
++
++	out[0] = 0;
++	for (unsigned i = 0; dict != NULL && i < sizeof(keys) / sizeof(keys[0]) && n + 2 < size; i++) {
++		OSObject *o = dict->getObject(keys[i]);
++		const char *value = NULL;
++		if (o == NULL) {
++			continue;
++		}
++		OSString *s = OSDynamicCast(OSString, o);
++		OSArray *a = OSDynamicCast(OSArray, o);
++		OSDictionary *d = OSDynamicCast(OSDictionary, o);
++		if (s == NULL && a != NULL && a->getCount() > 0) {
++			s = OSDynamicCast(OSString, a->getObject(0));
++		}
++		if (s != NULL) {
++			value = s->getCStringNoCopy();
++		} else if (d != NULL) {
++			OSCollectionIterator *it = OSCollectionIterator::withCollection(d);
++			OSSymbol *k = it ? OSDynamicCast(OSSymbol, it->getNextObject()) : NULL;
++			n += (size_t)snprintf(out + n, size - n, "%s%s:%s", n ? " " : "", keys[i] + 2,
++			    k ? k->getCStringNoCopy() : "?");
++			OSSafeReleaseNULL(it);
++			continue;
++		}
++		n += (size_t)snprintf(out + n, size - n, "%s%s:%s", n ? " " : "", keys[i] + 2, value ? value : "?");
++	}
++	if (out[0] == 0) {
++		strlcpy(out, dict ? "(no class keys)" : "(not a dictionary)", size);
++	}
++}
++
++static void
++kebab_iomiss_note(uint32_t kind, const char *what, int result)
++{
++	char proc[17];
++	proc_selfname(proc, sizeof(proc));
++	lck_mtx_lock(&kebab_iomiss_lock);
++	uint32_t i;
++	for (i = 0; i < kebab_iomiss_used; i++) {
++		if (kebab_iomiss[i].kind == kind && !strcmp(kebab_iomiss[i].proc, proc) &&
++		    !strcmp(kebab_iomiss[i].what, what)) {
++			kebab_iomiss[i].count++;
++			kebab_iomiss[i].result = result;
++			break;
++		}
++	}
++	if (i == kebab_iomiss_used) {
++		if (kebab_iomiss_used < KEBAB_IOMISS_MAX) {
++			strlcpy(kebab_iomiss[i].proc, proc, sizeof(kebab_iomiss[i].proc));
++			strlcpy(kebab_iomiss[i].what, what, sizeof(kebab_iomiss[i].what));
++			kebab_iomiss[i].kind = kind;
++			kebab_iomiss[i].count = 1;
++			kebab_iomiss[i].result = result;
++			kebab_iomiss_used++;
++		} else {
++			kebab_iomiss_dropped++;
++		}
++	}
++	lck_mtx_unlock(&kebab_iomiss_lock);
++}
++
++static void
++kebab_iomiss_note_dict(uint32_t kind, OSDictionary *dict, int result)
++{
++	char what[72];
++	kebab_iomiss_describe(dict, what, sizeof(what));
++	kebab_iomiss_note(kind, what, result);
++}
++
++/* IOMISS?: print the table, then empty it. */
++extern "C" void kebab_iokit_miss_report(void);
++extern "C" void
++kebab_iokit_miss_report(void)
++{
++	static const char *const kinds[] = { "?", "find-one", "find-all", "open" };
++	lck_mtx_lock(&kebab_iomiss_lock);
++	IOLog("KEBAB IOMISS: %u kinds of miss since the last dump%s\n", kebab_iomiss_used,
++	    kebab_iomiss_dropped ? " (table full: some dropped)" : "");
++	for (uint32_t i = 0; i < kebab_iomiss_used; i++) {
++		IOLog("KEBAB IOMISS: %-16s %-8s %s -> 0x%x x%u\n", kebab_iomiss[i].proc,
++		    kinds[kebab_iomiss[i].kind < 4 ? kebab_iomiss[i].kind : 0], kebab_iomiss[i].what,
++		    (unsigned)kebab_iomiss[i].result, kebab_iomiss[i].count);
++	}
++	kebab_iomiss_used = 0;
++	kebab_iomiss_dropped = 0;
++	lck_mtx_unlock(&kebab_iomiss_lock);
++}
++#endif
++
+ static kern_return_t
+ internal_io_service_get_matching_services(
+ 	mach_port_t main_port,
+@@ -2642,7 +2752,21 @@
+ 
+ 	if ((dict = OSDynamicCast( OSDictionary, obj))) {
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
++#if defined(KEBAB)
++		{
++			/* kebab 0030: an empty answer is a miss; peek, then hand out from the start */
++			OSIterator *kebab_iter = IOService::getMatchingServices( dict );
++			if (kebab_iter == NULL || kebab_iter->getNextObject() == NULL) {
++				kebab_iomiss_note_dict(2, dict, kebab_iter ? 0 : kIOReturnNoMemory);
++			}
++			if (kebab_iter != NULL) {
++				kebab_iter->reset();
++			}
++			*existing = IOUserIterator::withIterator(kebab_iter);
++		}
++#else
+ 		*existing = IOUserIterator::withIterator(IOService::getMatchingServices( dict ));
++#endif
+ 		kr = kIOReturnSuccess;
+ #if defined(KEBAB)
+  kebab_fairplay_match_evidence(5,dict,kr,*existing!=NULL);
+@@ -2737,6 +2861,11 @@
+ 		*service = IOService::copyMatchingService( dict );
+ 		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
+ #if defined(KEBAB)
++		if (*service == NULL) {
++			kebab_iomiss_note_dict(1, dict, kr);   /* kebab 0030 */
++		}
++#endif
++#if defined(KEBAB)
+  kebab_fairplay_match_evidence(3,dict,kr,*service!=NULL);
+ #endif
+ 	} else {
+@@ -4546,6 +4675,11 @@
+ #if defined(KEBAB)
+  if(kebab_fairplay_resource_observer_enabled())
+   kebab_fairplay_service_evidence(4,service->getMetaClass()->getClassName(),128,res,(int)connect_type);
++	if (res != kIOReturnSuccess) {          /* kebab 0030 */
++		char what[72];
++		snprintf(what, sizeof(what), "%s type %u", service->getMetaClass()->getClassName(), (unsigned)connect_type);
++		kebab_iomiss_note(3, what, res);
++	}
+ #endif
+ 
+ 	return err;

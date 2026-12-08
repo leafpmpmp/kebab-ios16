@@ -1,0 +1,42 @@
+--- a/iokit/Kernel/arm/KebabSoftwareScaler.cpp
++++ b/iokit/Kernel/arm/KebabSoftwareScaler.cpp
+@@ -30,12 +30,16 @@
+ static bool
+ ksc_authorized(task_t task)
+ {
+-    static const uint8_t uuid[16]={0x70,0xb7,0x23,0x40,0x73,0x7a,0x39,0x73,0x8b,0x47,0x4e,0x99,0x70,0xf4,0xec,0xb9};
++    /* 20H392's backboardd (the compositor) and, kebab 0031, SpringBoard (app snapshots). */
++    static const uint8_t uuid[2][16]={
++        {0x70,0xb7,0x23,0x40,0x73,0x7a,0x39,0x73,0x8b,0x47,0x4e,0x99,0x70,0xf4,0xec,0xb9},
++        {0xe1,0xa4,0xfe,0x7d,0x29,0xff,0x32,0x69,0xb3,0xab,0x50,0xae,0xd4,0x0c,0x44,0x95},
++    };
+     if(task==TASK_NULL || task!=current_task())return false;
+     proc_t p=current_proc();uint8_t actual[16]={};
+     if(p==NULL || proc_task(p)!=task || kauth_cred_getuid(proc_ucred(p))!=501)return false;
+     proc_getexecutableuuid(p,actual,sizeof(actual));
+-    return !memcmp(actual,uuid,sizeof(uuid));
++    return !memcmp(actual,uuid[0],sizeof(actual)) || !memcmp(actual,uuid[1],sizeof(actual));
+ }
+ 
+ class IOSurfaceAcceleratorClient : public IOUserClient {
+@@ -90,7 +94,8 @@
+     if(!c)return kIOReturnNoMemory;
+     if(!c->initWithTask(task,security,type) || !c->attach(this)){c->release();return kIOReturnError;}
+     if(!c->start(this)){c->detach(this);c->release();return kIOReturnError;}
+-    *out=c;IOLog("KEBAB SCALER: original backboardd CPU client opened\n");return kIOReturnSuccess;
++    char name[32];proc_selfname(name,sizeof(name));
++    *out=c;IOLog("KEBAB SCALER: original %s CPU client opened\n",name);return kIOReturnSuccess;
+ }
+ bool
+ IOSurfaceAcceleratorClient::initWithTask(task_t task,void *security,UInt32 type)
+@@ -186,8 +191,8 @@
+     if(ret==kIOReturnSuccess)fCompleted++;
+ done:
+     if(fCompleted<4 || ret!=kIOReturnSuccess || !(fCompleted%120))
+-        IOLog("KEBAB SCALER: transfer source=%u destination=%u flags=0x%llx src=%ux%u dst=%ux%u result=0x%x completed=%llu validation=%d alpha-code=%u reserved-first=%u src-layout=%u/%u/%u/%u/%u/%u dst-layout=%u/%u/%u/%u/%u/%u\n",
+-            ksc_u32(q),ksc_u32(q+4),ksc_u64(q+0x20),s?s->width:0,s?s->height:0,d?d->width:0,d?d->height:0,ret,fCompleted,validation,alpha_rejected,reserved_first,
++        IOLog("KEBAB SCALER: transfer source=%u destination=%u flags=0x%llx src=%ux%u fmt 0x%08x dst=%ux%u fmt 0x%08x result=0x%x completed=%llu validation=%d alpha-code=%u reserved-first=%u src-layout=%u/%u/%u/%u/%u/%u dst-layout=%u/%u/%u/%u/%u/%u\n",
++            ksc_u32(q),ksc_u32(q+4),ksc_u64(q+0x20),s?s->width:0,s?s->height:0,s?s->pixelFormat:0,d?d->width:0,d?d->height:0,d?d->pixelFormat:0,ret,fCompleted,validation,alpha_rejected,reserved_first,
+             si.bpe,si.element_width,si.element_height,si.planes,si.offset,si.allocation,
+             di.bpe,di.element_width,di.element_height,di.planes,di.offset,di.allocation);
+     OSSafeReleaseNULL(dm);OSSafeReleaseNULL(sm);OSSafeReleaseNULL(d);OSSafeReleaseNULL(s);return ret;

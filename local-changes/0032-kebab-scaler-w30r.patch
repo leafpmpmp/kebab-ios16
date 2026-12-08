@@ -1,0 +1,163 @@
+--- a/iokit/Kernel/arm/KebabPixelFormat.h
++++ b/iokit/Kernel/arm/KebabPixelFormat.h
+@@ -1,4 +1,6 @@
+-/* CPU storage conversion for CV w40a / Metal BGRA10_XR_sRGB.
++/* CPU storage conversion for CV w40a / Metal BGRA10_XR_sRGB and, kebab 0032,
++ * CV w30r / Metal BGR10_XR_sRGB: one LE 32-bit word, B bits 0-9, G 10-19,
++ * R 20-29, two padding bits; no alpha (read as opaque, padding written as 11).
+  * LE B,G,R,A 16-bit words, ten significant MSBs. RGB uses signed extended
+  * sRGB; alpha is linear. XR zero=384 and unity=894 (scale510).
+  * Q16 table is generated from the sRGB transfer function and independently
+@@ -8,6 +10,7 @@
+ #define _KEBAB_PIXEL_FORMAT_H
+ #define KPF_BGRA 0x42475241u
+ #define KPF_W40A 0x77343061u
++#define KPF_W30R 0x77333072u
+ static const int32_t kpf_xr_linear[1024] = {
+     -34545,-34344,-34144,-33944,-33746,-33548,-33350,-33153,-32957,-32762,-32567,-32373,-32180,-31987,-31795,-31603,
+     -31413,-31223,-31033,-30845,-30657,-30469,-30283,-30097,-29911,-29727,-29543,-29359,-29177,-28995,-28813,-28633,
+@@ -85,6 +88,11 @@
+ static inline int32_t kpf_read(const uint8_t *p, uint32_t format, unsigned ch)
+ {
+     if(format == KPF_BGRA) return kpf_div_round((int64_t)p[ch]*65536,255);
++    if(format == KPF_W30R) {
++        if(ch==3)return 65536;
++        uint32_t word=(uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;
++        return kpf_xr_linear[(word>>(10*ch))&1023];
++    }
+     uint32_t code=kpf_word(p+ch*2)>>6;
+     if(ch!=3)return kpf_xr_linear[code];
+     /* Original CV/CoreImage clamps alpha to [0,1] even though RGB is XR. */
+@@ -97,6 +105,15 @@
+     if(linear>=65536)return 255;
+     return (uint8_t)kpf_div_round((int64_t)linear*255,65536);
+ }
++/* Nearest extended-range code (0..1023) for a linear RGB component. */
++static inline int32_t kpf_xr_code(int32_t linear)
++{
++    unsigned lo=0,hi=1023;
++    while(lo<hi){unsigned mid=(lo+hi)/2;if(kpf_xr_linear[mid]<linear)lo=mid+1;else hi=mid;}
++    int32_t code=(int32_t)lo;
++    if(lo && (int64_t)linear-kpf_xr_linear[lo-1] < (int64_t)kpf_xr_linear[lo]-linear)code--;
++    return code;
++}
+ static inline void kpf_write(uint8_t *p,uint32_t format,unsigned ch,int32_t linear)
+ {
+     if(format==KPF_BGRA){p[ch]=kpf_sdr8(linear);return;}
+@@ -105,15 +122,22 @@
+         if(linear<0)linear=0;if(linear>65536)linear=65536;
+         code=384+kpf_div_round((int64_t)linear*510,65536);
+     }
+-    else {
+-        unsigned lo=0,hi=1023;
+-        while(lo<hi){unsigned mid=(lo+hi)/2;if(kpf_xr_linear[mid]<linear)lo=mid+1;else hi=mid;}
+-        code=(int32_t)lo;
+-        if(lo && (int64_t)linear-kpf_xr_linear[lo-1] < (int64_t)kpf_xr_linear[lo]-linear)code--;
+-    }
++    else code=kpf_xr_code(linear);
+     if(code<0)code=0;if(code>1023)code=1023;
+     uint16_t word=(uint16_t)(code<<6);p[ch*2]=(uint8_t)word;p[ch*2+1]=(uint8_t)(word>>8);
+ }
++/* A whole pixel from its four filtered linear components (B,G,R,A). A w30r
++ * pixel is one word and is stored once; other formats per channel. */
++static inline void kpf_write_pixel(uint8_t *p,uint32_t format,const int32_t linear[4])
++{
++    if(format==KPF_W30R) {
++        uint32_t word=3u<<30;
++        for(unsigned ch=0;ch<3;ch++)word|=(uint32_t)kpf_xr_code(linear[ch])<<(10*ch);
++        p[0]=(uint8_t)word;p[1]=(uint8_t)(word>>8);p[2]=(uint8_t)(word>>16);p[3]=(uint8_t)(word>>24);
++        return;
++    }
++    for(unsigned ch=0;ch<4;ch++)kpf_write(p,format,ch,linear[ch]);
++}
+ static inline uint32_t kpf_gop_pixel(const uint8_t *p)
+ {
+     uint32_t v=0xff000000u; /* GOP has RGB pixels; its reserved byte is opaque. */
+--- a/iokit/Kernel/arm/KebabScalerCore.h
++++ b/iokit/Kernel/arm/KebabScalerCore.h
+@@ -26,7 +26,8 @@
+ {
+     if (!im || !im->width || !im->height || im->width>KSC_MAX_DIM || im->height>KSC_MAX_DIM)
+         return KSC_ARGUMENT;
+-    if (!((im->format==KSC_BGRA && im->bpe==4) || (im->format==KPF_W40A && im->bpe==8)) || im->element_width!=1 || im->element_height!=1 || im->planes)
++    if (!((im->format==KSC_BGRA && im->bpe==4) || (im->format==KPF_W40A && im->bpe==8) ||
++          (im->format==KPF_W30R && im->bpe==4)) || im->element_width!=1 || im->element_height!=1 || im->planes)
+         return KSC_UNSUPPORTED;
+     uint64_t n=(uint64_t)(im->height-1)*im->stride+(uint64_t)im->width*im->bpe;
+     if (im->stride<(uint64_t)im->width*im->bpe || im->offset>im->allocation ||
+@@ -79,6 +80,7 @@
+ static bool
+ ksc_source_opaque(const struct ksc_image *s,const uint8_t *source,uint32_t *rejected=NULL)
+ {
++    if(s->format==KPF_W30R)return true; /* no alpha */
+     for(uint32_t y=0;y<s->height;y++) {
+         const uint8_t *row=source+s->offset+(uint64_t)y*s->stride;
+         for(uint32_t x=0;x<s->width;x++) {
+@@ -108,13 +110,14 @@
+             const uint8_t *b=source+s->offset+(uint64_t)y0*s->stride+(uint64_t)x1*s->bpe;
+             const uint8_t *c=source+s->offset+(uint64_t)y1*s->stride+(uint64_t)x0*s->bpe;
+             const uint8_t *e=source+s->offset+(uint64_t)y1*s->stride+(uint64_t)x1*s->bpe;
++            int32_t value[4];
+             for(unsigned ch=0;ch<4;ch++) {
+                 int64_t top=(int64_t)kpf_read(a,s->format,ch)*(65536-wx)+(int64_t)kpf_read(b,s->format,ch)*wx;
+                 int64_t bottom=(int64_t)kpf_read(c,s->format,ch)*(65536-wx)+(int64_t)kpf_read(e,s->format,ch)*wx;
+                 int64_t sum=top*(65536-wy)+bottom*wy;
+-                int32_t value=sum<0?-(int32_t)((-sum+INT64_C(0x80000000))>>32):(int32_t)((sum+INT64_C(0x80000000))>>32);
+-                kpf_write(row+(uint64_t)x*d->bpe,d->format,ch,value);
++                value[ch]=sum<0?-(int32_t)((-sum+INT64_C(0x80000000))>>32):(int32_t)((sum+INT64_C(0x80000000))>>32);
+             }
++            kpf_write_pixel(row+(uint64_t)x*d->bpe,d->format,value);
+         }
+     }
+ }
+@@ -123,7 +126,7 @@
+ ksc_run(const struct ksc_plan *p,const struct ksc_image *s,const struct ksc_image *d,
+     const uint8_t *source,uint8_t *destination)
+ {
+-    if(s->format==KPF_W40A || d->format==KPF_W40A) {
++    if(s->format==KPF_W40A || d->format==KPF_W40A || s->format==KPF_W30R || d->format==KPF_W30R) {
+         ksc_run_wide(p,s,d,source,destination);return;
+     }
+     /* The wrapper retains both surfaces and independent CPU mappings, rejects
+--- a/iokit/Kernel/arm/KebabSoftwareScaler.cpp
++++ b/iokit/Kernel/arm/KebabSoftwareScaler.cpp
+@@ -66,7 +66,7 @@
+ {
+     if(!AppleM2ScalerCSCDriver::start(provider))return false;
+     setName("KebabSoftwareScaler");
+-    setProperty("KebabBackend","CPU BGRA8/w40a linear components, SDR GOP; iOS16 IOSurfaceAccelerator ABI");
++    setProperty("KebabBackend","CPU BGRA8/w40a/w30r linear components, SDR GOP; iOS16 IOSurfaceAccelerator ABI");
+     setProperty("KebabHardwareAccelerated",kOSBooleanFalse);
+     OSDictionary *caps=OSDictionary::withCapacity(12);
+     if(!caps){AppleM2ScalerCSCDriver::stop(provider);return false;}
+@@ -81,7 +81,7 @@
+     if(valid)valid=setProperty("IOSurfaceAcceleratorCapabilitiesDict",caps);
+     caps->release();
+     if(!valid){AppleM2ScalerCSCDriver::stop(provider);return false;}
+-    IOLog("KEBAB SCALER: CPU BGRA8/w40a copy/scale registered, no GPU/compressed/HDR display capability\n");
++    IOLog("KEBAB SCALER: CPU BGRA8/w40a/w30r copy/scale registered, no GPU/compressed/HDR display capability\n");
+     registerService();return true;
+ }
+ IOReturn
+@@ -137,6 +137,21 @@
+ static void
+ ksc_report_storage(const struct ksc_image *im,const uint8_t *base,const char *role)
+ {
++    if(im->format==KPF_W30R) { /* kebab 0032 */
++        uint16_t low[3]={1023,1023,1023},high[3]={};uint64_t padding[4]={};
++        for(uint32_t y=0;y<im->height;y++)for(uint32_t x=0;x<im->width;x++) {
++            const uint8_t *pixel=base+im->offset+(uint64_t)y*im->stride+(uint64_t)x*4;
++            uint32_t word=(uint32_t)pixel[0]|(uint32_t)pixel[1]<<8|(uint32_t)pixel[2]<<16|(uint32_t)pixel[3]<<24;
++            for(unsigned ch=0;ch<3;ch++) {
++                uint16_t code=(uint16_t)((word>>(10*ch))&1023);
++                if(code<low[ch])low[ch]=code;if(code>high[ch])high[ch]=code;
++            }
++            padding[word>>30]++;
++        }
++        IOLog("KEBAB SCALER STORAGE: %s declared=w30r code-min=%u,%u,%u code-max=%u,%u,%u padding-00/01/10/11=%llu/%llu/%llu/%llu\n",
++            role,low[0],low[1],low[2],high[0],high[1],high[2],padding[0],padding[1],padding[2],padding[3]);
++        return;
++    }
+     if(im->format!=KPF_W40A)return;
+     uint16_t minimum[4]={65535,65535,65535,65535},maximum[4]={};uint64_t low_bits=0;
+     for(uint32_t y=0;y<im->height;y++)for(uint32_t x=0;x<im->width;x++) {
