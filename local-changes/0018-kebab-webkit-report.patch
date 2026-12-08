@@ -1,0 +1,156 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -675,6 +675,7 @@
+ bsd/dev/hk_sta.c			standard
+ bsd/dev/hk_apple80211.c			standard
+ bsd/dev/kebab_wifi_net.c			standard
++bsd/dev/kebab_task_report.c			standard
+ bsd/dev/kebab_bt_uart.c			standard
+ bsd/dev/kebab_board.c			standard
+ 
+--- /dev/null
++++ b/bsd/dev/kebab_task_report.c
+@@ -0,0 +1,95 @@
++/*
++ * bsd/dev/kebab_task_report.c -- kebab 0018: what Safari's processes are doing.
++ *
++ * Console command WEBKIT?: for each process whose name starts with "com.apple.WebKit" (WebContent,
++ * Networking, GPU) or is MobileSafari or com.apple.Safari.*, the kernel's existing thread snapshot
++ * (osfmk/kern/kebab_bootdiag.c, kebab_task_threads_report via kebab_named_task_report): every
++ * thread's state, CPU time, the kernel wait and its frames, and for a thread waiting in a system
++ * call the user frames and the Mach port it waits on. Read-only; no thread is suspended. Run 20
++ * (2026-12-08): pages arrive over Wi-Fi but Safari freezes, even on a page of plain HTML.
++ */
++#if defined(KEBAB)
++#include <kern/task.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <sys/proc.h>
++#include <sys/proc_internal.h>
++#include <sys/systm.h>
++
++extern void kebab_named_task_report(task_t task, const char *label);
++extern void kebab_usb_log_flush(void);
++extern boolean_t ml_at_interrupt_context(void);
++extern boolean_t ml_get_interrupts_enabled(void);
++extern int get_preemption_level(void);
++
++#define WK_MOST 10
++
++struct wk_selection {
++	unsigned scanned, count;
++	struct {
++		task_t task;
++		int pid;
++		unsigned uid;
++		char name[sizeof(proc_name_t)];
++	} found[WK_MOST];
++};
++
++static bool
++wk_wanted(const char *name)
++{
++	return strncmp(name, "com.apple.WebKit", 16) == 0 || strcmp(name, "MobileSafari") == 0 ||
++	       strncmp(name, "com.apple.Safari", 16) == 0;
++}
++
++static int
++wk_select(proc_t process, void *argument)
++{
++	struct wk_selection *selection = argument;
++	char name[sizeof(proc_name_t)] = {};
++
++	selection->scanned++;
++	proc_lock(process);
++	strlcpy(name, proc_best_name(process), sizeof(name));
++	proc_unlock(process);
++	if (wk_wanted(name) && selection->count < WK_MOST) {
++		task_t task = proc_task(process);
++
++		if (task != TASK_NULL) {
++			task_reference(task);
++			selection->found[selection->count].task = task;
++			selection->found[selection->count].pid = proc_pid(process);
++			selection->found[selection->count].uid = proc_getuid(process);
++			strlcpy(selection->found[selection->count].name, name, sizeof(selection->found[0].name));
++			selection->count++;
++		}
++	}
++	return selection->scanned >= 1024 ? PROC_RETURNED_DONE : PROC_RETURNED;
++}
++
++void kebab_webkit_report(void);
++void
++kebab_webkit_report(void)
++{
++	static struct wk_selection selection;   /* (the console's thread only) */
++	char label[24];
++
++	if (ml_at_interrupt_context() || get_preemption_level() != 0 || !ml_get_interrupts_enabled()) {
++		return;
++	}
++	bzero(&selection, sizeof(selection));
++	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, wk_select, &selection, NULL, NULL);
++	printf("KEBAB WEBKIT: %u processes of Safari's (of %u scanned)\n", selection.count, selection.scanned);
++	for (unsigned i = 0; i < selection.count; i++) {
++		printf("KEBAB WEBKIT: pid %d uid %u %s\n", selection.found[i].pid, selection.found[i].uid, selection.found[i].name);
++	}
++	kebab_usb_log_flush();
++	for (unsigned i = 0; i < selection.count; i++) {
++		snprintf(label, sizeof(label), "WK-%d", selection.found[i].pid);
++		kebab_named_task_report(selection.found[i].task, label);
++		task_deallocate(selection.found[i].task);
++		kebab_usb_log_flush();
++	}
++	printf("KEBAB WEBKIT: end\n");
++	kebab_usb_log_flush();
++}
++#endif /* KEBAB */
+--- a/bsd/dev/kebab_usb.c
++++ b/bsd/dev/kebab_usb.c
+@@ -297,6 +297,7 @@
+ #define UD_WIFI_QMI 81u
+ #define UD_WIFI_ATH 82u   /* kebab 0014 */
+ #define UD_WIFI_NET 83u   /* kebab 0015 */
++#define UD_WEBKIT_REPORT 84u   /* kebab 0018 */
+ #define UD_DMA_POOL_PREPARE 46u
+ #define UD_GPU_PAS_QUERY 47u
+ #define UD_GPU_POWER_PREPARE 48u
+@@ -392,6 +393,7 @@
+ extern void kebab_wifi_qmi_run(void);
+ extern void kebab_wifi_ath_run(void);   /* kebab 0014 */
+ extern void kebab_wifi_net_report(void);   /* kebab 0015 */
++extern void kebab_webkit_report(void);   /* kebab 0018 */
+ extern void kebab_display_clock_test(void);
+ extern void kebab_migrator_report(void);
+ extern void kebab_migration_status_report(void);
+@@ -1766,6 +1768,9 @@
+ 		if (ud_command_seen(buf, received, "WIFINET\n", sizeof("WIFINET\n") - 1)) {
+ 			return UD_WIFI_NET;     /* kebab 0015 */
+ 		}
++		if (ud_command_seen(buf, received, "WEBKIT?\n", sizeof("WEBKIT?\n") - 1)) {
++			return UD_WEBKIT_REPORT;     /* kebab 0018 */
++		}
+ 		if (ud_command_seen(buf, received, "BTUART\n", sizeof("BTUART\n") - 1)) {
+ 			return UD_REBOOT_BTUART_LOOPBACK;
+ 		}
+@@ -2163,6 +2168,8 @@
+ 		kebab_wifi_ath_run();
+ 	} else if (command == UD_WIFI_NET) {      /* kebab 0015 */
+ 		kebab_wifi_net_report();
++	} else if (command == UD_WEBKIT_REPORT) {      /* kebab 0018 */
++		kebab_webkit_report();
+ 	} else if (command == UD_REBOOT_SPMI_REPORT) {
+ 		kebab_spmi_report();
+ 	} else if (command == UD_REBOOT_PON_REPORT) {
+--- a/osfmk/kern/kebab_bootdiag.c
++++ b/osfmk/kern/kebab_bootdiag.c
+@@ -182,6 +182,8 @@
+ void kebab_preboard_task_report(task_t task) { kebab_task_threads_report(task, "UI-PB", true, 16); }
+ void kebab_migrator_task_report(task_t task);
+ void kebab_migrator_task_report(task_t task) { kebab_task_threads_report(task, "MIG", true, 16); }
++void kebab_named_task_report(task_t task, const char *label);   /* kebab 0018 */
++void kebab_named_task_report(task_t task, const char *label) { kebab_task_threads_report(task, label, true, 16); }
+ 
+ /* Public64-bit dyld_all_image_infos prefix is version/count/pointer (16B);
+  * dyld_image_info is loadAddress/path/modDate (24B). Only original system

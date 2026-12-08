@@ -1,0 +1,33 @@
+--- a/bsd/dev/hk_net.c
++++ b/bsd/dev/hk_net.c
+@@ -25,6 +25,7 @@
+ #include <net/if_types.h>
+ #include <net/kpi_interface.h>
+ #include <netinet/in.h>
++#include <pexpert/device_tree.h>   /* kebab 0017 */
+ #include <pexpert/pexpert.h>
+ #include <sys/kern_event.h>
+ #include <sys/kpi_mbuf.h>
+@@ -387,4 +388,22 @@
+ {
+ 	PE_parse_boot_argn("net_trace", &net_trace, sizeof(net_trace));
+ 	PE_parse_boot_argn("net_names", &net_names, sizeof(net_names));
++	/* kebab 0017: the boot arguments have no room; the ADT's /chosen says the same */
++	{
++		DTEntry entry;
++		const void *data;
++		unsigned int size;
++
++		if (SecureDTLookupEntry(NULL, "/chosen", &entry) == kSuccess) {
++			if (SecureDTGetProperty(entry, "hios-net-trace", &data, &size) == kSuccess && size >= sizeof(net_trace)) {
++				memcpy(&net_trace, data, sizeof(net_trace));
++			}
++			if (SecureDTGetProperty(entry, "hios-net-names", &data, &size) == kSuccess && size >= sizeof(net_names)) {
++				memcpy(&net_names, data, sizeof(net_names));
++			}
++		}
++		if (net_trace || net_names) {
++			printf("net: tracing: the first %u frames, %s\n", net_trace, net_names ? "DNS names and TCP connections" : "no names");
++		}
++	}
+ }
