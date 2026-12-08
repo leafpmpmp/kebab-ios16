@@ -14,7 +14,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 | Touch (Synaptics S3908), power and volume buttons | Works (volume-down needs a PMIC write that isn't enabled) |
 | Display | CPU-rendered (CoreAnimation `-cf`, no GPU); blur and vibrancy materials draw wrong, app-switcher snapshots are grey, and bands of stale content appear until a redraw: all from the CPU renderer (the panel matches iOS's buffers). The driver follows 20H392's `SwapWait` and partial updates (0024, 0026). The panel dims to 0 on display-off. |
 | CPU clocks and temperature | **Governor and thermal guard (0021, `/chosen/hios-cpufreq`).** Home-screen swipes went from a median of 8.9 to 14.4 presents/s, at up to about 71 °C |
-| Battery | **Level and charging state for iOS (0022, `/chosen/hios-battery`).** The status bar, Control Center and the charging bolt follow the gauge and the cable. Charging is the MP2650's own, at the 500 mA USB default; no low-battery shutdown yet |
+| Battery | **Level and charging state for iOS (0022, `/chosen/hios-battery`).** The status bar, Control Center and the charging bolt follow the gauge and the cable. Charging is the MP2650's own, at the 500 mA USB default. **Power-off and an empty-battery shutdown (0027):** 0 % or under 6.5 V with no charger for 15 s shuts down in order and powers off; iOS's "slide to power off" powers off too |
 | CommCenter (no modem) | Disabled through launchd's disabled list, so Settings → About opens |
 | Wi-Fi, milestone 1: power and PCIe link | **Done.** QCA6390 `17cb:1101` on PCIe 0 at 5 GT/s |
 | Wi-Fi, milestone 2: SMMU, MSI, MHI, firmware, QRTR, QMI | **Done.** The chip runs its firmware and reports FW_INIT_DONE, with our own code |
@@ -34,7 +34,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 |---|---|
 | `PLAN.md` | The route map and the full progress log, phase by phase |
 | `tools/` | Image tools (`kebab-adt.py`, `kebab-payload.py`, `kebab-bootimg.sh`, `kebab-trust-bundle.py`, `kebab-userdata.py`, …), console and capture (`kebab-console.py`, `kebab-capture.py`), offline-Setup helpers, the compat-patch generators (`patch-kebab-*.py`) and the C sources they add (`kebab_wifi_*.c`, `kebab_lx.c`), and the ath11k build (`kebab-mk-ath11k.sh`) |
-| `local-changes/` | The generated patches: `0006`–`0026` for the kernel, plus the UEFI, DarwinBoot and Preboot diffs |
+| `local-changes/` | The generated patches: `0006`–`0027` for the kernel, plus the UEFI, DarwinBoot and Preboot diffs |
 | `build-records/` | One JSON per boot image: kernel arguments, hashes of the kernel, ADT and trust cache |
 | `owner/` | The owner-manifest (the private platform seed next to it is not committed) |
 
@@ -62,6 +62,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 | 0024 | `SwapWait` as 20H392 does it: [swap id, options, timeout ms], modes 0–2 wait, no-block answers Busy |
 | 0025 | `FBREC`: the last 8 swap records |
 | 0026 | Partial updates: each swap copies only the region it names (0x250, count at 0x260); swaps queue in order |
+| 0027 | Power-off (PSCI `SYSTEM_OFF` on halt), init held and Preboot released during shutdown, the empty-battery shutdown (`BATTEMPTY` test) |
 
 ## Not in the repository (and why)
 
@@ -93,4 +94,4 @@ Apple, iOS and XNU are trademarks of Apple Inc. This project is not affiliated w
 
 - Never write the modem, persist, EFS or other calibration partitions. Keep the backups off this PC as well.
 - Change one thing per flash; every image, its arguments and its log are recorded.
-- iOS now sees the battery (0022), but nothing shuts the phone down before the battery runs flat, a busy phone can drain even on a charger (500 mA input), and the thermal guard (0021) only lowers CPU clocks: watch it while it runs.
+- iOS sees the battery (0022) and the phone shuts down before it runs flat (0027), but a busy phone can drain even on a charger (500 mA input), and the thermal guard (0021) only lowers CPU clocks: watch it while it runs.

@@ -1304,6 +1304,39 @@ The status bar's battery is drawn red and empty: iOS has no power source. The On
 - **Phase 9 done (2026-12-08).**
   - **Left for later:** a low-battery shutdown (reads only), faster charging through the MP2650 (I2C 0x5c on SE5, a write, so ask first), and reacting to the cable at once instead of within 5 s.
 
+**Low-battery shutdown (owner: "Low-battery shutdown", 2026-12-08), compat patch 0027** (`tools/patch-kebab-battery-empty.py`):
+- **The fork had no power-off.** XNU's halt (iOS's "slide to power off", or `reboot_kernel(RB_HALT)`) ends in `PEHaltRestart(kPEHaltCPU)`. `KebabPlatformExpert::haltRestart` passed it to the stock path, which returns -1 here (no `PE_halt_restart`), and `halt_all_cpus()` then parked the CPUs with the board still powered.
+- **Power-off:** a halt outside a panic now calls PSCI `SYSTEM_OFF` (0x84000008, mandatory since PSCI 0.2). If that returns, the halt goes on as before, logged. `PSCI?` reports `SYSTEM_OFF`'s `PSCI_FEATURES` answer.
+- **The guard:** with no charger, a reading of 0 %, or a pack under 6,500 mV, three times in a row (15 s) calls `reboot_kernel(RB_HALT, "battery empty")`. That ends every program, syncs and unmounts, then powers off.
+  - 6,500 mV is OnePlus's `qcom,vbatt_power_off` (3,250 mV a cell, two cells), as the OnePlus 8 port does it. Failed readings never count.
+- **Test:** console `BATTEMPTY` arms test mode for this boot. Every reading without a charger counts as empty, so unplugging shuts the phone down about 15 s later.
+- **Run 36** (kernel 35, `kebab-p36off.img` a13d414d…): `PSCI?` reports version 1.1 and `SYSTEM_OFF` supported (`PSCI_FEATURES` 0); the negative control is OK.
+  - **"Slide to power off" panicked: "initproc exited -- exit reason namespace 2 subcode 0xa".**
+  - The steps: launchd's shutdown ran through to `reboot(2)` with flags 0x8, then "syncing disks... Killing all processes". `vfs_unmountall(nonsystem)` unmounted factorydata, Pearl, firmware, `/usr/lib`, `/private/var` (Data, cleanly), the App and OS cryptexes and Preboot. Then launchd exited on signal 10 (SIGBUS), and init's exit panicked before the halt.
+  - **The cause:** the fork's `/usr/lib` bindfs union (`kebab_cryptex_libraries_prepare`) and its OS cryptex mount carry launchd's code (dyld's extra libraries, the shared cache). Pass 1 unmounts them while launchd still runs.
+  - On an iPhone the cryptexes are grafts. Stock XNU suspends init only in the second `proc_shutdown()`.
+  - **Fix in 0027:** suspend init right after the first `proc_shutdown()`, before any unmount (`KEBAB SHUTDOWN:` line).
+- **Run 37** (kernel 36, `kebab-p37off.img` 4ef0427e…): **init stayed suspended, with no fault this time.**
+  - The shutdown then stalled after `unmount(1) /private/preboot`. About a minute later the fork's software watchdog panicked ("KEBAB WATCHDOG software deadline expired"; watchdogd was already gone).
+  - **The cause:** the SystemOS image on Preboot is opened once and keeps its iocount for the whole boot (`kebab_cryptex_media.c`, deliberately), as does 0020's AppOS image. A vnode with a permanent iocount can't be reclaimed, so Preboot's forced unmount waits forever. Run 36 had the same stall under its panic.
+  - **Fix in 0027:**
+    - `vfs_setmntsystem()` on Preboot before the first pass, so that pass leaves it alone.
+    - After that pass, with both cryptex volumes unmounted, both images are closed (ready flags cleared first; every read checks them).
+    - The second pass then unmounts Preboot.
+- **Run 38** (kernel 37, `kebab-p38off.img` 2d4dbf82…): **both tests pass.**
+  - **"Slide to power off", cable in:**
+    - The shutdown ran in order. Init was suspended; pass 1 unmounted Data and both cryptexes and skipped Preboot; both images were closed (0); pass 2 unmounted Preboot, /dev and /.
+    - Then "done", "CPU halted", `KEBAB POWER OFF: PSCI SYSTEM_OFF` (`PSCI_FEATURES` 0), and the port closed. The PMIC started the phone again 17 s later because of the cable, and it booted normally.
+  - **`BATTEMPTY`, then unplugged (owner, 17:27):** the phone switched itself off.
+    - After the owner switched it on, the boot was clean: System and Data mounted with identity PASS, and no replay or corruption messages.
+    - `serializeVariables failed` (NVRAM, no backend) at each halt is harmless.
+  - **The guard is on whenever `hios-battery` is set.** The test mode lasts one boot.
+- **Not covered:** charging while switched off. A cable plugged into a switched-off phone starts it, as the OnePlus 8 port also found. The boot chain then runs, and the phone comes back on.
+- **Earlier plan for verifying (done above):**
+  - iOS's "slide to power off" switches the phone off; with the cable in, the PMIC may start it again.
+  - `BATTEMPTY`, then unplugging, powers it off cleanly.
+  - The next boot mounts Data normally.
+
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
 Sources: our device tree (`work/wifi-research/kebab-live.dts`), the fork's `docs/BLUETOOTH-*-20261031.md` and kernel tree, and the OnePlus 8 port's `docs/subsystems/power.md` and `bluetooth.md` (fetched read-only; its `HKBattery.cpp`, `instantnoodle_battery.c`, `hk_bt.c` aren't in our checkout).
