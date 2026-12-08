@@ -1,0 +1,581 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -677,6 +677,7 @@
+ bsd/dev/kebab_wifi_net.c			standard
+ bsd/dev/kebab_task_report.c			standard
+ bsd/dev/kebab_app_cryptex.c			standard
++bsd/dev/kebab_appos_media.c			standard
+ bsd/dev/kebab_bt_uart.c			standard
+ bsd/dev/kebab_board.c			standard
+ 
+--- a/bsd/dev/kebab_app_cryptex.c
++++ b/bsd/dev/kebab_app_cryptex.c
+@@ -16,6 +16,11 @@
+  *   archive: "KAPPCX01", u32 entry count, u32 reserved, then per entry:
+  *            u8 kind (1 directory, 2 file), u8 0, u16 path length, u32 mode, u32 size, path, data
+  *
++ * kebab 0020 adds a second property, /chosen/hios-app-cryptex-image: Apple's unchanged App cryptex disk
++ * image (087-86715-047.dmg), "KAPPI001", u32 compressed length, u32 image length, SHA-256, zlib stream,
++ * written to /private/preboot/.hios-appos-v1.apfs (root:wheel, 0600) for kebab_appos_media.c to mount:
++ * the loose files do not satisfy the daemons' launch constraints (run 23).
++ *
+  * Directories come before what is in them. Nothing is overwritten: a file that is there already with
+  * the same bytes is counted and skipped; with other bytes it is a refusal. Everything is root:wheel
+  * on the Preboot mount and nowhere else. The caller (kebab_apfs_probe.c) flushes Preboot and the UFS
+@@ -244,6 +249,63 @@
+ 	return result == Z_STREAM_END && stream.total_out == length && stream.avail_in == 0 ? 0 : EINVAL;
+ }
+ 
++#define IMAGE_PATH      "/private/preboot/.hios-appos-v1.apfs"
++#define IMAGE_BYTES     10485760u
++
++/* kebab 0020: the App cryptex's disk image, if the ADT carries it. 0 also when it is not there. */
++static int
++app_image_stage(mount_t preboot, bool *staged)
++{
++	DTEntry entry;
++	const uint8_t *property = NULL;
++	unsigned int property_size = 0;
++	uint32_t compressed, length;
++	uint8_t digest[SHA256_DIGEST_LENGTH], *image = NULL;
++	SHA256_CTX sha;
++	vfs_context_t context = vfs_context_current();
++	int error;
++
++	*staged = false;
++	if (SecureDTLookupEntry(NULL, "/chosen", &entry) != kSuccess ||
++	    SecureDTGetProperty(entry, "hios-app-cryptex-image", (const void **)&property, &property_size) != kSuccess ||
++	    property == NULL) {
++		return 0;
++	}
++	if (property_size < 48 || memcmp(property, "KAPPI001", 8) != 0) {
++		return EINVAL;
++	}
++	memcpy(&compressed, property + 8, 4);
++	memcpy(&length, property + 12, 4);
++	if (compressed != property_size - 48 || length != IMAGE_BYTES || (vfs_flags(preboot) & MNT_RDONLY)) {
++		return EINVAL;
++	}
++	if ((image = kalloc_data(length, Z_WAITOK)) == NULL) {
++		return ENOMEM;
++	}
++	error = app_inflate(property + 48, compressed, image, length);
++	if (!error) {
++		SHA256_Init(&sha);
++		SHA256_Update(&sha, image, length);
++		SHA256_Final(digest, &sha);
++		if (memcmp(digest, property + 16, sizeof(digest)) != 0 || memcmp(image + 32, "NXSB", 4) != 0) {
++			error = EINVAL;
++		}
++	}
++	if (!error) {
++		error = app_file_same(IMAGE_PATH, image, length, preboot, context);
++		if (error == ENOENT) {
++			error = app_write(IMAGE_PATH, 0600, image, length, preboot, context);
++			*staged = !error;
++		}
++	}
++	printf("KEBAB APP CRYPTEX: the disk image (%u bytes, SHA-256 %02x%02x%02x%02x...) at %s: %s (%d)\n", length,
++	    property[16], property[17], property[18], property[19], IMAGE_PATH,
++	    error ? "FAILED" : *staged ? "written" : "there already", error);
++	kebab_app_cryptex_staged |= !error;
++	kfree_data(image, length);
++	return error;
++}
++
+ int kebab_app_cryptex_stage(mount_t preboot);
+ int
+ kebab_app_cryptex_stage(mount_t preboot)
+@@ -257,9 +319,12 @@
+ 	SHA256_CTX sha;
+ 	vfs_context_t context = vfs_context_current();
+ 	char *path = NULL;
+-	bool made;
+-	int error = 0;
++	bool made, image_staged;
++	int error = app_image_stage(preboot, &image_staged);
+ 
++	if (error) {
++		return error;
++	}
+ 	if (SecureDTLookupEntry(NULL, "/chosen", &entry) != kSuccess ||
+ 	    SecureDTGetProperty(entry, "hios-app-cryptex", (const void **)&property, &property_size) != kSuccess ||
+ 	    property == NULL) {
+@@ -345,7 +410,7 @@
+ 	}
+ 	printf("KEBAB APP CRYPTEX: %s (%d): directories %u made, %u there; files %u made (%llu bytes), %u there already\n",
+ 	    error ? "STOPPED" : "STAGED", error, dirs_made, dirs_there, files_made, bytes_made, files_there);
+-	kebab_app_cryptex_staged = !error;
++	kebab_app_cryptex_staged |= !error;
+ out:
+ 	if (archive != NULL) {
+ 		kfree_data(archive, length);
+--- /dev/null
++++ b/bsd/dev/kebab_appos_media.c
+@@ -0,0 +1,301 @@
++/*
++ * bsd/dev/kebab_appos_media.c -- kebab 0020: the App cryptex (Cryptex1,AppOS) mounted as the fork mounts SystemOS.
++ *
++ * Run 23 (2026-12-08): with the App cryptex's files staged loose under /private/preboot/Cryptexes/App
++ * (kebab 0019), AMFI refuses Safari's daemons: their launch constraint (category 1) wants them on the
++ * System volume or on an authorized authapfs volume. The fork's SystemOS is a plain read-only APFS mount
++ * of Apple's sealed cryptex image through KebabBlockStorageDevice, and WebKit's constrained XPC services
++ * run from it. So the App cryptex is mounted the same way:
++ *
++ *   /private/preboot/.hios-appos-v1.apfs  Apple's unchanged 087-86715-047.dmg (a raw, sealed APFS
++ *                                         container), staged by kebab 0020's maintenance boot: root:wheel,
++ *                                         0600, one link, 10,485,760 bytes, SHA-256 391f2df3... checked in
++ *                                         full at every boot before anything reads it
++ *   KebabBlockStorageDevice slot 1        read-only, worker-backed, "Verified AppOS"
++ *   /private/preboot/Cryptexes/App        the volume 9E10DDA7-... ("AppCryptex"), read-only, nosuid, nodev,
++ *                                         with the fork's own APFS mount payload, right after SystemOS
++ *
++ * Without the staged image nothing happens. A failure is logged and the boot goes on (Safari's daemons
++ * are then refused, as before): it is never fatal.
++ */
++#if defined(KEBAB)
++#include <pexpert/pexpert.h>
++#include <sys/param.h>
++#include <sys/errno.h>
++#include <sys/mount_internal.h>
++#include <sys/vnode_internal.h>
++#include <sys/fcntl.h>
++#include <sys/uio.h>
++#include <sys/ubc.h>
++#include <sys/proc_internal.h>
++#include <sys/sysproto.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <libkern/libkern.h>
++#include <libkern/crypto/sha2.h>
++
++#define APPOS_PATH              "/private/preboot/.hios-appos-v1.apfs"
++#define APPOS_BYTES             10485760ULL
++#define APPOS_VOLUME_UUID       "9E10DDA7-90D9-4677-844A-E984BB1CCD0A"
++#define APPOS_MOUNT_PATH        "/private/preboot/Cryptexes/App"
++#define APPOS_CHUNK             (1u << 20)
++
++static const uint8_t appos_sha256[32] = {
++	0x39, 0x1f, 0x2d, 0xf3, 0x22, 0xc3, 0x17, 0x2b, 0x02, 0x1b, 0x28, 0x74, 0xf6, 0xda, 0x5c, 0x3e,
++	0x78, 0xb7, 0x0b, 0x3d, 0xf8, 0xf5, 0x02, 0xe1, 0xa4, 0xaf, 0x2b, 0x1d, 0x71, 0x5c, 0x46, 0x08,
++};
++
++extern int kebab_appos_blockstorage_start(void);
++extern int kebab_appos_blockstorage_volume(dev_t *device, char *name, size_t capacity, const char *uuid);
++
++static vnode_t appos_file;
++static uint32_t appos_vid;
++static mount_t appos_backing, appos_system;
++static uint32_t appos_ready;
++static LCK_GRP_DECLARE(appos_group, "kebab_appos");
++static LCK_MTX_DECLARE(appos_lock, &appos_group);
++
++static bool
++appos_ro_apfs(mount_t mounted)
++{
++	return mounted && (vfs_flags(mounted) & MNT_RDONLY) && !strcmp(vfs_statfs(mounted)->f_fstypename, "apfs");
++}
++
++static dev_t
++appos_device(mount_t mounted)
++{
++	vnode_t device = vfs_devvp(mounted);
++	dev_t number = device ? vnode_specrdev(device) : NODEV;
++
++	if (device) {
++		vnode_put(device);
++	}
++	return number;
++}
++
++static int
++appos_open_verify(void)
++{
++	vfs_context_t context = vfs_context_current();
++	vnode_t anchor = NULLVP, file = NULLVP;
++	mount_t system, backing;
++	uint8_t *buffer = NULL, digest[32];
++	struct vnode_attr attributes;
++	SHA256_CTX hash;
++	int error;
++
++	if (rootvnode == NULLVP || !appos_ro_apfs(system = vnode_mount(rootvnode))) {
++		return EROFS;
++	}
++	error = vnode_lookup("/private/preboot", VNODE_LOOKUP_NOFOLLOW, &anchor, context);
++	if (error) {
++		return error;
++	}
++	backing = vnode_mount(anchor);
++	if (!vnode_isdir(anchor) || !appos_ro_apfs(backing) || backing == system) {
++		error = EINVAL;
++	}
++	if (!error) {
++		error = vnode_open(APPOS_PATH, O_NOFOLLOW | FREAD, 0, 0, &file, context);
++	}
++	if (!error) {
++		VATTR_INIT(&attributes);
++		VATTR_WANTED(&attributes, va_data_size);
++		VATTR_WANTED(&attributes, va_uid);
++		VATTR_WANTED(&attributes, va_gid);
++		VATTR_WANTED(&attributes, va_nlink);
++		VATTR_WANTED(&attributes, va_mode);
++		error = vnode_getattr(file, &attributes, context);
++		if (!error && (!vnode_isreg(file) || vnode_mount(file) != backing ||
++		    !VATTR_IS_SUPPORTED(&attributes, va_data_size) || !VATTR_IS_SUPPORTED(&attributes, va_uid) ||
++		    !VATTR_IS_SUPPORTED(&attributes, va_gid) || !VATTR_IS_SUPPORTED(&attributes, va_nlink) ||
++		    !VATTR_IS_SUPPORTED(&attributes, va_mode) || attributes.va_uid || attributes.va_gid ||
++		    attributes.va_nlink != 1 || (attributes.va_mode & 07777) != 0600 || attributes.va_data_size != APPOS_BYTES)) {
++			error = EINVAL;
++		}
++	}
++	if (!error && (buffer = kalloc_data(APPOS_CHUNK, Z_WAITOK)) == NULL) {
++		error = ENOMEM;
++	}
++	if (!error) {
++		SHA256_Init(&hash);
++		for (uint64_t offset = 0; !error && offset < APPOS_BYTES; offset += APPOS_CHUNK) {
++			int residual = 0;
++
++			error = vn_rdwr(UIO_READ, file, (caddr_t)buffer, (int)APPOS_CHUNK, (off_t)offset, UIO_SYSSPACE, IO_NOCACHE,
++			    vfs_context_ucred(context), &residual, NULL);
++			if (!error && residual) {
++				error = EIO;
++			}
++			if (!error && offset == 0 && (*(const uint32_t *)(const void *)(buffer + 32) != 0x4253584e ||
++			    *(const uint32_t *)(const void *)(buffer + 36) != 4096 ||
++			    *(const uint64_t *)(const void *)(buffer + 40) != APPOS_BYTES / 4096)) {
++				error = EINVAL;
++			}
++			if (!error) {
++				SHA256_Update(&hash, buffer, APPOS_CHUNK);
++			}
++		}
++		SHA256_Final(digest, &hash);
++		if (!error && memcmp(digest, appos_sha256, sizeof(digest)) != 0) {
++			error = EAUTH;
++		}
++	}
++	if (!error && (vnode_mount(file) != backing || vnode_mount(rootvnode) != system || !appos_ro_apfs(backing) ||
++	    ubc_getsize(file) != (off_t)APPOS_BYTES)) {
++		error = EINVAL;
++	}
++	if (!error) {
++		/* (the FREAD open and its iocount are kept for the boot's lifetime, as SystemOS's) */
++		appos_file = file;
++		appos_vid = vnode_vid(file);
++		appos_backing = backing;
++		appos_system = system;
++		file = NULLVP;
++		__atomic_store_n(&appos_ready, 1, __ATOMIC_RELEASE);
++	}
++	if (buffer) {
++		kfree_data(buffer, APPOS_CHUNK);
++	}
++	if (file != NULLVP) {
++		(void)vnode_close(file, FREAD, context);
++	}
++	vnode_put(anchor);
++	return error;
++}
++
++int kebab_appos_media_prepare(void);
++int
++kebab_appos_media_prepare(void)
++{
++	int error;
++
++	lck_mtx_lock(&appos_lock);
++	error = __atomic_load_n(&appos_ready, __ATOMIC_ACQUIRE) ? 0 : appos_open_verify();
++	lck_mtx_unlock(&appos_lock);
++	if (error != ENOENT) {
++		printf("KEBAB APPOS MEDIA: original AppOS full SHA/RO identity %s (%d)\n", error ? "FAIL" : "PASS", error);
++	}
++	return error;
++}
++
++uint64_t kebab_appos_media_bytes(void);
++uint64_t
++kebab_appos_media_bytes(void)
++{
++	return __atomic_load_n(&appos_ready, __ATOMIC_ACQUIRE) ? APPOS_BYTES : 0;
++}
++
++int kebab_appos_media_read(uint64_t offset, void *buffer, uint32_t length);
++int
++kebab_appos_media_read(uint64_t offset, void *buffer, uint32_t length)
++{
++	vfs_context_t context;
++	int error, residual = 0;
++
++	if (!buffer || !length || length > APPOS_CHUNK || offset > APPOS_BYTES || length > APPOS_BYTES - offset) {
++		return EINVAL;
++	}
++	if (!__atomic_load_n(&appos_ready, __ATOMIC_ACQUIRE)) {
++		return ENXIO;
++	}
++	error = vnode_getwithvid(appos_file, appos_vid);
++	if (error) {
++		return error;
++	}
++	if (rootvnode == NULLVP || vnode_mount(rootvnode) != appos_system || vnode_mount(appos_file) != appos_backing ||
++	    !appos_ro_apfs(appos_backing) || !appos_ro_apfs(appos_system) || ubc_getsize(appos_file) != (off_t)APPOS_BYTES) {
++		error = EROFS;
++	}
++	if (!error) {
++		context = vfs_context_current();
++		error = vn_rdwr(UIO_READ, appos_file, (caddr_t)buffer, (int)length, (off_t)offset, UIO_SYSSPACE, IO_NOCACHE,
++		    vfs_context_ucred(context), &residual, NULL);
++		if (!error && residual) {
++			error = EIO;
++		}
++	}
++	vnode_put(appos_file);
++	return error;
++}
++
++/* After SystemOS's mount, in the same init context with its scratch page: 0 unless something went wrong. */
++int kebab_appos_mount_prepare(proc_t process, user_addr_t scratch);
++int
++kebab_appos_mount_prepare(proc_t process, user_addr_t scratch)
++{
++	uint32_t enabled = 0;
++	dev_t selected = NODEV;
++	char name[32] = {0}, device_path[64] = {0};
++	vnode_t destination = NULLVP;
++	vfs_context_t context = vfs_context_current();
++	uint8_t payload[0x150] = {0};
++	user64_addr_t spec = scratch + 0x180;
++	uint16_t normal_mount = 1;
++	uint64_t readonly = MNT_RDONLY;
++	uint32_t anonymous_owner = UINT32_MAX;
++	int32_t result = 0;
++	int error;
++
++	PE_parse_boot_argn("kebab_cryptex_media", &enabled, sizeof(enabled));
++	if (enabled != 1 || !scratch || rootvnode == NULLVP) {
++		return 0;
++	}
++	error = kebab_appos_blockstorage_start();
++	if (error == ENOENT) {
++		printf("KEBAB APPOS: no staged App cryptex image (%s): not mounted\n", APPOS_PATH);
++		return 0;
++	}
++	if (!error) {
++		error = kebab_appos_blockstorage_volume(&selected, name, sizeof(name), APPOS_VOLUME_UUID);
++	}
++	if (!error && selected == NODEV) {
++		error = ENXIO;
++	}
++	if (!error) {
++		snprintf(device_path, sizeof(device_path), "/dev/%s", name);
++		error = vnode_lookup(APPOS_MOUNT_PATH, VNODE_LOOKUP_NOFOLLOW, &destination, context);
++	}
++	if (!error) {
++		if (!vnode_isdir(destination) || vnode_mount(destination) != appos_backing) {
++			error = EINVAL;
++		}
++		vnode_put(destination);
++		destination = NULLVP;
++	}
++	if (!error) {
++		/* the fork's payload for the unchanged 20H392 APFS mount syscall (kebab_cryptex_mount_prepare) */
++		struct mount_args request = { .type = scratch + 0x100, .path = scratch + 0x120,
++			                      .flags = MNT_RDONLY | MNT_NOSUID | MNT_NODEV, .data = scratch + 0x200 };
++
++		memcpy(payload, &spec, sizeof(spec));
++		memcpy(payload + 8, &readonly, sizeof(readonly));
++		memcpy(payload + 16, &normal_mount, sizeof(normal_mount));
++		memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
++		memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
++		if ((error = copyout("apfs", request.type, 5)) ||
++		    (error = copyout(APPOS_MOUNT_PATH, request.path, sizeof(APPOS_MOUNT_PATH))) ||
++		    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
++		    (error = copyout(payload, request.data, sizeof(payload)))) {
++			goto out;
++		}
++		error = mount(process, &request, &result);
++		printf("KEBAB APPOS: APFS mount uuid=%s dev=%s status=%d\n", APPOS_VOLUME_UUID, device_path, error);
++	}
++	if (!error) {
++		error = vnode_lookup(APPOS_MOUNT_PATH, VNODE_LOOKUP_NOFOLLOW, &destination, context);
++		if (!error) {
++			mount_t actual = vnode_mount(destination);
++
++			if (!appos_ro_apfs(actual) || actual == appos_backing || appos_device(actual) != selected ||
++			    vnode_mount(rootvnode) != appos_system) {
++				error = EAUTH;
++			}
++			vnode_put(destination);
++		}
++	}
++out:
++	printf("KEBAB APPOS: original AppOS mounted at %s read-only %s (%d)\n", APPOS_MOUNT_PATH, error ? "FAIL" : "PASS", error);
++	return error;
++}
++#endif /* KEBAB */
+--- a/bsd/kern/kebab_apfs_probe.c
++++ b/bsd/kern/kebab_apfs_probe.c
+@@ -20,6 +20,7 @@
+ extern int kebab_ufs_sync(void);
+ extern int kebab_app_cryptex_stage(mount_t);   /* kebab 0019 */
+ extern bool kebab_app_cryptex_staged;
++extern int kebab_appos_mount_prepare(proc_t, user_addr_t);   /* kebab 0020 */
+ extern int kebab_aks_fs_publish_test(void);
+ extern int kebab_aks_fv_publish_test(void);
+ extern int kebab_aks_services_start(void);
+@@ -282,6 +283,7 @@
+  if (!error && mode==11) panic("KEBAB FILE KEYS: cold encrypted proof verified; no Data mount/userland started");
+  if (!error && mode == 6 && kebab_app_cryptex_staged) panic("KEBAB APP CRYPTEX: staged on Preboot, durable; no userland started (kebab 0019)");
+  if (!error && !write_file) error = kebab_cryptex_mount_prepare(p, scratch);
++ if (!error && !write_file) (void)kebab_appos_mount_prepare(p, scratch);   /* kebab 0020: logged, never fatal */
+  if(error&&mode==17){kdf_live=false;kebab_file_keys_cancel();}
+  return error;
+ }
+--- a/iokit/Kernel/arm/KebabBlockStorageDevice.cpp
++++ b/iokit/Kernel/arm/KebabBlockStorageDevice.cpp
+@@ -66,6 +66,10 @@
+ #include <sys/cprotect.h>
+ #include "../../../bsd/dev/kebab_ufs.h"
+ #include "../../../bsd/dev/kebab_cryptex_media.h"
++/* kebab 0020: the App cryptex (bsd/dev/kebab_appos_media.c) */
++int kebab_appos_media_prepare(void);
++uint64_t kebab_appos_media_bytes(void);
++int kebab_appos_media_read(uint64_t offset, void *buffer, uint32_t length);
+ #include "../../../bsd/kern/kebab_file_keys.h"
+ }
+ 
+@@ -107,6 +111,7 @@
+ 		IOStorageCompletion completion;
+ 	};
+ 	bool fFileStorage, fFileStopping, fFileWorkerActive;
++	unsigned int fFileSlot;   /* kebab 0020: 0 SystemOS, 1 AppOS */
+ 	thread_t fFileThread;
+ 	unsigned int fFilePending, fFileHighWater;
+ 	UInt64 fFileAccepted, fFileCompleted, fFileFailed;
+@@ -153,12 +158,14 @@
+  * matching can call geometry/read methods, so never hold kebab_ufs_lock here. */
+ static KebabBlockStorageDevice *kebab_block_device;
+ static KebabBlockStorageDevice *kebab_cryptex_device;
++static KebabBlockStorageDevice *kebab_appos_device;   /* kebab 0020 */
+ static LCK_GRP_DECLARE(kebab_block_group, "kebab_block");
+ static LCK_MTX_DECLARE(kebab_block_publish_lock, &kebab_block_group);
+ 
+ static char kebabVendorString[] = "KEBAB";
+ static char kebabProductString[] = "UFS userdata";
+ static char kebabCryptexProductString[] = "Verified SystemOS";
++static char kebabAppOSProductString[] = "Verified AppOS";   /* kebab 0020 */
+ static char kebabRevisionString[] = "1";
+ static char kebabAdditionalString[] = "OnePlus 8T UFS LUN 0";
+ 
+@@ -199,10 +206,13 @@
+ 	fMediaStateReported = false;
+ 	OSBoolean *file = properties ? OSDynamicCast(OSBoolean, properties->getObject("KebabCryptex")) : NULL;
+ 	fFileStorage = file && file->isTrue();
++	OSNumber *slot = properties ? OSDynamicCast(OSNumber, properties->getObject("KebabCryptexSlot")) : NULL;
++	fFileSlot = fFileStorage && slot && slot->unsigned32BitValue() == 1 ? 1 : 0;   /* kebab 0020 */
+ 	fFileStopping = false; fFileWorkerActive = false; fFileThread = THREAD_NULL;
+ 	fFilePending = fFileHighWater = 0; fFileAccepted = fFileCompleted = fFileFailed = 0; fFileHead = fFileTail = NULL;
+ 	fBlockSize = fFileStorage ? 4096 : kebab_ufs_block_size();
+-	bytes = fFileStorage ? kebab_cryptex_media_bytes() : kebab_ufs_partition_bytes();
++	bytes = fFileStorage ? (fFileSlot == 1 ? kebab_appos_media_bytes() : kebab_cryptex_media_bytes()) :
++	    kebab_ufs_partition_bytes();
+ 	fWritable = !fFileStorage && kebab_ufs_writable();
+ 	if (fBlockSize == 0 || fBlockSize > KEBAB_BLOCK_CHUNK ||
+ 	    KEBAB_BLOCK_CHUNK % fBlockSize != 0 || bytes == 0 ||
+@@ -310,7 +320,7 @@
+ char *
+ KebabBlockStorageDevice::getProductString(void)
+ {
+-	return fFileStorage ? kebabCryptexProductString : kebabProductString;
++	return fFileStorage ? (fFileSlot == 1 ? kebabAppOSProductString : kebabCryptexProductString) : kebabProductString;
+ }
+ 
+ char *
+@@ -562,7 +572,9 @@
+ 		while (status == kIOReturnSuccess && done < request->length) {
+ 			UInt64 left = request->length - done;
+ 			UInt32 count = (UInt32)(left < KEBAB_BLOCK_CHUNK ? left : KEBAB_BLOCK_CHUNK);
+-			status = statusForError(kebab_cryptex_media_read(request->offset + done, self->fBounce, count));
++			status = statusForError(self->fFileSlot == 1 ?
++			    kebab_appos_media_read(request->offset + done, self->fBounce, count) :
++			    kebab_cryptex_media_read(request->offset + done, self->fBounce, count));
+ 			if (status != kIOReturnSuccess) break;
+ 			if (request->buffer->writeBytes(done, self->fBounce, count) != count) {
+ 				status = kIOReturnOverrun; break;
+@@ -772,6 +784,75 @@
+ 	iterator->release();
+ 	if (error) { *device = NODEV; name[0] = 0; }
+ 	return error;
++}
++
++/* kebab 0020: the App cryptex's disk, built as SystemOS's (slot 1). ENOENT: no staged image. */
++extern "C" int
++kebab_appos_blockstorage_start(void)
++{
++	int error = kebab_appos_media_prepare();
++	if (error) return error;
++	if (kebab_appos_device) return 0;
++	IOService *provider = IOService::getServiceRoot();
++	OSDictionary *properties = OSDictionary::withCapacity(2);
++	OSNumber *slot = OSNumber::withNumber(1ULL, 32);
++	KebabBlockStorageDevice *device = new KebabBlockStorageDevice;
++	if (!provider || !properties || !slot || !device) {
++		OSSafeReleaseNULL(properties); OSSafeReleaseNULL(slot); OSSafeReleaseNULL(device); return ENOMEM;
++	}
++	bool initialized = properties->setObject("KebabCryptex", kOSBooleanTrue) &&
++	    properties->setObject("KebabCryptexSlot", slot) && device->init(properties);
++	properties->release(); slot->release();
++	if (!initialized) { device->release(); return ENXIO; }
++	device->setName("kebab-appos0");
++	device->setProperty(kIOBlockStorageDeviceTypeKey, kIOBlockStorageDeviceTypeGeneric);
++	if (!device->attach(provider)) { device->release(); return ENXIO; }
++	if (!device->start(provider)) { device->detach(provider); device->release(); return ENXIO; }
++	kebab_appos_device = device;
++	device->registerService();
++	IOLog("KEBAB APPOS MEDIA: registered original AppOS read-only worker-backed media\n");
++	return 0;
++}
++
++/* kebab 0020: the one read-only IOMedia with that volume UUID below the App cryptex's disk. */
++extern "C" int
++kebab_appos_blockstorage_volume(dev_t *device, char *name, size_t capacity, const char *volume_uuid)
++{
++	if (!device || !name || !capacity || !volume_uuid || !kebab_appos_device) return EINVAL;
++	*device = NODEV; name[0] = 0;
++	if (kebab_appos_device->waitQuiet(10ULL * kSecondScale) != kIOReturnSuccess) return ETIMEDOUT;
++	IORegistryIterator *iterator = IORegistryIterator::iterateOver(kebab_appos_device,
++	    gIOServicePlane, kIORegistryIterateRecursively);
++	if (!iterator) return ENOMEM;
++	IORegistryEntry *entry;
++	unsigned int count = 0;
++	int error = ENOENT;
++	while ((entry = iterator->getNextObject()) != NULL) {
++		if (!entry->metaCast("IOMedia")) continue;
++		OSString *uuid = OSDynamicCast(OSString, entry->getProperty("UUID"));
++		if (!uuid || !uuid->isEqualTo(volume_uuid)) continue;
++		if (++count != 1) { error = EINVAL; break; }
++		OSString *bsd = OSDynamicCast(OSString, entry->getProperty(kIOBSDNameKey));
++		OSNumber *maj = OSDynamicCast(OSNumber, entry->getProperty(kIOBSDMajorKey));
++		OSNumber *min = OSDynamicCast(OSNumber, entry->getProperty(kIOBSDMinorKey));
++		OSBoolean *writable = OSDynamicCast(OSBoolean, entry->getProperty("Writable"));
++		if (!bsd || !maj || !min || !writable || writable->isTrue() ||
++		    maj->unsigned64BitValue() > 255 || min->unsigned64BitValue() > 0xffffff ||
++		    bsd->getLength() == 0 || bsd->getLength() >= capacity) { error = EINVAL; break; }
++		const char *text = bsd->getCStringNoCopy();
++		bool valid = true;
++		for (unsigned int i = 0; i < bsd->getLength(); i++) {
++			char c = text[i];
++			if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) valid = false;
++		}
++		if (!valid) { error = EINVAL; break; }
++		*device = makedev(maj->unsigned32BitValue(), min->unsigned32BitValue());
++		strlcpy(name, text, capacity); error = 0;
++	}
++	if (!iterator->isValid() || count != 1) error = error ? error : EINVAL;
++	iterator->release();
++	if (error) { *device = NODEV; name[0] = 0; }
++	return error;
+ }
+ 
+ /* Called only for ufsmedia_root=1, after the UFS geometry is available.
