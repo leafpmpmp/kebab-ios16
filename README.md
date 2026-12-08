@@ -12,7 +12,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 | Storage, Preboot, encrypted Data on the UFS userdata partition | Works |
 | Setup skipped offline, activation state, home screen | Works: the home screen, Settings and the built-in apps open |
 | Touch (Synaptics S3908), power and volume buttons | Works (volume-down needs a PMIC write that isn't enabled) |
-| Display | CPU-rendered (CoreAnimation `-cf`, no GPU); blur and vibrancy materials draw wrong; occasional bands of stale content until a redraw (open). The panel dims to 0 on display-off. |
+| Display | CPU-rendered (CoreAnimation `-cf`, no GPU); blur and vibrancy materials draw wrong, app-switcher snapshots are grey, and bands of stale content appear until a redraw: all from the CPU renderer (the panel matches iOS's buffers). The driver follows 20H392's `SwapWait` and partial updates (0024, 0026). The panel dims to 0 on display-off. |
 | CPU clocks and temperature | **Governor and thermal guard (0021, `/chosen/hios-cpufreq`).** Home-screen swipes went from a median of 8.9 to 14.4 presents/s, at up to about 71 °C |
 | Battery | **Level and charging state for iOS (0022, `/chosen/hios-battery`).** The status bar, Control Center and the charging bolt follow the gauge and the cable. Charging is the MP2650's own, at the 500 mA USB default; no low-battery shutdown yet |
 | CommCenter (no modem) | Disabled through launchd's disabled list, so Settings → About opens |
@@ -34,7 +34,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 |---|---|
 | `PLAN.md` | The route map and the full progress log, phase by phase |
 | `tools/` | Image tools (`kebab-adt.py`, `kebab-payload.py`, `kebab-bootimg.sh`, `kebab-trust-bundle.py`, `kebab-userdata.py`, …), console and capture (`kebab-console.py`, `kebab-capture.py`), offline-Setup helpers, the compat-patch generators (`patch-kebab-*.py`) and the C sources they add (`kebab_wifi_*.c`, `kebab_lx.c`), and the ath11k build (`kebab-mk-ath11k.sh`) |
-| `local-changes/` | The generated patches: `0006`–`0022` for the kernel, plus the UEFI, DarwinBoot and Preboot diffs |
+| `local-changes/` | The generated patches: `0006`–`0026` for the kernel, plus the UEFI, DarwinBoot and Preboot diffs |
 | `build-records/` | One JSON per boot image: kernel arguments, hashes of the kernel, ADT and trust cache |
 | `owner/` | The owner-manifest (the private platform seed next to it is not committed) |
 
@@ -58,6 +58,10 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 | 0020 | The App cryptex image staged and mounted read-only like SystemOS (a second `KebabBlockStorageDevice` slot) |
 | 0021 | CPU clocks: an EPSS governor (Linux `qcom-cpufreq-hw`'s register use) and a TSENS thermal guard (`CPU?`) |
 | 0022 | Battery: the two-cell fuel gauge over I2C by hand (GPIO48/49), the cable from the PM8150B (reads only), an `IOPMPowerSource` for iOS (`BATT?`) |
+| 0023 | Display checks: `FBCHECK` (panel against the last surface, the two buffers against each other, `SwapWait` counts) and `FBREPAINT` |
+| 0024 | `SwapWait` as 20H392 does it: [swap id, options, timeout ms], modes 0–2 wait, no-block answers Busy |
+| 0025 | `FBREC`: the last 8 swap records |
+| 0026 | Partial updates: each swap copies only the region it names (0x250, count at 0x260); swaps queue in order |
 
 ## Not in the repository (and why)
 

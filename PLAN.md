@@ -1155,6 +1155,85 @@ Risks: heat (hence the guard, and watching the phone); a firmware limit on the t
 - **Seen meanwhile (owner, 11:30, photo):** horizontal bands of old content appear "in some places sometimes", Safari included, and go away when the page redraws. (The vertical lines are the known panel fault.)
   - Likely mechanism, not yet proven: the driver queues a frame one deep and copies it at the next vsync, about 8 ms; it reports the displayed surface (selector 83) and completion only then. A frame read while iOS's strip-wise software renderer reuses that buffer, or partial updates applied against the wrong buffer, would leave strips from an older frame that last until a full redraw.
   - Next: log swaps, presents and selector 83 answers with surface ids and times, and catch a banded frame.
+- **Bands, 2026-12-08 afternoon (run 31, read-only):**
+  - **How frames reach the panel:**
+    - iOS double-buffers surfaces 2 and 3 (1125×2436 BGRA, layer 0 only, full-screen rectangles). Each present copies the whole surface, so a lasting band is either in iOS's surface or left by a copy that overlapped iOS drawing, with no later copy.
+    - Dropped swaps occur (for example 17 and 19 both on surface 2; 18 was replaced before the vsync).
+    - backboardd never registers for notifications (no selector 72 calls) and never asks for the displayed surface (selector 83). Its first `SwapWait` returned "not found" (0xe00002f0).
+  - **The capture tool** (`tools/kebab-capture.py`, source 2 = panel, source 3 = a surface by id) works but runs at about 10 KB/s, about 18 min a buffer, and opens one image at a time. That's too slow to catch the panel and the surface together.
+  - **Patch 0023** (`tools/patch-kebab-fb-check.py`) adds two console commands:
+    - `FBCHECK`: the last copied swap against the panel, row by row through present()'s mapping. It reports which rows differ, whether they equal the previous buffer, timings, and `SwapWait` outcome counts.
+    - `FBREPAINT`: `FBCHECK`, then the vsync timer copies the last swap again.
+  - **Interpretation:** differing rows that a repaint clears mean a copy-time problem. A band with no differing rows is in iOS's own surface.
+- **Also seen (owner, 2026-12-08 afternoon, photo):** in the app switcher every card except the current app is a solid grey. Those cards are snapshots that iOS renders offscreen, so this is a different failure from the bands.
+  - Not yet looked into. Candidates: snapshot rendering in the software render server, or a missing hardware scaler (`IOSurfaceAccelerator`) that SpringBoard uses for snapshots.
+  - The same photo shows more vertical lines than the 11:30 one.
+  - **Owner, later:** the vertical lines (10) are there all the time, including on the fastboot screen. A panel hardware fault, not ours.
+- **Band photos (owner, run 31):**
+  - **Lock screen pulled up:** a sharp boundary, lock screen above, home screen below. That fits a real mid-animation frame (the cover sheet sliding up, its buttons moved up with it).
+  - **App Library list:** dark horizontal bars across the material background.
+  - **App Library folder:** above it, dark blobs and a dark bar on the pink blur, with blocky, stair-step edges.
+  - **Reading:** stair-steps mean a low-resolution buffer scaled up. That is how iOS draws blur materials (a backdrop rendered small, blurred, scaled up). The driver copies at full resolution, so it can't make blocks; the blobs look like the home screen's icons and dock, downsampled but not blurred.
+  - **So most bands are likely iOS's software backdrop/blur path** (the GPU section above already notes that path skips blurs). `FBCHECK` should confirm it with no differing rows.
+  - **Run 32** (kernel 31 with 0023, `kebab-p32fb.img` 5d324840…), first `FBCHECK` after boot, at the home screen:
+    - iOS called `SwapWait` 609 times: 537 "not found", 56 already done, 16 timed out, 0 done after a wait. The last call's arguments were 0 / 2 / 0.
+    - **So iOS mostly waits on id 0, and our driver rejects it at once.** The fork's notes say its `[swap id, timeout ms, 0]` reading was a convention with no reverse-engineering evidence.
+    - The donor kernel's real driver has `swap_wait_gated` with "blocked for more than 5 seconds … Panicking" and "retried > 2 times, clearing swaps". So Apple's version queues swaps and blocks; ours keeps one waiting swap and drops it when a newer one comes first.
+  - **`FBCHECK` with a band on the panel (App Library):**
+    - **0 of 2,400 panel rows differ from surface 3**, the one last copied. The band is in what iOS drew, not in our copy.
+    - `SwapWait` by then: 263 already done, 25 timed out, 752 not found, 0 done after a wait. The last call was 0 / 0x80000003 / 0.
+  - **Apple's `swap_wait`, read from the donor kernelcache** (`IOMobileFramebufferLegacy`, unoptimised code):
+    - The functions: `swap_wait` at 0xfffffff005c130d8 and `swap_wait_gated` at 0xfffffff005c11160. Their log format is "swapId = %d, options = 0x%x, noBlock = 0x%x"; the state is `fDisplaySwapID`, `fPendingSwap` and `fSwapQueue`.
+    - **The arguments are [swap id, options, timeout ms];** options bit 31 means no-block.
+    - **The modes:**
+
+      | Mode | Waits until |
+      |---|---|
+      | 0 | the swap is neither displayed nor queued |
+      | 1 | the swap is no longer queued |
+      | 2 | nothing is pending or queued |
+      | 3 and 4 | (answered at once; with no-block, Busy while swaps are in flight) |
+
+    - **Return values:** nothing to wait for is success (the common exit). No-block where a wait is needed is `kIOReturnBusy`. The wait is `commandSleep` on the queue, re-checked after each wake, with a 5 s guard.
+    - **So iOS's usual (0, 2, 0) means "wait until everything I submitted is shown".** Our driver never waited, so iOS never paced its drawing on the display.
+  - **Patch 0024** (`tools/patch-kebab-fb-swapwait.py`) does it Apple's way. Shown = copied. While the panel is dark, a queued swap completes without a copy, so no wait stalls. `FBCHECK` gains outcome counts, the modes asked for, and how many swaps were replaced before their copy.
+  - **Run 33** (kernel 32 with 0024, `kebab-p33wait.img` 52cb828d…):
+    - **iOS now uses the wait differently:** at the home screen, modes 0/1/2/3 were called 47/4/2/2 times, mostly mode 0 with real swap ids (the last call 27 / 0x80000000 / 0). 3 calls waited, 50 had nothing to wait for, 2 were busy, 0 timed out.
+    - 1 swap was replaced before its copy. The panel equals the last copied surface.
+    - **Owner: still bands.** `FBCHECK`: the panel still equals the last copied surface. 7 waits, 268 nothing to wait for, 24 busy, 0 timed out. Modes 0/1/2/3 were called 286/4/6/3 times; 6 swaps were replaced before their copy.
+    - No `KEBAB FB PERF` line yet: that line needs 2 s of presents without a 0.5 s gap.
+  - **The next idea on the driver side: partial updates.**
+    - The donor's IOMFB has `iomfb_RuntimeProperty_enablePartialUpdate` and per-layer "active regions" (`getCurrentActiveRegions_gated`, "active region size violation").
+    - If a swap names a changed region and iOS keeps only that region of each alternating buffer current, a whole-surface copy shows two-frame-old strips, and they stay until redrawn. The real driver would send only that region to the panel.
+    - **Patch 0025:** `FBREC` dumps the last 8 queued 0x46c-byte swap records (their non-zero words), and `FBCHECK` also compares the two buffers row by row.
+  - **Run 34** (kernel 33 with 0025, `kebab-p34rec.img` 273ac6e3…): **the cause found.**
+    - **Swap records carry a changed region:** x, y, w, h at 0x250–0x25c and 1 at 0x260.
+      - At boot it is the whole screen (0,0 1125×2436).
+      - In the App Library with the search cursor blinking, it is 207,216 6×72: the cursor's fade frames, about every 35–50 ms.
+      - A swap with nothing there (0x260 = 0, for example swap 191 between the fades) changed no pixels.
+    - **The other fields:** timestamps at 0x000/0x008/0x018/0x020, 0x0a4 = 1, a second mask at 0x108, 0xff000000 at 0x10c (likely the background colour), and 0x1000000 at 0x464.
+    - **The two buffers** (surfaces 2 and 3) differ in rows 216–287 (the cursor) and in rows 396–397, a stale strip only one buffer has. The panel equals the last surface.
+    - **So iOS repaints only the changed region of the buffer it draws into,** and counts on the display sending only that region to the panel (a partial update). The fork's whole-surface copy shows each buffer's stale strips: the bands.
+  - **Patch 0026** (`tools/patch-kebab-fb-partial.py`):
+    - Each swap copies only its region (mapped like the layers); a swap with no region copies nothing; any other count copies everything.
+    - Swaps queue in order, 8 deep, instead of a newer one replacing the waiting one. The vsync timer copies all of them, oldest first.
+    - **Whole copies remain** at display on (the panel was blanked), after a queue overflow (for the newest swap), and for `FBREPAINT`.
+    - The queue's 16 records (18 KB) are allocated once, because the object must stay under 16 KB.
+    - `FBCHECK` counts copies by kind, queue depth and overflows. Panel rows that now differ from the last surface are stale strips the panel no longer shows.
+  - **Test:** Reduce Transparency (it swaps blur materials for solid colours). **Owner: it was already on in these photos.** So the App Library list and folder still draw a backdrop despite the setting. Zoomed in, the dark shapes are soft (blurred) with blocky steps, which still reads as a low-resolution backdrop, now with stale content in it.
+  - **Run 35** (kernel 34 with 0026, `kebab-p35part.img` fb8acbfb…):
+    - Since boot: 122 copies of a changed region, 1 whole copy, 5 swaps with no change. 5 swaps were queued behind another (2 deep at most); none was lost.
+    - **Owner: the bands are the same.** No new fault was seen either.
+  - **Conclusion (2026-12-08): the bands are drawn by iOS's software renderer, not by the display driver.**
+    - The panel equalled iOS's surface while a band showed (run 32).
+    - With only the changed regions copied (run 35), the bands still come, so iOS drew the stale content inside regions it declared changed. They also come while scrolling, not only after a whole copy.
+    - They sit in blurred-material backgrounds (the App Library list and folder; Reduce Transparency doesn't cover these), as do the wrong blurs. The grey app-switcher snapshots are offscreen renders by the same renderer.
+    - **That is CoreAnimation's CPU path** (`-cf`), which no iPhone ships with. A GPU-backed renderer (Metal) replaces it as a whole.
+  - **Kept, because they match 20H392's own driver:**
+    - 0024: `SwapWait` with Apple's arguments.
+    - 0026: partial updates, which also cut the copy to the changed region.
+    - 0023/0025: the console checks.
+  - **Not measured:** frame rate with 0024 and 0026.
 - **Still possible later for speed:** the 150 ms all-cores boost on touch (the OnePlus 8 port's), a DRAM bandwidth vote (`ddr_vote`), and scheduling the render threads onto the A77s.
 
 ## Phase 9: Battery level (owner: "Battery level first", 2026-12-08)
