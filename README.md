@@ -4,7 +4,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 
 **This repository is the work record, not a ready-made image.** Nothing here contains Apple files, phone backups or device identifiers. [`PLAN.md`](PLAN.md) is the full log, with every step, hash, boot and result.
 
-## Status (2026-12-07)
+## Status (2026-12-08)
 
 | Area | State |
 |---|---|
@@ -17,7 +17,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 | Wi-Fi, milestone 1: power and PCIe link | **Done.** QCA6390 `17cb:1101` on PCIe 0 at 5 GT/s |
 | Wi-Fi, milestone 2: SMMU, MSI, MHI, firmware, QRTR, QMI | **Done.** The chip runs its firmware and reports FW_INIT_DONE, with our own code |
 | Wi-Fi, milestone 3: Linux's ath11k driver on our kernel | **Done.** Unmodified ath11k runs on our kernel and scans: 53 access points on 2.4 and 5 GHz (run 16) |
-| Wi-Fi, milestone 4: iOS sees the network (en0, wifid, Settings) | Not started |
+| Wi-Fi, milestone 4: iOS sees the network (en0, wifid, Settings) | **Network part done.** Wi-Fi starts at boot, Settings lists networks and joins WPA3/WPA2, DHCP, auto-join after reboot, apps online (Maps, TV). Safari is parked: its App cryptex daemons need an Apple-authorized cryptex volume (launch constraints) |
 | GPU, audio, cellular, Bluetooth | Not started (see the GPU and iPadOS 17 notes in `PLAN.md`) |
 
 ## How the pieces fit
@@ -32,7 +32,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 |---|---|
 | `PLAN.md` | The route map and the full progress log, phase by phase |
 | `tools/` | Image tools (`kebab-adt.py`, `kebab-payload.py`, `kebab-bootimg.sh`, `kebab-trust-bundle.py`, `kebab-userdata.py`, …), console and capture (`kebab-console.py`, `kebab-capture.py`), offline-Setup helpers, the compat-patch generators (`patch-kebab-*.py`) and the C sources they add (`kebab_wifi_*.c`, `kebab_lx.c`), and the ath11k build (`kebab-mk-ath11k.sh`) |
-| `local-changes/` | The generated patches: `0006`–`0014` for the kernel, plus the UEFI, DarwinBoot and Preboot diffs |
+| `local-changes/` | The generated patches: `0006`–`0020` for the kernel, plus the UEFI, DarwinBoot and Preboot diffs |
 | `build-records/` | One JSON per boot image: kernel arguments, hashes of the kernel, ADT and trust cache |
 | `owner/` | The owner-manifest (the private platform seed next to it is not committed) |
 
@@ -48,6 +48,12 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 | 0012 | Wi-Fi M2: the radio's apps-SMMU context, stream 0x1c01 (`WIFISMMU?`, `WIFISMMUT`), plus aligned and page-by-page mapping |
 | 0013 | Wi-Fi M2: firmware boot without a driver: BHI, MHI, BHIe, mission mode, QRTR, QMI to FW_INIT_DONE (`WIFIBHI`, `WIFIFW`, `WIFIQRTR`, `WIFIQMI`) |
 | 0014 | Wi-Fi M3: the kernel side of Linux's ath11k: 38 `lx_os_*` calls, polled MSI dispatch, QRTR/QMI helpers (`WIFIATH`) |
+| 0015 | Wi-Fi M4: `en0`, the station boundary, Apple80211 in the kernel, the IORegistry stand-ins (the donor's `hk_net/hk_sta/hk_apple80211`, `HKWLAN`, `MiniIONetworkStack`), Wi-Fi at boot from `/chosen/hios-wifi-auto` (`WIFINET`) |
+| 0016 | Panel: a failed display-off brightness write still counts as dark, so display-on restores it |
+| 0017 | `en0`'s DNS/TCP trace switches from the ADT (`/chosen/hios-net-names`, `hios-net-trace`) |
+| 0018 | `WEBKIT?`: thread snapshots of Safari's processes |
+| 0019 | The App cryptex's files staged on Preboot in the fork's Preboot maintenance mode |
+| 0020 | The App cryptex image staged and mounted read-only like SystemOS (a second `KebabBlockStorageDevice` slot) |
 
 ## Not in the repository (and why)
 
@@ -62,7 +68,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 The QCA6390 has no driver in iOS. The route transplants the OnePlus 8 HackiOS port's stack ([Evsio0n/instantnoodle-xnu](https://github.com/Evsio0n/instantnoodle-xnu)), keeping stock iOS with real AMFI, Sandbox and encrypted Data:
 1. Our own kernel code brings up power, the PCIe link, the SMMU context and the MSI path (milestones 1–2, proven on runs 8–14).
 2. Linux's unmodified ath11k (7.0.14), built on FreeBSD 15.1's LinuxKPI headers and the port's `wifi/lx` runtime into one object (`tools/kebab-mk-ath11k.sh`), is linked into our kernel and runs on `kebab_lx.c` (milestone 3).
-3. Then iOS's side: `en0`, the Apple80211 ioctls and wifid (milestone 4).
+3. Then iOS's side (milestone 4, network part done): `en0` with the kernel's interface KPI, the Apple80211 requests answered in the kernel, and registry stand-ins so wifid and configd find the radio. wifid only loads when the device tree has a `wlan` entry (an empty `/chosen/wlan` node, `tools/kebab-adt-node.py`).
 
 Firmware comes from linux-firmware `ath11k/QCA6390/hw2.0` (`amss.bin`, `m3.bin`) and the phone's own board file from persist (`bdwlan.elf`), passed in through `/chosen` properties of the ADT.
 

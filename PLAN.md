@@ -960,11 +960,164 @@ Licences: ath11k BSD-3-Clause-Clear, `spectral_common.h` ISC, FreeBSD LinuxKPI B
   - The polled interrupts dispatched MHI vectors 4/2/25 times; no SMMU fault, no panic, UI unaffected.
   - **Next: milestone 4 (iOS sees the network).** `en0` through `lx_os_net_*` (the donor's `hk_net.c`), the station (`hk_sta.c`), the Apple80211 ioctls (`hk_apple80211.c`), the IORegistry stand-ins, and wifid under the real sandbox. Also: the mode-off timeout, real SPI interrupts instead of polling (milestone 5), and a boot that starts the driver without a console command.
 
+**Milestone 4 plan (2026-12-08): iOS sees the network, the donor's way.**
+
+How the donor's iOS side works (`docs/subsystems/wifi.md`, verified there on iOS 16.5 with AMFI and Sandbox stubbed):
+- **`hk_net.c` (390 lines):** `en0` made with the kernel's own interface KPI, the way `if_fake.c` makes `feth`: family Ethernet, subfamily Wi-Fi, legacy output model, no Skywalk nexus. Frames out are copied into a queue that one thread hands to `lx_transmit()`; frames in come from the runtime's ring polling through `lx_os_net_input()` into `ifnet_input()`. Link up/down is a `KEV_DL_LINK_ON/OFF` event (configd starts DHCP on it). Every interface ioctl it doesn't know goes to `hk_apple80211.c`.
+- **`hk_sta.c` (496):** the station boundary. One thread makes every call into the runtime's station (power, scan, join, leave), one at a time, while askers return at once. It keeps what scans heard for 120 s, as a driver's scan cache does.
+- **`hk_apple80211.c` (905):** `SIOCGA80211/SIOCSA80211` answered in the kernel: power, card capabilities, channels, scan request and results, ASSOCIATE (the passphrase as typed; the runtime does WPA2/SAE itself), state, SSID/BSSID/RSSI, plus the events wifid listens for (class 6, subclass 1). Layouts were read from 16.5's IO80211.framework and are checked with static asserts. It logs each request's type and length, never what it carries.
+- **`HKWLAN.cpp` (137) + `MiniIONetworkStack.cpp` (114):** an `IO80211Controller` under the platform with an `IONetworkInterface` child carrying `IO80211InterfaceRole = Infrastructure` and no user client. wifid's attempt to open one fails, and it falls back to the ioctl path. configd then makes a "Wi-Fi" service and runs DHCP itself. `IONetworkStack` exists only so configd's interface namer doesn't wait 5 minutes, with SpringBoard behind wifid. We have no IONetworkingFamily or IO80211Family in the prelink (9 roots), so the class names don't collide.
+- **The radio must be there at boot:** wifid looks for its device once, as it starts. The donor creates `en0` and the registry entries with the persist MAC before launchd, and brings the radio up beside the system's start. Until the station is there, scans get `EBUSY` and the framework retries.
+- The runtime's station mode is the option `wifi_station=1`: `lx_start()` registers the radio, attaches `en0` and offers the station, then returns with the driver up.
+
+Steps:
+1. **Kernel, compat patch 0015** (`tools/patch-kebab-wifi-net.py`):
+   - The five files from the donor, credited. Edits: the donor's logging calls become `printf` (our USB log keeps working under iOS), the driver name says QCA6390, and the virtio link goes away.
+   - `kebab_lx.c`: real `lx_os_net_*` (send queue + `wifi-send` thread, as the donor's `hk_lx.c`) and `lx_os_station*`. Options: `wifi_station=1` in place of `wifi_scan=1`. Block ack and wide channels stay off for now.
+   - `kebab_wifi_boot()`, called late in `bsdinit_task` (after the trust-cache load, before launchd): if `/chosen/hios-wifi-auto` is nonzero, it starts `IONetworkStack`, attaches `en0` + HKWLAN with the ADT MAC, then on a thread runs WIFIUP's bring-up and WIFIATH. Without the property, the boot is unchanged.
+   - Console command `WIFINET` (83): station state, scan cache size, `en0` counters and the Apple80211 request summary.
+2. **Run 17:** the ADT gains `hios-wifi-auto` = 1. Expected: `en0`, HKWLAN and IONetworkStack at boot, then the radio up and the station offered; wifid falls back to ioctls, asks power, capabilities and channels, and scans. **Done when Settings → Wi-Fi lists networks.**
+3. **Joining (the owner, on the phone):** the owner picks their own WPA2 network in Settings and types the passphrase. Nothing in the kernel logs it; only lengths are logged. Then DHCP, the Wi-Fi icon, and Safari. **Milestone 4 is done when Safari loads a page.**
+
+Risks:
+- **iOS 16.7.16 vs 16.5 layouts.** The request lengths are in the log; the scan request is refused on a size mismatch.
+- **The real Sandbox and AMFI** for wifid's ioctls and configd's opening of IONetworkStack (the donor had both stubbed).
+- **The bring-up now overlaps the system's start** (it always ran from the console with iOS up before). Fallback: the ADT without `hios-wifi-auto`.
+- **The data path is polled** (the runtime looks at the rings every 1 ms), and logging is still verbose.
+- Our `/private/var` persists, so joined networks should be remembered across boots. The donor couldn't test that.
+
+**Milestone 4 progress (2026-12-08 morning):**
+- **Step 1 DONE: compat patch `0015-kebab-wifi-net.patch`** (`tools/patch-kebab-wifi-net.py`, new `tools/kebab_wifi_net.c`).
+  - All seven new or changed files compiled first time.
+  - **Build 17:** `kernel.macho` `6834bdf4…`, `prelink.bin` `a55bcbb5…`, unmuted `9e81ed06…` (+65,536 B; the payload FAT has 568,832 B free).
+  - **ADT `kernel.macho-wifi-net.adt`** (`753bde6e…`): run 16's plus `/chosen/hios-wifi-auto` = 1.
+- **Run 17** (`kebab-p17net.img` `f9dcb1a9…`, `logs/p17net.log`, 08:19): **Wi-Fi at boot works.**
+  - `en0` and HKWLAN were made before launchd. WIFIUP and WIFIATH ran on the `wifi-boot` thread.
+  - **The station was offered 1,685 ms after `lx_start()`**, before launchd's disabled-list step, with the same 64 MB pool and no fault.
+  - configd opened the IONetworkStack stand-in. `WIFINET` showed `en0` made and the station powered and idle.
+  - **But wifid never ran (0 requests).** launchd's job for it has `_LimitLoadToDeviceTree = [wlan, marconi-wifi]`. launchd asks the kernel `io_device_tree_entry_exists_with_name` (MIG 2887; `IODTFindMatchingEntries` over the whole IODeviceTree plane), and our ADT has neither name. The donor had its own device tree. Read from the 20H392 rootfs (`087-86698-044.dmg`, mounted read-only on the Mac) and launchd's disassembly. Only wifid uses these names; CommCenter uses `baseband`.
+- **Run 18** (same kernel; ADT `kernel.macho-wifi-wlan.adt` `465c3ea0…` = run 17's + an empty `/chosen/wlan` node, made by the new `tools/kebab-adt-node.py`; `kebab-p18wlan.img` `9bb14859…`, `logs/p18wlan.log`, 08:26): **wifid runs and talks to our kernel.**
+  - A child of `/chosen` exists in the IODeviceTree plane but never becomes an IOService. So fairplayd's IOService lookup of `wlan` (kind 3 in its boot trace) still finds nothing, as before.
+  - wifid (pid 42) found HKWLAN and was refused a user client (`KEBAB MACF OPEN … HKWLAN … NotPermitted`). As the donor designed, it fell back to the ioctl path and stayed up.
+  - It asked for CARD_CAPABILITIES (13 B), POWER (24 B), HW_SUPPORTED_CHANNELS (4,824 B), CHANNELS_INFO (10,016 B), CURRENT_NETWORK (1,164 B), STATE and OP_MODE, all answered at 16.5's sizes. SSID, BSSID, CHANNEL, RSSI and AUTH_TYPE got ENXIO (not joined).
+  - Refused as in the donor: 96, 97, RSSI_BOUNDS, 383 (4,104 B), HOST_AP_MODE, COUNTRY_CODE, PHY_MODE, RATE, MCS, NOISE, INT_MIT, POWERSAVE, PROTMODE.
+  - configd made the same requests. No scan yet: wifid scans when the Wi-Fi list is looked at.
+  - **Next:** Settings → Wi-Fi on the phone (step 2's check), then the owner's own join (step 3).
+- **Owner, 08:45: "power button doesn't respond" (run 18). The cause is the panel, not Wi-Fi or input.**
+  - Every press reached the kernel (`KEBAB KEYS`) and iOS (`KEBAB HID` reports). backboardd switched the display on and off for them (`KEBAB FB POWER request=0/1`).
+  - **But the first display-off logged `KEBAB FB PANEL: display off, DCS51 399 -> 0 error 5`, and no panel line came after it.** Runs 16 and 17 had error 0 every time, and nothing else ran in the kernel at that moment.
+  - Error 5 is the DSI path's register check failing (the display clock at GCC+0xb00c, the MDSS GDSC/AHB, or the DSI controller's version word). The write goes out before the read-back, so the 0 most likely reached the panel.
+  - 0009 marked the panel dark only on success, and display-on restores only a panel marked dark. The failed write also cleared `kebab_brightness_ready`, so later display-offs and iOS's brightness requests were refused. Result: black until reboot. No process crashed (`PROC?`: SpringBoard 26, backboardd 57, wifid 42 since boot).
+  - Rebooted with the console's `REBOOT` (08:46). Wi-Fi came up again at boot the same way (station offered after 1,689 ms).
+  - **Fix: compat patch `0016-kebab-fb-panel-retry.patch`** (`tools/patch-kebab-fb-panel-retry.py`). Display-off marks the panel dark and keeps the level whatever the write returned, so the next display-on restores it (3 tries, as 0009). Built as kernel 19. Why the register check failed once is still open.
+- **Run 18 after the reboot, 08:47–08:56: SETTINGS LISTS NETWORKS AND THE PHONE JOINS THE OWNER'S NETWORK OVER WI-FI.**
+  - wifid scanned: 11, 25 and then all channels, at 16.5's 5,456-byte scan request. One scan of 25 channels kept 75 access points (30 at 2.4 GHz, 45 at 5 GHz, 27 on DFS channels). Settings listed them.
+  - **The owner picked their network and typed the passphrase.** wifid disassociated, then sent ASSOCIATE (592 B; a 10-byte name, auth 0x1/0x1000, the passphrase as typed, kind 10). The kernel logs only lengths.
+  - The runtime joined at 5,240 MHz (channel 48), −39 dBm, **WPA3 SAE** (hunting and pecking), CCMP, protected management frames.
+  - Association accepted (status 0); the 4-way handshake finished, with the keys given to the driver 113 ms after association. Then `net: the link … is up`, ASSOCIATE_RESULT 1 (success), and STATE 4 (run).
+  - wifid, configd and wifip2pd then read SSID, BSSID, channel, RSSI and auth type, all answered.
+  - **The owner's router lists the phone, and traffic flows.** By 08:56 `en0` had sent 105,024 frames (7.7 MB) and received 218,048 (321 MB), none dropped. The data path runs on the runtime's 1 ms ring polling.
+  - **But Safari and the App Store show no connection.** The App Store never loaded in the donor's port either (Apple ID and FairPlay: their K11). Safari did work there.
+  - Next: kernel 20 = 0015 + 0016 + **0017** (`tools/patch-kebab-net-trace.py`: hk_net's DNS/TCP trace switches from `/chosen/hios-net-names` and `hios-net-trace`, since the boot arguments are full). ADT `kernel.macho-wifi-trace.adt` (`3e25ffeb…`) = run 18's + `hios-net-names` = 1. It shows whether Safari tries the network at all, and the trace goes only to the gitignored log.
+  - Owner, after the join: Safari's progress bar stays at its first step, and Settings → Safari is an empty page. `WIFINET` at 09:00: joined at −35 dBm, 105,721 frames queued and all taken by the driver, 0 refused.
+- **Run 20** (`kernel.macho` `4fe29dd5…`, `prelink.bin` `741de221…`, unmuted `4216871c…`; `kebab-p20trace.img` `a0cb147a…`, `logs/p20trace.log`, 09:10):
+  - The panel fix's normal path works (display off/on twice, error 0). The trace is on (`net: tracing … DNS names and TCP connections`).
+  - **iOS rejoined the owner's network by itself after the reboot.** The network and its passphrase are remembered across boots on our persistent `/private/var`, which the donor couldn't test.
+  - This time it chose the 2.4 GHz side (channel 2, −34 dBm). SAE, association (station 3) and the handshake succeeded. **Then, right after our message 4, the access point disassociated us (reason 1).**
+  - The runtime logged it but finished the join anyway: keys given 34 ms after association, "joined", link up, ASSOCIATE_RESULT 1.
+  - The access point then sent deauthentications with reasons 6 and 7 (class 2/3 frames from a station it doesn't consider associated). Our PMF check asked by SA Query, got no answer, and declared the network lost (link down).
+  - After that the access point kept sending reason 7 about every 10 s (20 by 09:13). The firmware evidently still sends frames as an associated station: **the runtime's loss path doesn't take the firmware's association down.**
+  - Neither run used iOS's private Wi-Fi address (no `en0's address` line), so this isn't an address mismatch.
+  - Likely trigger (inference): the router still held run 18's association (the phone rebooted without leaving) and dropped the new one.
+  - Two runtime fixes to make (`wifi/lx/src/lx_80211.c`): a disassociation or deauthentication arriving during the join must fail the join, and losing the network must take the firmware's peer/vdev association down.
+  - 7 frames sent and 12 received on this boot. No DNS query or TCP connection was traced, because nothing could pass.
+  - Owner, 09:14: "Unable to join the network …" (iOS's generic advice after a failed join). **Turning Wi-Fi off and on rejoined properly.**
+  - The trace then showed normal life: 68 DNS questions and 27 TCP connections in a few minutes (time, update checks, location, captive check, store bag). iOS discovered encrypted DNS through `_dns.resolver.arpa` (DDR) and connected to public DoT/DoH servers, so later lookups are invisible to the trace.
+  - Every `connectx() - failed necp_set_socket_domain_attributes` line is the tracker-domain bookkeeping in `soconnectxlocked` (privacy report). It's logged and ignored; each of those connections proceeded.
+- **Safari, run 20 (owner tests):**
+  - `http://1.1.1.1` freezes Safari, yet the trace shows port 80, then 443, then a lookup of `one.one.one.one`: the redirect was received and followed.
+  - The router's own IP gives a white page after one connection to port 80 and four to 443.
+  - `http://captive.apple.com` (plain HTML) also freezes, after its lookup and a connection to 443.
+  - **So the network works for Safari, and the fault comes after the data arrives.**
+- **Run 21** (kernel 21 = + **0018** `0018-kebab-webkit-report.patch`, `tools/patch-kebab-task-report.py`, new `tools/kebab_task_report.c`: console `WEBKIT?` (84) snapshots every thread of `com.apple.WebKit.*`, MobileSafari and `com.apple.Safari.*` through the existing `kebab_task_threads_report`; `kernel.macho` `80a40386…`, `kebab-p21wk.img` `c9d52013…`, `logs/p21wk.log`).
+  - User frames were symbolized with a new shared-cache symbolizer (scratchpad `dsc_sym.py`: split cache, exports, function starts and the `.symbols` locals; our kernel maps the cache unslid). The OS cryptex (`087-86593-047.dmg`) is mounted read-only on the Mac for this.
+  - **Snapshot with Safari frozen (09:55):** 6 processes, every thread waiting, none spinning (MobileSafari's main thread had used 4.6 s of CPU since start).
+  - **MobileSafari's main thread** waits in `dispatch_sync` under `-[WBSHistoryItem lastVisit]` ← `-[WBSHistory itemVisitedAtURLString:…]` ← `-[History _webView:didNavigateWithNavigationData:]`: recording the visit.
+  - History's queue is held by `-[WBSHistoryServiceStore loadWithCompletionHandler:]`, which waits for the History service. Another thread waits behind it in `-[History visitedLinkStore]`.
+  - **WebContent's main thread** waits for a synchronous reply from the GPU process (`RemoteRenderingBackend::GetPixelBufferForImageBufferWithNewMemory`, from `PageColorSampler::sampleTop` in `Page::updateRendering`). The GPU process's stream thread is idle. Most likely a consequence: the UI process brokers WebContent's GPU connection, and its main thread is stuck (to be confirmed).
+  - **Root cause: Safari's History daemon doesn't exist on this install.** launchd: `Missing executable detected. Job: 'com.apple.Safari.History' Executable: '/System/Cryptexes/App/usr/libexec/com.apple.Safari.History'`, and the same for `webbookmarksd` and `SafariBookmarksSyncAgent`.
+  - iOS 16 ships Safari's daemons in the **App cryptex** (`Cryptex1,AppOS` = `087-86715-047.dmg`, 10 MB; trust cache `Firmware/087-86715-047.dmg.trustcache`, 767 B). We staged only SystemOS (Phase 3).
+  - Its contents: `usr/libexec/{com.apple.Safari.History, webbookmarksd, webpushd, safarifetcherd, webinspectord, passwordbreachd, AuthenticationServicesAgent}`, `SafariSupport.bundle` (SafariBookmarksSyncAgent), **`MobileSafariSettings.bundle`** (hence the empty Settings → Safari page), the Safari data migrators, usage, Siri and notification bundles. In all 884 files in 164 directories, 4.4 MB (2.1 MB gzip), no symlinks.
+  - On the sealed system volume, `/System/Cryptexes/App` is a symlink to `../../private/preboot/Cryptexes/App`, a directory on our writable Preboot, as `OS` is.
+
+**App cryptex plan (proposed 2026-12-08, not started):**
+1. **Trust cache:** add `Cryptex1,AppTrustCache` as a third module to `kernel.macho.trustcache` (`tools/kebab-trust-bundle.py`; check its digest against the BuildManifest as for the other two).
+2. **One staging boot:** an ADT without the Wi-Fi firmware and with `/chosen/hios-app-cryptex`, a compressed archive of the App cryptex's files (~2.1 MB; the FAT has room once the 3.6 MB `amss.bin` is out for that boot).
+3. **Kernel, compat patch 0019:** at boot, if the property is there, write the files under `/private/preboot/Cryptexes/App` with their modes. It is idempotent: it skips files already present with the same size and hash, and logs counts only.
+4. **Then the normal Wi-Fi image.** Expected: launchd starts `com.apple.Safari.History` on demand, Settings → Safari has its page, and Safari loads.
+- Also queued: the runtime fixes for a disassociation during the join, and for taking the firmware's association down when the network is lost (run 20).
+
+**App cryptex progress (2026-12-08, owner: "Yes, stage it"):**
+- **Trust cache:** `tools/kebab-trust-bundle.py --app` adds `Cryptex1,AppTrustCache` as module 2. The path and SHA-384 are read from the BuildManifest (`Firmware/087-86715-047.dmg.trustcache`), and the module rules are the same as before.
+  - `work/payload/kernel.macho-app.trustcache`: 68,512 B, `2d97b2a4…`; modules 2,760 + 61 + **30** entries at offsets 16 / 66,280 / 67,768. It passes the ValidTrustCaches port (up to 128 modules).
+  - Without `--app`, the tool still writes the current two-module bundle byte for byte.
+- **Archive:** `tools/kebab-app-cryptex.py` packs the read-only mounted `087-86715-047.dmg`.
+  - 163 directories and 884 regular files (15 of them mode 755), 7,936,372 B of content: the 4.4 MB `du` showed was APFS compression.
+  - Archive 8,041,623 B (`2e5be1e5…`) → zlib 1,996,309 B; property `work/hios-app-cryptex.bin` 1,996,357 B, `663a0ae1…`. Every parent precedes its entries (checked with a separate parser).
+- **Compat patch 0019** (`tools/patch-kebab-app-cryptex.py`, new `tools/kebab_app_cryptex.c`):
+  - In the fork's Preboot maintenance mode 6 (`kebab_apfs_probe=6 kebab_cryptex_dirs=1 ufsrw=1`: Preboot read-write, no Data, no userland; setup row 4 on 2026-12-06), after the mount directories are prepared, it stages `/chosen/hios-app-cryptex` under `/private/preboot/Cryptexes/App`.
+  - It checks the header, the zlib stream and the archive's SHA-256, plus each path (relative, no `.`/`..`/`//`). It creates directories with `namei`+`vn_create` on the Preboot mount only, and files with `O_CREAT|O_EXCL`, `IO_SYNC`, exact mode, root:wheel and fsync.
+  - It never overwrites: identical files are skipped, different ones refused.
+  - The probe's existing `VFS_SYNC` + UFS sync follow, then a deliberate panic `KEBAB APP CRYPTEX: staged on Preboot, durable; no userland started`. Normal mode-17 boots are untouched.
+- **Staging ADT:** `kernel.macho-app-stage.adt` (2,017,632 B, `221bccef…`) = `kernel.macho-activation-cc1.adt` + `hios-app-cryptex`. The Wi-Fi firmware is left out to make room in the FAT.
+- **Run 22a** (kernel 22 `f5b4a922…`, prelink `c95307e6…`; `kebab-p22stage.img` `ac3dd890…`; setup row 4's 237-byte arguments with a fresh `kebab_qsee_utc`; `logs/p22stage.log`, 10:04):
+  - The three-module trust cache was accepted (the boot reached the kernel), and Preboot mounted read-write (`readonly=0`). Proof PASS, mount directories PASS.
+  - **Then `Kernel instruction fetch abort at pc 0`, lr in `inflateInit_`.** This kernel's zlib is built with `NO_ZCFUNCS`, so `uncompress()` without allocators calls address 0. It happened before any file was written.
+  - `FASTBOOT` over the panic console worked as before.
+  - **Fix:** an explicit `z_stream` with kalloc-backed `zalloc`/`zfree` and `inflate(Z_FINISH)`, then a total length check. Built as kernel 23.
+- **Run 23a** (kernel 23 `82a6a5bc…`, prelink `09a8516d…`; `kebab-p23stage.img` `0da7ed1a…`, `logs/p23stage.log`, 10:15): **STAGED.**
+  - 1,047 entries, SHA-256 `2e5be1e5…` verified; 164 directories made, 884 files (7,936,372 B) made, 0 there before.
+  - `durable flush filesystem=0 UFS=0`, then the deliberate panic. `FASTBOOT` over the console worked.
+- **Run 23b** (`kebab-p23app.img` `7e1ea50a…` = kernel 23 + the Wi-Fi trace ADT + the three-module trust cache, normal arguments; `logs/p23app.log`, 10:17): a normal boot.
+  - **Owner: Safari still freezes. Maps search and the TV app work (apps do reach the network). Location isn't available.**
+  - launchd now finds the executables, but **AMFI refuses them: `Launch Constraint Violation (enforcing) … (Constraint not matched) launching … /private/preboot/Cryptexes/App/usr/libexec/com.apple.Safari.History`**. That's 157 refusals for `com.apple.Safari.History`, `webbookmarksd` and `SafariBookmarksSyncAgent`, each failing its own (self) constraint. Nothing outside the App cryptex was refused on runs 16, 21 or 23.
+  - **Trust-cache constraint categories (v2 entries, byte 22):**
+    - StaticTrustCache 0:170 1:431 2:1,406 3:109 4:428 5:215 18:1;
+    - SystemTrustCache 0:49 1:1 2:3 5:8 (`adattributiond` is 1; WebKit's WebContent/Networking/GPU XPC services are 5);
+    - **AppTrustCache 1:16 2:14**, with History, `webbookmarksd` and `SafariBookmarksSyncAgent` all 1 (arm64 and arm64e slices).
+  - AMFI's rule tables (DER, in the prelinked AMFI around 0x16c4dca) begin every non-zero category's self rule with `$or(on-authorized-authapfs-volume, on-system-volume)`, plus launch-type and validation-category terms.
+  - **WebKit's category-5 services run fine from the fork's OS cryptex mount**, a plain read-only APFS `mount()` of the sealed SystemOS volume, no graft, on `KebabBlockStorageDevice` over the Preboot file. So AMFI treats that mount as an authorized authapfs volume.
+  - **Loose files on Preboot are on neither kind of volume.** Changing the categories in our trust cache would bypass a code-signing check, which this project doesn't do (working rules).
+  - **The way through:** mount the App cryptex disk image itself, exactly as SystemOS is mounted. Stage the unchanged `087-86715-047.dmg` (10,485,760 B) as a Preboot file, add a second `KebabBlockStorageDevice` instance with its pinned size, SHA-256 and volume UUID, and mount it read-only at `/private/preboot/Cryptexes/App` (over the staged loose files, which then stay hidden).
+  - The fork's block device (`iokit/Kernel/arm/KebabBlockStorageDevice.cpp`, 927 lines) and `kebab_cryptex_media.c` are written for one pinned SystemOS instance, so this is a real change to its verified storage path.
+- **Compat patch 0020** (`tools/patch-kebab-appos-mount.py`; new `tools/kebab_appos_media.c`; `tools/kebab_app_cryptex.c` extended; owner: "Yes, mount it"):
+  - The maintenance boot also stages `/chosen/hios-app-cryptex-image`: Apple's unchanged `087-86715-047.dmg` (10,485,760 B, SHA-256 `391f2df3…`, equal to the IPSW member). It's a raw sealed APFS container with one volume, "AppCryptex" `9E10DDA7-90D9-4677-844A-E984BB1CCD0A`. It's written as `/private/preboot/.hios-appos-v1.apfs` (root:wheel, 0600). `tools/kebab-app-cryptex.py --image` makes the property (2,374,568 B).
+  - `KebabBlockStorageDevice` gains a file slot: `KebabCryptexSlot` 1 selects the AppOS media (bytes, reads, "Verified AppOS"); slot 0 is SystemOS, unchanged. It also gains `kebab_appos_blockstorage_start/volume`.
+  - `kebab_appos_media.c` checks the staged file in full (size, owner, mode, links, SHA-256, NXSB header) and mounts the volume read-only, nosuid, nodev at `/private/preboot/Cryptexes/App` with the fork's own APFS payload, right after SystemOS. It's never fatal.
+  - Kernel 24 `ec4c12e0…`, prelink `a8c7443e…`.
+- **Run 24a** (`kebab-p24stage.img` `7321bf04…`, ADT `kernel.macho-appos-stage.adt` `0ed78504…`, `logs/p24stage.log`, 10:43): the disk image was written (0), durable flush 0/0, deliberate panic.
+- **Run 24b** (`kebab-p24app.img` `3bdc1c18…`, `logs/p24app.log`, 10:45): **the App cryptex mounts.**
+  - `KEBAB APPOS MEDIA: original AppOS full SHA/RO identity PASS`; registered; `APFS mount uuid=9E10DDA7-… dev=/dev/disk5s1 status=0`; `original AppOS mounted at /private/preboot/Cryptexes/App read-only PASS`. The boot went on normally.
+  - **But AMFI still refuses the same three daemons: 110 `Launch Constraint Violation`s** (SafariBookmarksSyncAgent 50, `webbookmarksd` 51, History 9). Safari still freezes.
+  - Owner: Wi-Fi now sometimes reconnects at boot without being toggled.
+  - **Conclusion:** a plain read-only mount of Apple's sealed image is *not* an "authorized authapfs volume". That needs the volume's root hash authorized by the boot chain: a graft with the per-device Cryptex1 ticket (`Cryptex1,AppVolume` root hash), which this phone can't have. WebKit's category-5 services pass by another term: one rule block reads `$or(in-tc-with-constraint-category, is-sip-protected, on-authorized-authapfs-volume, on-system-volume)`, and being in the trust cache with a category satisfies that. Category 1 (Safari's launch daemons) has no such term.
+  - **The only remaining route is an exception to a code-signing check** (for example, these 30 App cryptex entries' constraint category in our own trust-cache bundle). Under this project's working rules that's the owner's decision, not a default.
+  - The App cryptex mount stays: it's the faithful layout, and harmless. The loose files staged by run 23a are hidden under it.
+- **Owner, 2026-12-08: "Park Safari".** Milestone 4's network part is done; Safari waits for a way to authorize the App cryptex.
+  - `tools/kebab_app_cryptex.c` is now in its 0020 state. `local-changes/0019-kebab-app-cryptex.patch` keeps the 0019 state as it was built.
+- **Still open from milestone 4:**
+  - The runtime's join/loss handling (run 20): a disassociation during the join should fail the join, and a lost network should take the firmware's association down.
+  - The mode-off timeout at driver stop.
+  - Location (no GPS driver, no Wi-Fi positioning).
+  - The 1 ms polled interrupts (milestone 5).
+- **Normal image without the DNS trace:** `kebab-p25wifi.img` (`dcce19fc…`) = kernel 24 + `kernel.macho-wifi-wlan.adt` (Wi-Fi, `/chosen/wlan`, no `hios-net-names`) + the three-module trust cache, normal arguments. It's the image to keep on the phone.
+
 **Milestones:**
 1. **Power and PCIe link.** Extend the VRM allow-list (S6A, S4A, S5A, S8C, L5C, L9A, L5A) and add ARC for `cx.lvl`; NORTH-tile TLMM writes for GPIO20/79/80/81 (keep BT_EN GPIO21 low, ≥100 ms between them); GDSC, clocks, BCR resets, PARF, the DTB's PHY sequence, LTSSM. Staged console commands. **Done when** config space reads `17cb:1101`. Never touch a PCIe0 register while its GDSC is off (NoC error → crash dump).
 2. **IOMMU, MSI, DMA, MHI.** **DONE 2026-12-07 (run 14: FW_INIT_DONE).** Our RAM is above 4 GiB and ath11k uses a 32-bit DMA mask for QCA6390, so the chip needs its own SMMU context (SID 0x1c01, stage-1 4K tables, IOVA below 4 GiB) without disturbing the display's CB5 or the UFS bypass domain. Contiguous DMA pool, MSI to GICD SETSPI (poll first, as the donor also does), MHI host, BHI/BHIe for `amss.bin`, mission mode. **Done when** QRTR/QMI reports the firmware ready.
 3. **ath11k.** **DONE 2026-12-07 (run 16: a scan heard 53 access points).** Build ath11k + LinuxKPI + `lx` into our kernel, audit for 4K-page assumptions, deliver firmware. **Done when** a scan prints networks on the console.
 4. **iOS.** en0, Apple80211 ioctls, IORegistry stand-ins, wifid under the real Sandbox/AMFI, MAC from persist. **Done when** Settings lists networks, joins WPA2, gets DHCP, and Safari loads a page.
+   **Network part DONE 2026-12-08 (runs 17–24).** Wi-Fi starts at boot. wifid runs under the real Sandbox/AMFI. Settings lists networks and joined the owner's WPA3 (SAE) network. DHCP, traffic (321 MB on run 18), auto-join after a reboot, and apps on the network (Maps search, TV). **Safari is parked (owner, 2026-12-08):** its History and bookmark daemons are in the App cryptex, whose launch constraint (category 1) needs a cryptex volume authorized by Apple's per-device ticket. The App cryptex is staged and mounted (0019, 0020), but AMFI still refuses them, and the only route left is an exception to that check, which the owner declined.
 5. **Robustness.** Keep system sleep off while Wi-Fi is up at first (the donor's firmware crashes on resume); then sleep, throughput, auto-join.
 
 ## Working rules from the projects
