@@ -2026,7 +2026,7 @@ Sources:
 4. **Faults and hangs.** Each ends the GPU for that boot. **Done (0058, run 83).**
    - Tests: an IB that reads an unmapped address, and an IB that waits forever.
    - Expected: detected and recorded, the GPU stopped cleanly, the rest of the phone unaffected.
-5. **The user client.** Decoder and tunnel tested on the host; registered, but nothing matches it until stage 3.
+5. **The user client.** Decoder and tunnel tested on the host; registered, but nothing matches it until stage 3. **Done (0059, run 84).**
 6. **The chain at boot without the console.** A kernel thread runs the stage 1 chain (ZAPAUTH still once), so the GPU is ready before backboardd starts. Needed before stage 3.
 7. **Recovery by CP restart,** asked for separately.
 
@@ -2174,6 +2174,7 @@ Sources:
   - Bank 1's FSR reads 0x400 with no fault (the FORMAT field). The fault mask (`KFContextFaultBits`) already ignores it.
 - **Still open:**
   - The kernel's pages are in every client table with the same unprivileged attributes. Privileged-only needs `CP_APRIV_CNTL` programming, which nothing does yet; needed before step 5.
+    - *Corrected at step 5:* GPUCP has written `CP_APRIV_CNTL` 0x6e (Linux's a650 value) since run 75. What was missing was clearing AP[1] on those leaves in the client tables; 0059 does that.
   - A round's `done_us` stops at the start of the status sample that saw the fence, so it reads 0–1 µs. The real time is under one sample.
 - Record: capture source 51 (KGT1, 2,496 B), `tools/kebab-gpuspace-read.py`; the capture protocol's last source is 51.
 - After GPUSPACE the GPU is quarantined for this boot; run 82 stays up without it.
@@ -2216,10 +2217,66 @@ Sources:
 - **Still open:**
   - RBBM's error interrupts (CP hardware error, opcode error, protect fault, hang detection) are still masked. Errors other than SMMU faults are found by the watchdog and recorded through the CP sample's status registers.
   - After a fault the RBBM mask stays set for the boot (the gate refuses the write; the SPI is what is off). Recovery (step 7) has to clear it.
-  - From step 3: privileged-only kernel pages (`CP_APRIV_CNTL`) before step 5.
+  - From step 3: privileged-only kernel pages (`CP_APRIV_CNTL`) before step 5. Done in step 5 (0059).
 - Record: capture source 52 (KGF1 for the engine, then KGE1, 1,904 B), `tools/kebab-gpufault-read.py`; the capture protocol's last source is 52.
 - After GPUFAULT or GPUHANG the GPU is quarantined for that boot. The phone is on run 83's second boot (after GPUHANG) without it.
 - **Next:** step 5, the user client (decoder and tunnel on the host, registered but matched by nothing until stage 3). `CP_APRIV_CNTL` for the kernel's pages comes first. Asked for before it runs.
+
+**Step 5 done (2026-12-09, run 84; owner: "Yes, start step 5", then "you get my permit to go on when things go as plan"): 0059, the user client and GPUCLIENT.**
+- **What it adds:**
+  - `kebab_gpu_abi.h`: houji's version 1 records (17 methods, plus SubmitBatch), with their sizes asserted.
+  - **The decoder** (`KebabGpuAbiDecoder.h`): every method direct or through the NTNL tunnel, exact sizes in and out, a handle table per connection (up to 4,096), queues, metadata, CPU-map tokens. On close, everything goes back to the core.
+  - **The A650 core** (`KebabNativeA650Client.h`), the only part that knows the GPU:
+    - a table and ASID per connection (ASIDs 16–19, 4 at most; the kernel keeps ASID 2), objects at the addresses the client chooses inside its window (0x01000000–0x80000000);
+    - each submission is a cache invalidate, the command buffers and a fence on the ring, through the engine's word submission. When the client changes, a switch comes first: drain, then under the engine's lock the full gate, TTBR0, read back, TLBIASID and TLBSYNC, then the full gate again;
+    - an object is freed only once the last fence that could use it has retired, and a closed space's table goes with its last object;
+    - each client table carries the kernel's ring and fence pages privileged-only (AP[1] clear) and the 8 SQE pages as the kernel maps them.
+  - **`AGXDeviceUserClient`** (`KebabGpuUserClient.h`), the name the stock sandbox admits: open type 0x4147, structures inline only, CPU maps returned write-combined by `clientMemoryForType()`. Its metaclass is registered from boot, but no service names it and nothing creates one until stage 3.
+- **What runs:** console GPUCLIENT, once per boot, after GPUFAST (GPUSPACE, GPUFAULT and GPUHANG must not have run), under the GPU owner's lock, on GPUFENCE's engine with the cheap gate, from where GPUFAST left the CP (ring word 215, fence 20,009). It is GPU-ending: once client work is on the ring, the CP is quarantined whatever the result (code 14).
+  - First the checks: the class registered, `CP_APRIV_CNTL` reading 0x6e, and the kernel's ring, SQE and fence leaves as expected.
+  - Three loopback connections go through the same decoder and core a user client would use.
+  - **C** lives a whole life: objects, mappings, a command buffer writing its own object, the wait, the frees, the close. Then its table and objects are gone and the kernel's table is back.
+  - **A and B** have objects at the same GPU addresses in their own tables, written in turn (each change of client a switch). A also uses SubmitBatch, an import of kernel pages (4 KiB of a 16 KiB page), metadata, a CPU-map token, queues, timestamps and status.
+  - Calls that the decoder or the core must refuse: none of them may reach the GPU.
+  - **The privilege test:** A's command buffer writes a marker, then a word of the fence page (0x90020100), then a second marker.
+- **Host tests** (`t59/host`, kept out of the repo like the others):
+  - The decoder against a fake core: 14 groups, 136 checks (sizes one byte short and long, the tunnel, the window's edges, overlaps, stale handles, the table full, close while a wait runs), under AddressSanitizer and UBSan.
+  - The core and GPUCLIENT with the real engine, on real threads. The model's CP sits behind bank 1 with an ASID-tagged TLB filled by walks and emptied only by TLBIASID, AP checks as `CP_APRIV_CNTL` 0x6e has them, and physical pages that are never reused, so a stale leaf, TLB entry or freed table is caught. 17 cases:
+    - the run with a faulted write dropped (terminate) and with the CP stopping;
+    - the refusals before GPUFAST or after GPUSPACE or GPUFAULT;
+    - the class missing, `CP_APRIV_CNTL` reading 0x6f, an SQE leaf or the ring leaf changed;
+    - the ring fetched unprivileged (the ring itself faults), no privilege check at all (the bad word lands; caught);
+    - an allocation or table chunk refused, a hang in A;
+    - three stresses, with 3–7 threads opening, mapping, submitting and closing (up to 600 spaces, 9,600 submissions, one with a slow CP so the ring fills).
+  - 8 copies in parallel passed. The first build had flagged the decoder writing Submit's reply through a cast pointer (alignment); fixed before the run.
+- **On the phone (run 84):** the chain matched run 83's second boot (ZAPAUTH once), then GPUCLIENT returned `result=0`, phase done, in 22.9 ms.
+  - The checks passed: the class registered, `CP_APRIV_CNTL` 0x6e, bank 1's SCTLR 0xc00027.
+  - The leaves: the ring page is unprivileged in the kernel's table and privileged-only in the clients' (only AP[1] differs); the fence page the same way; the 8 SQE pages are copied unchanged.
+  - 3 spaces (ASIDs 16, 17, 18), 5 switches, 10 TLB invalidations (2 polls each).
+  - 9 objects and an import; 39 pages mapped; 17 table pages.
+  - 6 submissions (fences 20,010 to 20,015), every word as expected: C's own; A's data, copy, batch and small object; B's word at A's GPU address (B never saw A's); the import's word, with the rest of the 16 KiB page untouched.
+  - 69 calls (65 tunnelled), 19 refused, all 76 logged results as expected. Nothing reached the GPU while refusing.
+  - **The privilege test:** the first marker was written; the fence page's word kept its old value; the second marker was not written.
+    - Bank 1: FSR 0x408 (a permission fault, long format), FAR 0x90020100, FSYNR0 0x70013 (level 3, a write, unprivileged), GFSR 0.
+    - The verdict was EFAULT, from the driver thread's gate at a delivery (not the watchdog).
+    - A's GetStatus reported 1 fault and B's 0. B's earlier fence still waited fine; B's new submission got `kIOReturnIOError` before the GPU.
+  - Retired 20,014 of 20,015. C's space was freed; A's and B's 2 spaces stay with the boot, since the lost GPU may still hold them.
+  - The SPI is off and the mask is left set (the gate refuses after a fault), as in 0058. The phone ran on normally: no panic, the record captured over USB.
+- **Facts learned:**
+  - `CP_APRIV_CNTL` 0x6e works as Linux relies on. The ring's own fetch, its fence writes (`CP_EVENT_WRITE`) and the RPTR write-back went through privileged-only leaves in every client table (5 fences landed). A command buffer's write is unprivileged and gets a permission fault.
+  - **A faulted write is not a faulted read.** After the read faults (runs 82, 83) nothing raised an interrupt, and only the watchdog noticed (500 ms). After this write fault a fence interrupt did come, so the verdict took milliseconds. Yet the command buffer's next write did not land.
+    - Most likely the CP left the command buffer at the fault and ran the ring's fence 20,015. Not proved: the gate refuses before the fence page is read.
+    - The model's "write dropped, buffer continues" variant is not what this A650 does.
+  - Clients sharing GPU addresses in their own tables and ASIDs, switched by the CPU between submissions, never see each other's objects. The same holds with frees deferred to the last fence and tables freed with the space.
+- **Still open:**
+  - Whether the ring runs on after a command buffer's faulted write. Record the CPU's own read of the fence page at the verdict, as 0058 did (for step 7).
+  - The user client's IOKit path (`externalMethod`, `clientMemoryForType`'s write-combined maps, `clientClose` and `clientDied`) runs only from userland at stage 3. The host tests cover the decoder and core under it.
+  - When the GPU is lost, live clients' objects and tables stay allocated for the boot. Recovery (step 7) has to free them.
+  - 4 client spaces at most (ASIDs 16–19).
+  - From step 4: RBBM's error interrupts are still masked.
+- Record: capture source 53 (KGF1 for the engine, then KGC1 with every call's result, 2,600 B), `tools/kebab-gpuclient-read.py`. The capture protocol's last source is 53.
+- After GPUCLIENT the GPU is quarantined for this boot; the phone is on run 84 without it.
+- **Next:** step 6, the chain at boot without the console (a kernel thread runs the stage 1 chain, ZAPAUTH still once). Asked for before it runs.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
