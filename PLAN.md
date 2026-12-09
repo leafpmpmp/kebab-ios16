@@ -2020,7 +2020,7 @@ Sources:
 
 **Steps.** Each is a patch, tested on the host, then a run; each GPU step is asked for.
 1. **Page tables that grow.** Map a fresh BO at a new address in bank 1's table, have the render's command words write into it, unmap it and invalidate. On the phone: GPU writes land in a BO mapped after GPUVM. **Done (0054, run 79).**
-2. **The lasting interrupt and fence path.** The driver thread, sleeping waits, and many submissions across the ring's wrap (for example 10,000), with latency and throughput numbers.
+2. **The lasting interrupt and fence path.** The driver thread, sleeping waits, and many submissions across the ring's wrap (for example 10,000), with latency and throughput numbers. **Done (0055, run 80).**
 3. **Per-client tables.** Two loopback clients with their own tables and ASIDs submit in turn. Neither can reach the other's BOs: a read of the other's address faults.
 4. **Faults and hangs.** Each ends the GPU for that boot.
    - Tests: an IB that reads an unmapped address, and an IB that waits forever.
@@ -2072,6 +2072,29 @@ Sources:
 - Record: capture source 48 (KGM1, 1,584 B), `tools/kebab-gpumap-read.py`; the capture protocol's last source is 48.
 - **Next:** step 2, the lasting interrupt and fence path; asked for before it runs.
 
+**Step 2 done (2026-12-09, run 80; owner: "Yes, start step 2", then "Yes, run the chain and GPUFENCE"): 0055, GPUFENCE.**
+- **What runs:** console GPUFENCE, once per boot after GPUMAP, under the GPU owner's lock for the whole run, on the CP GPUMAP left (ring word 503, fence 9).
+  - RBBM_INT_0_MASK opens CP_CACHE_FLUSH_TS for the run (the latch cleared first) and INTID 332 is enabled. GPUIRQ's claim and handler are reused: claims are permanent, and the handler only disables the SPI, keeps the time and wakes a waiter.
+  - A kernel driver thread (`kernel_thread_start`) sleeps on the handler's event. Per delivery, under one IOLock and one gate pass: read the status, clear CP_CACHE_FLUSH_TS, then read the fence page, retire, enable the SPI again and wake the submitter. With work in flight and nothing retired for 100 ms it reports a lost interrupt (the fence moved) or a hang (it didn't).
+  - The console thread submits 10,000 seven-word fences on the 1,024-word ring (68 wraps; packets straddle the end as Linux's do): 2,000 one at a time, each followed by a sleep until it retires, then 8,000 with up to 128 in flight. A full status sample comes after the first part and every 1,024 fences.
+  - At the end the thread stops, the mask goes back to 0, the latch is cleared and the SPI disabled.
+  - **Why one lock for both threads:** the CP gate's backing check takes a guard that refuses a second caller, so two threads may never be in the gate at once.
+- **Host model** (`t55/host`): real threads (a GPU thread with a level-triggered line, the XNU wait calls on a condition variable, a gate that flags two callers). 12 cases: lost interrupts, a CP hang, a fence going backwards and one running ahead, the gate refusing mid-run, a GPU fault in a sample, a missing driver thread, a slow-falling line, and refusals before anything is touched. It passes repeatedly, four copies in parallel, and under ThreadSanitizer with no races in the new code.
+- **On the phone (run 80):** the chain matched run 79, then GPUFENCE returned `result=0 phase=done`.
+  - All 10,009 fences retired in order; the ring ended at word 871 after 68 wraps; up to 128 in flight.
+  - 2,063 deliveries (2,000 for the one-at-a-time part, 63 for the other 8,000), none empty, no stray ones, no fault in 9 samples.
+  - The mask is 0, the SPI disabled, and the GIC line quiet afterwards. 1.2 s in all.
+- **Numbers (averages; min–max):**
+  - WPTR store to the handler: 4.4 µs (2.9–16.1). To the driver thread running: 15.9 µs (11.1–36.7). To the submitter running again: 138 µs (125–192).
+  - One pass of the CP gate: **91.8 µs** (80.5–138). A submission: 90.3 µs. A service: 108.7 µs.
+  - One at a time: 246 µs per fence. With 128 in flight: 11,213 fences/s.
+- **Facts learned:**
+  - Packets that straddle the ring's end work, and so do 68 wraps.
+  - Clearing the status before reading the fence page loses nothing; after a clear the line had always fallen by the time the SPI was enabled again (no empty deliveries).
+  - The interrupt path itself is fast. **The CP gate dominates everything:** about 92 µs per pass, so submissions and services are gate-bound and throughput stops near 11,000 fences/s.
+- **What this means for the design:** the device core needs a cheap check for the hot path. The full gate (owner tokens, backing pins, the VM's live check, clock gates, power) runs when the core takes the GPU and when something fails; per access, only what can change underneath (power and the fault registers).
+- Record: capture source 49 (KGF1, 1,344 B), `tools/kebab-gpufence-read.py`; the capture protocol's last source is 49.
+- After GPUFENCE the CP is idle at ring word 871, fence 10,009; the interrupt is masked and the SPI disabled.
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
 Sources: our device tree (`work/wifi-research/kebab-live.dts`), the fork's `docs/BLUETOOTH-*-20261031.md` and kernel tree, and the OnePlus 8 port's `docs/subsystems/power.md` and `bluetooth.md` (fetched read-only; its `HKBattery.cpp`, `instantnoodle_battery.c`, `hk_bt.c` aren't in our checkout).
