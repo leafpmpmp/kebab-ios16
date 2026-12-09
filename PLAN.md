@@ -1800,7 +1800,7 @@ The status bar's battery is drawn red and empty: iOS has no power source. The On
 2. **DONE (0050, run 73). GPUPOWER's gate for our boot** (no hardware): first a read-only report of TCS1 (register reads only), then a gate that proves TCS1 idle and accounts for our Wi-Fi and touch votes instead of one fixed snapshot. Check whether a refused gate quarantines the shared lock.
 3. **DONE (0052, run 75). The ZAP buffers without the loader** (no hardware): replace only the LOWDMA producer (its DarwinBoot claim, KEBMMAP1, policy, binding constant and owner-manifest checks) with the fixed region above; keep LOWDMANC, LOWDMARW (the RAM pattern test), ZAPSTAGE and ZAPAUTH and their bounds, alignment and ownership checks; re-pin ZAPSTAGE's metadata hash to this phone's `.mdt`.
 4. **DONE (0051, run 74; owner: "Yes, run them"). On the phone: GPUPOWER → GMUINIT.** Rails, GDSC, clocks, the GMU's firmware and the HFI handshake: the first new kind of hardware write. Stopped there.
-5. **Ask: GPUVM → GPUOOB → GPUCP** on a fresh boot (the first command, without the ZAP).
+5. **DONE (run 75, fresh boot; owner: "Yes, run step 5"). GPUVM → GPUOOB → GPUCP** on a fresh boot (the first command, without the ZAP).
 6. **Ask: PASQUERY, then ZAPAUTH (once per boot) → ZAPEXIT → GPURENDER.** The first TrustZone calls for the GPU.
 
 **Steps 1 and 2 done (2026-12-09, run 73):**
@@ -1836,6 +1836,19 @@ The status bar's battery is drawn red and empty: iOS has no power source. The On
 - **ZAPSTAGE (capture source 44):** result 0, phase 4, flags 0x3f, guard 0. It took the ADT's 6,860 B metadata and 1,676 B load, both matching the pins, and copied and verified 1,064,960 bytes in 221 ms. Hashed on the PC: the staged metadata is exactly this phone's `.mdt` zero-padded to 16 KiB, and the staged image exactly `.b02` zero-padded to 1 MiB. These are the values ZAPAUTH's preflight requires (flags 63, phase 4, 1,064,960 copied and verified, two barriers).
 - **Afterwards:** watchdog beats, Wi-Fi interrupts and the console continue; no panic. Records in `captures/zap-p75/` (gitignored).
 - **Next, each asked for:** step 5 (GPUVM → GPUOOB → GPUCP, the first GPU command without the ZAP, on a fresh boot), then step 6 (PASQUERY, then ZAPAUTH once per boot → ZAPEXIT → GPURENDER), which runs GPUVM/GPUOOB/GPUCP itself and needs the GMU chain and these buffers on the same boot.
+
+**Step 5 done (2026-12-09, run 75, fresh boot, `logs/p75cp.log`):** the GPU ran its first commands.
+- **GPUPOWER → GMUINIT again:** all twelve returned 0 on the fresh boot with no change, so run 74 was not a one-off.
+- **GPUVM:** result 0, phase 2 (ATTACHED): the GPU's SMMU context and address space published.
+- **GPUOOB:** result 0: the GMU's GPU-active vote held.
+- **GPUCP (capture source 37):** result 0, phase 6 (EXECUTED), not quarantined, 65 ms:
+  - SQE 31,964 B, version 0x112, verified and copied (linux-firmware's).
+  - SQE started; CP_ME_INIT completed with fence 1 and read pointer 16.
+  - The second submission completed with fence 2 and read pointer 27.
+  - The indirect buffer's GPU write replaced the sentinel 0x13579bdf with the marker 0xa6500c0d (GPU DMA observed).
+  - IRQ mask unchanged at 0; RBBM_CLOCK_CNTL 0x8aa8aa82 as programmed; 148 writes, 64 reads.
+- **Afterwards:** a watchdog beat after GPUCP, Wi-Fi interrupts continue, no panic.
+- **Next, asked for separately: step 6** on a fresh boot: the GMU chain, the ZAP buffers (LOWDMA → LOWDMANC → LOWDMARW → ZAPSTAGE), PASQUERY (an INFO-only TrustZone query), then ZAPAUTH once (PAS INIT / MEM_SETUP / AUTH for PAS id 13; it runs GPUVM/GPUOOB/GPUCP itself), ZAPEXIT (CP_SET_SECURE_MODE 0) and GPURENDER.
 
 - **Then:** the GPU interrupt (INTID 332 through a second `kebab_spi_claim`; Wi-Fi uses one of four) and stage 2.
 
