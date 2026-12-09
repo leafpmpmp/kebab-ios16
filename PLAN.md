@@ -1829,6 +1829,14 @@ The status bar's battery is drawn red and empty: iOS has no power source. The On
 - **Run 75:** kernel `c8e2fe3b…` (0049–0052), prelink `3d08ff05…`, unmuted `282ee86c…`, `kebab-p75zap.img` `c6bf268b…`, `logs/p75zap.log`. Wi-Fi associated 74 s after `fastboot reboot`, no panic. Source 20 reads `FIXED_RETAINED`, flags 0x419, state DONE, raw 0x99000000 (0x204000 B), image 0x99000000, metadata 0x99100000, no loader records or banks. No command touched the region.
 - **Next, asked for separately:** LOWDMANC maps the region Normal-NC, which the CPU may read speculatively (the first hardware touch), and LOWDMARW writes and reads back a pattern and zeros over all 260 pages. Then ZAPSTAGE copies the ZAP there (CPU only). Step 5 (GPUVM → GPUOOB → GPUCP) is a separate ask.
 
+**The ZAP buffers on the phone (2026-12-09, run 75; owner: "Yes, run them"):** LOWDMA → LOWDMANC → LOWDMARW → ZAPSTAGE, one command at a time, each once.
+- **LOWDMA:** result 17 (`FIXED_RETAINED`), flags 0x419: software only, it publishes the boot capture's receipt.
+- **LOWDMANC:** result 0, flags 0xf, 260 pages. Both buffers are mapped Normal non-cacheable (PAR attribute 0x44) at exactly 0x99000000 and 0x99100000, page by page.
+- **LOWDMARW (capture source 42):** result 0, phase 8, flags 0x7f, guard 0. All 266,240 words of both buffers were written with the pattern and read back, then zeroed and read back, with no mismatch, in 178 ms. The region is plain RAM the CPU can use.
+- **ZAPSTAGE (capture source 44):** result 0, phase 4, flags 0x3f, guard 0. It took the ADT's 6,860 B metadata and 1,676 B load, both matching the pins, and copied and verified 1,064,960 bytes in 221 ms. Hashed on the PC: the staged metadata is exactly this phone's `.mdt` zero-padded to 16 KiB, and the staged image exactly `.b02` zero-padded to 1 MiB. These are the values ZAPAUTH's preflight requires (flags 63, phase 4, 1,064,960 copied and verified, two barriers).
+- **Afterwards:** watchdog beats, Wi-Fi interrupts and the console continue; no panic. Records in `captures/zap-p75/` (gitignored).
+- **Next, each asked for:** step 5 (GPUVM → GPUOOB → GPUCP, the first GPU command without the ZAP, on a fresh boot), then step 6 (PASQUERY, then ZAPAUTH once per boot → ZAPEXIT → GPURENDER), which runs GPUVM/GPUOOB/GPUCP itself and needs the GMU chain and these buffers on the same boot.
+
 - **Then:** the GPU interrupt (INTID 332 through a second `kebab_spi_claim`; Wi-Fi uses one of four) and stage 2.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
