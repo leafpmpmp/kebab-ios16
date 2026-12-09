@@ -1,0 +1,142 @@
+--- a/iokit/Kernel/arm/KebabGpuFirstAttachNative.cpp
++++ b/iokit/Kernel/arm/KebabGpuFirstAttachNative.cpp
+@@ -147,7 +147,7 @@
+  klnc_observation={};klnc_observation.magic=KEBAB_LOW_DMA_NC_MAGIC;klnc_observation.schema=1;
+  klnc_observation.bytes=sizeof(klnc_observation);klnc_observation.state=2;klnc_observation.result=1;
+  kebab_low_dma_observation parent={};uint64_t cookie=0;int error;
+- if(kebab_low_dma_snapshot(&parent,sizeof parent) || parent.state!=KLDC_DONE || parent.result!=KLDC_MEASURED_RETAINED || parent.flags!=831 ||
++ if(kebab_low_dma_snapshot(&parent,sizeof parent) || !KEBAB_LOW_DMA_FIXED_RECEIPT(parent) || /* kebab 0052 */
+     !parent.raw || (parent.raw&4095) || parent.raw_bytes!=0x204000 || parent.raw>0x100000000ULL-parent.raw_bytes ||
+     parent.image_bytes!=0x100000 || parent.metadata_bytes!=0x4000 || (parent.image&0xfffff) || (parent.metadata&0x3fff) ||
+     parent.image<parent.raw || parent.image>parent.raw+parent.raw_bytes-parent.image_bytes ||
+@@ -394,7 +394,7 @@
+  out->gmu_generation=kf_native.backing.generation;out->gpu_generation=kvg_native.bo.generation;out->cp_generation=kcp_native.owner.generation;
+  if(out->epoch!=1 || !out->gmu_generation || !out->gpu_generation || !out->cp_generation){e=10;goto done;}
+  if(kebab_low_dma_snapshot(&low,sizeof(low)) || low.magic!=KEBAB_LOW_DMA_MAGIC || low.schema!=1 || low.bytes!=sizeof(low) ||
+-  low.state!=KLDC_DONE || low.result!=KLDC_MEASURED_RETAINED || low.flags!=831){e=11;goto done;}
++  !KEBAB_LOW_DMA_FIXED_RECEIPT(low)){e=11;goto done;} /* kebab 0052 */
+  out->flags|=2;
+  if(kebab_low_dma_nc_snapshot(&nc,sizeof(nc)) || nc.magic!=KEBAB_LOW_DMA_NC_MAGIC || nc.schema!=1 || nc.bytes!=sizeof(nc) ||
+   nc.state!=2 || nc.result || nc.flags!=15 || nc.checked_pages!=260 ||
+--- a/iokit/Kernel/arm/KebabNativeA650ZapAuth.h
++++ b/iokit/Kernel/arm/KebabNativeA650ZapAuth.h
+@@ -171,7 +171,7 @@
+   stage.verified_bytes!=1064960 || stage.barriers!=2 || stage.input_metadata_bytes!=6860 ||
+   stage.load_bytes!=1676 || stage.logical_bytes!=4096 || stage.allocation_bytes!=0x100000 || !kzs_input ||
+   kebab_low_dma_snapshot(&low,sizeof low) || low.magic!=KEBAB_LOW_DMA_MAGIC || low.schema!=1 ||
+-  low.bytes!=sizeof low || low.state!=KLDC_DONE || low.result!=KLDC_MEASURED_RETAINED || low.flags!=831 ||
++  low.bytes!=sizeof low || !KEBAB_LOW_DMA_FIXED_RECEIPT(low) || /* kebab 0052 */
+   kebab_low_dma_nc_snapshot(&kza2_nc,sizeof kza2_nc) || kza2_nc.magic!=KEBAB_LOW_DMA_NC_MAGIC ||
+   kza2_nc.schema!=1 || kza2_nc.bytes!=sizeof kza2_nc || kza2_nc.state!=2 || kza2_nc.result ||
+   kza2_nc.flags!=15 || kza2_nc.checked_pages!=260 || kza2_nc.image!=low.image ||
+--- a/iokit/Kernel/arm/KebabNativeA650ZapStage.h
++++ b/iokit/Kernel/arm/KebabNativeA650ZapStage.h
+@@ -54,7 +54,8 @@
+     memcpy(kzs_input, metadata, 6860); memcpy(kzs_input + 6860, load, 1676);
+     kzs_hash(kzs_input, 6860, kzs_observation.input_metadata_sha256);
+     kzs_hash(kzs_input + 6860, 1676, kzs_observation.input_load_sha256);
+-    static const uint8_t metadata_sha[32] = {0xe2,0xde,0xf9,0xeb,0x44,0x84,0x66,0xbd,0xc3,0x45,0x57,0x3d,0x53,0x11,0x2e,0xcf,0x1f,0x22,0xca,0x24,0x5e,0xb8,0xd2,0xa2,0x90,0x3e,0xcd,0xa7,0x8e,0x43,0x1b,0x85};
++    /* kebab 0052: this phone's a650_zap.mdt (6,860 B), not the fork's differently signed build. */
++    static const uint8_t metadata_sha[32] = {0xdc,0x4c,0xd6,0xa3,0x9b,0xd7,0x5d,0x3f,0x03,0x23,0x10,0x57,0x3b,0xbf,0x3b,0x7e,0xa4,0x84,0xcd,0xea,0xc4,0x0a,0xae,0x9e,0xec,0x70,0x7a,0x86,0xd5,0x95,0xfd,0x90};
+     static const uint8_t load_sha[32] = {0xa4,0x15,0xe5,0x45,0x2f,0xa8,0xf5,0x97,0x67,0x0a,0x6e,0x51,0x01,0x0e,0x97,0xbf,0xab,0xca,0x7d,0x20,0xfb,0xce,0x80,0x44,0xca,0xed,0x64,0xd9,0xd5,0x87,0x31,0x13};
+     return memcmp(metadata_sha, kzs_observation.input_metadata_sha256, 32) ||
+         memcmp(load_sha, kzs_observation.input_load_sha256, 32) ? 8 : 0;
+--- a/osfmk/kern/KebabLowDmaConsumerCore.h
++++ b/osfmk/kern/KebabLowDmaConsumerCore.h
+@@ -173,6 +173,43 @@
+  if(at!=c->boot.tree_bytes || (c->kernel_seed_wipe && w.seed_count!=1))return 0;
+  *policy_count=w.policy_count;*binding_count=w.binding_count;return 1;
+ }
++/* kebab 0052: the fixed region, checked against everything the boot hands XNU. */
++typedef char kldc_fixed_layout[(KEBAB_LOW_DMA_FIXED_RAW==KEBAB_LOW_DMA_FIXED_IMAGE &&
++ !(KEBAB_LOW_DMA_FIXED_IMAGE&0xfffffULL) && KEBAB_LOW_DMA_FIXED_METADATA==KEBAB_LOW_DMA_FIXED_IMAGE+KLD_IMAGE_BYTES &&
++ KEBAB_LOW_DMA_FIXED_RAW_BYTES==KLD_RAW_BYTES &&
++ KEBAB_LOW_DMA_FIXED_METADATA+KLD_METADATA_BYTES<=KEBAB_LOW_DMA_FIXED_RAW+KLD_RAW_BYTES &&
++ KEBAB_LOW_DMA_FIXED_RAW>=KEBAB_LOW_DMA_FIXED_HOLE_START &&
++ KEBAB_LOW_DMA_FIXED_RAW+KLD_RAW_BYTES<=KEBAB_LOW_DMA_FIXED_HOLE_END &&
++ KEBAB_LOW_DMA_FIXED_HOLE_END<=0x100000000ULL)?1:-1];
++static inline unsigned KldcCaptureFixed(KldcCaptured *c,const KldcBootView *b,
++ const KebabLowDmaMap *map,uint32_t count,const KebabLowDmaRange *owned,uint32_t owned_count)
++{
++ struct kebab_low_dma_observation *o=&c->observation;
++ const uint64_t raw=KEBAB_LOW_DMA_FIXED_RAW,raw_bytes=KEBAB_LOW_DMA_FIXED_RAW_BYTES;
++ __builtin_memset(o->loader_sha256,0,32); /* no loader is bound */
++ o->flags|=KLDC_F_FIXED_REGION;
++ o->raw=raw;o->raw_bytes=raw_bytes;o->image=KEBAB_LOW_DMA_FIXED_IMAGE;o->image_bytes=KLD_IMAGE_BYTES;
++ o->metadata=KEBAB_LOW_DMA_FIXED_METADATA;o->metadata_bytes=KLD_METADATA_BYTES;
++ /* A loader memory map exists only with a valid KEBMMAP1 handoff (status 3). */
++ if(owned_count>16 || (owned_count && !owned) || (b->kbm_status!=3 && (count || owned_count)) ||
++    (b->kbm_status==3 && (!map || !count || count>512 || !kld_map_valid(map,count)))) {
++  o->result=KLDC_BAD_MAP;return o->result;
++ }
++ o->efi_records=count;o->managed_banks=owned_count;
++ /* Any loader record over the region means the firmware knows that RAM and may hand it out. */
++ for(uint32_t i=0;i<count;i++)
++  if(raw<map[i].physical+map[i].bytes && map[i].physical<raw+raw_bytes){o->result=KLDC_OVERLAP;return o->result;}
++ c->managed_count=0;
++ c->managed[c->managed_count++]=(KebabLowDmaRange){b->physical_base,b->memory_bytes};
++ for(uint32_t i=0;i<owned_count;i++)c->managed[c->managed_count++]=owned[i];
++ if(b->video_height && b->video_row_bytes) {
++  if(b->video_height>UINT64_MAX/b->video_row_bytes){o->result=KLDC_OVERLAP;return o->result;}
++  c->managed[c->managed_count++]=(KebabLowDmaRange){b->video_base,b->video_height*b->video_row_bytes};
++ }
++ if(b->bootstrap_nc_bytes)c->managed[c->managed_count++]=(KebabLowDmaRange){b->bootstrap_nc_base,b->bootstrap_nc_bytes};
++ if(kld_forbidden(raw,raw_bytes,c->managed,c->managed_count)){o->result=KLDC_OVERLAP;return o->result;}
++ o->flags|=KLDC_F_RANGE|KLDC_F_RETAINED;o->result=KLDC_FIXED_RETAINED;return o->result;
++}
+ static inline unsigned KldcCapture(KldcCaptured *c,const KldcBootView *b,const void *args_page,
+  const uint8_t *tree,const KebabLowDmaMap *map,uint32_t count,
+  const KebabLowDmaRange *owned,uint32_t owned_count)
+@@ -198,7 +235,11 @@
+  unsigned policies=0,bindings=0;
+  if(!kldc_tree(c,NULL,&policies,&bindings)){o->result=KLDC_BAD_TREE;return o->result;}
+  static const uint8_t zero_claim[sizeof(KebabLowDmaClaim)]={0};
+- if(!policies){o->result=kldc_equal(&c->claim,zero_claim,sizeof(zero_claim))?KLDC_ABSENT:KLDC_BAD_POLICY;return o->result;}
++ /* kebab 0052: no loader policy and an empty claim (was ABSENT): the fixed region. */
++ if(!policies) {
++  if(!kldc_equal(&c->claim,zero_claim,sizeof(zero_claim))){o->result=KLDC_BAD_POLICY;return o->result;}
++  return KldcCaptureFixed(c,b,map,count,owned,owned_count);
++ }
+  unsigned enabled=0;
+  if(!KebabLowDmaPolicyValid(c->policy,72,&enabled)){o->result=KLDC_BAD_POLICY;return o->result;}
+  o->flags|=KLDC_F_POLICY;
+--- a/osfmk/kern/kebab_low_dma.h
++++ b/osfmk/kern/kebab_low_dma.h
+@@ -8,10 +8,12 @@
+ enum { KLDC_MEASURED_RETAINED, KLDC_ABSENT, KLDC_DISABLED, KLDC_ALLOC_FAILED,
+  KLDC_BAD_ARGS, KLDC_BAD_TREE, KLDC_BAD_POLICY, KLDC_BAD_BINDING, KLDC_BAD_CLAIM,
+  KLDC_BAD_MAP, KLDC_OVERLAP, KLDC_MEASUREMENT_MISSING, KLDC_MEASUREMENT_MISMATCH,
+- KLDC_RANGE_UNMEASURED, KLDC_CRYPTO_NOT_READY, KLDC_CAPTURE_NOT_RUN, KLDC_MEASUREMENT_NOT_READY };
++ KLDC_RANGE_UNMEASURED, KLDC_CRYPTO_NOT_READY, KLDC_CAPTURE_NOT_RUN, KLDC_MEASUREMENT_NOT_READY,
++ KLDC_FIXED_RETAINED /* kebab 0052 */ };
+ enum { KLDC_F_CAPTURED=1u, KLDC_F_POLICY=2u, KLDC_F_LOADER_BINDING=4u,
+  KLDC_F_RANGE=8u, KLDC_F_RETAINED=16u, KLDC_F_MEASUREMENT=32u,
+- KLDC_F_NC_MAPPED=64u, KLDC_F_PAS_READY=128u, KLDC_F_CURRENT_TREE=256u, KLDC_F_KERNEL_SEED_WIPE=512u };
++ KLDC_F_NC_MAPPED=64u, KLDC_F_PAS_READY=128u, KLDC_F_CURRENT_TREE=256u, KLDC_F_KERNEL_SEED_WIPE=512u,
++ KLDC_F_FIXED_REGION=1024u /* kebab 0052 */ };
+ /* All fields describe a receipt; neither PA observation nor a matching
+  * development owner measurement is PAS support, NC mapping or DMA proof. */
+ struct kebab_low_dma_observation {
+@@ -23,6 +25,22 @@
+  uint8_t loader_sha256[32],policy_sha256[32],measured_adt_sha256[32],firmware_prefix_sha256[32];
+  uint64_t reserved[2];
+ };
++/* kebab 0052: no DarwinBoot loader claim on this port. With no ADT policy and an empty claim the
++ * capture describes this one fixed region instead: 516 pages at 0x99000000 inside the hole
++ * [0x98700000, 0x9bc00000) that no Mu-Silicium memory-map entry, Android reservation or XNU
++ * mapping uses. The receipt carries no loader binding and no measurement flags. */
++#define KEBAB_LOW_DMA_FIXED_RAW 0x99000000ULL
++#define KEBAB_LOW_DMA_FIXED_RAW_BYTES 0x204000ULL
++#define KEBAB_LOW_DMA_FIXED_IMAGE 0x99000000ULL
++#define KEBAB_LOW_DMA_FIXED_METADATA 0x99100000ULL
++#define KEBAB_LOW_DMA_FIXED_HOLE_START 0x98700000ULL
++#define KEBAB_LOW_DMA_FIXED_HOLE_END 0x9bc00000ULL
++#define KEBAB_LOW_DMA_FIXED_FLAGS (KLDC_F_CAPTURED|KLDC_F_RANGE|KLDC_F_RETAINED|KLDC_F_FIXED_REGION)
++/* What LOWDMANC, ZAPAUTH and the PAS13 probe accept in place of the loader's measured receipt. */
++#define KEBAB_LOW_DMA_FIXED_RECEIPT(o) ((o).state==KLDC_DONE && (o).result==KLDC_FIXED_RETAINED && \
++ (o).flags==KEBAB_LOW_DMA_FIXED_FLAGS && (o).raw==KEBAB_LOW_DMA_FIXED_RAW && \
++ (o).raw_bytes==KEBAB_LOW_DMA_FIXED_RAW_BYTES && (o).image==KEBAB_LOW_DMA_FIXED_IMAGE && \
++ (o).image_bytes==0x100000ULL && (o).metadata==KEBAB_LOW_DMA_FIXED_METADATA && (o).metadata_bytes==0x4000ULL)
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
