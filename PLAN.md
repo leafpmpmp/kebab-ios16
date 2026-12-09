@@ -2035,6 +2035,10 @@ Sources:
 - NativeAdreno is MIT. houji keeps each file's upstream terms: its own kernel code is BSD-2-Clause, and metal2vulkan (userland, stage 3) is GPL-2.0-or-later or LGPL-3.0-or-later.
 - Our kernel takes facts and small pieces with attribution, as `KebabA650CpRegisters.h` already does.
 
+**Owner's decisions (2026-12-09):**
+- **Our own core** (not an adapted community driver). The community driver and houji are the reference for the user-client contract; small pieces are taken with MIT attribution.
+- **Testing:** kernel console commands and host models only until stage 3. No early trust module for a test tool.
+
 **Open points:**
 - Where houji puts each client's GPU addresses (`kClientWindows`), whether its slots share one table, and whether we must widen bank 1's window past 32 bits.
 - The highest bank bit: the Android DT says 16, but it hasn't been checked against this phone's DDR type. It affects UBWC only.
