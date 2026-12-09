@@ -1,0 +1,22 @@
+--- a/bsd/dev/hk_apple80211.c
++++ b/bsd/dev/hk_apple80211.c
+@@ -408,6 +408,19 @@
+ 		request->req_val = (int32_t)join_result;
+ 		lck_mtx_unlock(&apple80211_lock);
+ 		return 0;
++	case 106: {                             /* kebab 0043: the signal range, and the weakest wifid auto-joins */
++		/*
++		 * IO80211.framework makes these RSSI_MIN, RSSI_MAX and RSSI_THRESHOLD (dBm). wifid's auto-join
++		 * refuses a network heard below the threshold ("Below minimum RSSI threshold"); unanswered,
++		 * it keeps a placeholder of +7, above every network there is.
++		 */
++		const struct {
++			uint32_t version;
++			int32_t minimum, maximum, threshold;
++		} answer = { .version = 1, .minimum = -100, .maximum = -10, .threshold = -80 };
++
++		return give(request, &answer, sizeof(answer));
++	}
+ 	case 11: {                              /* what the last scan heard, one access point a request; EIO: that was all */
+ 		struct hk_sta_bss *bss = kalloc_data(sizeof(*bss), Z_WAITOK);
+ 		unsigned index;

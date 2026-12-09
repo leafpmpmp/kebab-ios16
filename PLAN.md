@@ -1208,7 +1208,38 @@ Risks:
   - Its chain B (the 2.4 GHz access point kicks after the handshake, which trips wifid's BSSID or trigger-disconnect denylists) can't explain a fresh boot where no join was attempted before auto-join gave up. Its band-steering reading of the 2.4 GHz kicks (reason 1 after message 4, then a few seconds of refusals) is plausible.
   - Useful: on stock iOS 16 a manual join writes `com.apple.wifi.known-networks.plist` at once. Ours doesn't, even after forget and rejoin.
   - Useful for reading the logs: wifid's `AUTO-JOIN:` and suitability lines are logged at Default level, so `logd` keeps them in `/private/var/db/diagnostics/Persist/*.tracev3`. A `.logarchive` is the contents of `diagnostics/` and `uuidtext/` flattened into one folder plus an `Info.plist`. The Mac runs macOS 27.2, whose `log show` wants `OSArchiveVersion` 5 plus metadata from the archive (Polewczyk's `logarchive_info.py`); Mandiant's `macos-UnifiedLogs` needs no `Info.plist`. CoreWiFi's format strings need `uuidtext/dsc/<uuid>` (about 31 MB); wifid's own are in `uuidtext/<2 hex>/<30 hex>`.
-- **Next: wifid's log.** It needs a kernel reader for `/private/var/db/diagnostics` and `/private/var/db/uuidtext` (files up to about 10 MB each, through the console). It would stay in the gitignored `logs/`, and only filtered, masked lines would be read.
+- ~~**Next: wifid's log.**~~ Done 2026-12-09 (0042, run 62), below.
+
+**wifid's log, read (0042, run 62, 2026-12-09): the auto-join floor was +7 dBm.**
+- **The reader (0042):**
+  - Console `LOGLS` lists `/private/var/db/diagnostics` and `uuidtext`.
+  - `LOGGET <offset> <length> <path>` sends one file as base64 lines with a CRC-32. It refuses until a network has been joined on this boot.
+  - Log files are sent with their LZ4 chunk sets unpacked (`bv4-` chunks), so the Mac needs no LZ4 step.
+  - Before sending, the joined network's name and passphrase are overwritten with letters (raw, UTF-16, and since run 63 as hex three ways), and so are the phone's addresses.
+  - About 1.8 MB/s: a 10 MB Persist file unpacks to about 37 MB and takes about 21 s.
+- **On the Mac:**
+  - `tools/kebab-log-pull.py` rebuilds each file in the layout of a `.logarchive`. It checks the CRC and prints any missing range as a `LOGGET` request.
+  - `tools/kebab-logarchive.py` writes the `Info.plist` time references that macOS 27's `log show` needs; without them it shows nothing.
+  - Tested first on the Mac's own logs: the unpacked form decodes to exactly the same lines.
+- **Pulled:**
+  - Persist 0x75 and 0x76 (run 61's reboot, 13:00–13:42), timesync and `version.plist`.
+  - wifid's format strings (`uuidtext/F0/919F…`, 414 KB), the shared cache's (101 MB), and that boot's own small one (2.7 MB).
+  - Result: 60,698 wifid lines, all decoded.
+- **Found:** CoreWiFi's auto-join finds the owner's network on both bands at −29 to −45 dBm ("Found matching network") and refuses it every time: `Join candidate … is not allowed (error=(1 'Below minimum RSSI threshold'))`, 208 times out of 208. No refusal text from wifid's known-network or suitability checks appears.
+- **Why, in wifid's binary:**
+  - The refusal comes from wifid's own join-candidate handler (block 0x10012897c): `candidate.RSSI < __WiFiDeviceManagerGetAutoJoinThreshold(network)` (0x10010b0a0).
+  - That threshold is the device manager's +0x80. Only networks with a bad history get −70 or −65 (+0x84/+0x8c, debug-settable).
+  - +0x80 is copied at start from the Wi-Fi device's +0x100. That field is `RSSI_THRESHOLD` from `Apple80211CopyValue(106 = RSSI_BOUNDS)` (0x10004b8d8), with `RSSI_MIN` and `RSSI_MAX` stored alongside.
+  - **The device starts +0x100 at +7 (0x100045a64), and the driver refused 106** (`wifid gets 106 (RSSI_BOUNDS), 16 bytes: REFUSED`, once per boot). So every network is below the threshold.
+- **The request's layout** (IO80211.framework, `Apple80211GetWithIOCTL` case 106): 16 bytes, `{ u32 version = 1; i32 RSSI_MIN; i32 RSSI_MAX; i32 RSSI_THRESHOLD }`.
+- **Run 20 refused 106 too, yet rejoined after a reboot.** Its unified log has already rotated away (the oldest Persist file is from 12:31 on 12-08), so how it did is unknown. A boot at 09:00 on 12-09 (Persist 0x63–0x64) shows the same refusal 147 times.
+- **Fix (0043):** `bsd/dev/hk_apple80211.c` answers 106 with −100/−10 dBm as the range and −80 dBm as the floor. That is looser than wifid's own −70/−65 for problem networks.
+- **A leak, fixed:** CoreWiFi prints a network's name as hex text (`ssid=…`), which 0042's first version didn't overwrite. The pulled copies were cleaned on both machines, and 0042 now also overwrites the name and passphrase as hex (plain, uppercase, and NSData's spaced form).
+- **Run 63** (`kernel.macho` `f2818079…`, `prelink.bin` `2f0fabde…`, unmuted `b5661f5c…`; `kebab-p63rssi.img` `688487d2…`, `logs/p63rssi.log`, 14:24):
+  - 106 is answered (`wifid gets 106 (RSSI_BOUNDS) … answered`).
+  - **wifid now crashes:** 10 instances in 4 minutes (pids 42, 219, 256 … 365, against one all boot on run 62). Each asks its startup questions again (106, `HOST_AP_MODE`, 96), and each dies right after reading a scan's results. There's no `ASSOCIATE` and no kernel exit line for it.
+  - Not the RSSI range: wifid uses MIN/MAX only for a "scaled RSSI" on each scan result (0x10003f4d0, a smooth curve). The likely place is the join path a candidate reaches only once it passes the threshold, which no earlier run ever reached.
+  - **Next:** kernel 62 (0042 without 0043) for a stable wifid. Then join, pull run 63's own Persist file, and read wifid's crash lines.
 - **Research brief for outside help:** `research/gemini-wifid-autojoin.md` (the owner hands it to Gemini). It covers what unified auto-join reads, how to force the migration, dasd's conditions, reading iOS's logs offline, and what the record's values mean.
 
 **Milestones:**
@@ -1639,6 +1670,7 @@ Sources: our device tree (`work/wifi-research/kebab-live.dts`), the fork's `docs
 
 - Change one thing per flash, and keep the image hash, boot arguments and full log for every boot.
 - Never send the GPU authentication command (`ZAPAUTH`) twice in one boot.
+- **iOS's own log lines name other people's networks.** A CoreWiFi line carries a network's plain name before ` - ssid=` and the name as hex after it. Never print whole wifid/CoreWiFi lines: pull out the fields you need (an error's text, an `rssi=`, a message type).
 - Don't bypass a failing check (keybag, watchdog, code signing) to get further. Both projects found that a bypass hides the next real problem.
 - Watch the phone while it runs. There's no battery or heat management yet.
 - **Owner, 2026-12-07: the phone holds nothing of value; wiping userdata (or re-creating the iOS 16 install) is allowed when a step needs it.** Keep the IMEI/calibration partition backups in `backup-kebab-20261206/` regardless; never write to modem, persist, EFS or other calibration partitions.

@@ -34,7 +34,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 |---|---|
 | `PLAN.md` | The route map and the full progress log, phase by phase |
 | `tools/` | Image tools (`kebab-adt.py`, `kebab-payload.py`, `kebab-bootimg.sh`, `kebab-trust-bundle.py`, `kebab-userdata.py`, …), console and capture (`kebab-console.py`, `kebab-capture.py`), offline-Setup helpers, the compat-patch generators (`patch-kebab-*.py`) and the C sources they add (`kebab_wifi_*.c`, `kebab_lx.c`), and the ath11k build (`kebab-mk-ath11k.sh`) |
-| `local-changes/` | The generated patches: `0006`–`0041` for the kernel, `lx-*` for the Wi-Fi runtime (applied by `kebab-mk-ath11k.sh`), plus the UEFI, DarwinBoot and Preboot diffs |
+| `local-changes/` | The generated patches: `0006`–`0043` for the kernel, `lx-*` for the Wi-Fi runtime (applied by `kebab-mk-ath11k.sh`), plus the UEFI, DarwinBoot and Preboot diffs |
 | `build-records/` | One JSON per boot image: kernel arguments, hashes of the kernel, ADT and trust cache |
 | `owner/` | The owner-manifest (the private platform seed next to it is not committed) |
 
@@ -77,6 +77,8 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 | 0039 | Console `WIFIKNOWN`, read-only: wifid's saved records of the networks (`com.apple.wifi.known-networks.plist` and the `SystemConfiguration` Wi-Fi plists) printed as hex, with the joined network's name, its passphrase and the phone's Wi-Fi addresses overwritten first; `tools/kebab-wifi-known.py` decodes it |
 | 0040 | Console `PREFSLS`, read-only: lists the preferences folders (name, size, dates, owner, data-protection class) and looks for wifid's known-networks store; no file is read |
 | 0041 | `WIFIKNOWN` also prints the XPC activity scheduler's record (`com.apple.xpc.activity2.plist`), to see which background activities are registered |
+| 0042 | Console `LOGLS` and `LOGGET`: list iOS's unified-log folders and send a log file through the console (LZ4 chunks unpacked; the joined network's name and passphrase, also as hex, and the phone's addresses overwritten); `tools/kebab-log-pull.py` and `tools/kebab-logarchive.py` rebuild a `.logarchive` on the Mac |
+| 0043 | Answers Apple80211 `RSSI_BOUNDS` (106), wifid's auto-join floor (−80 dBm); **not in the running kernel: wifid crashed after every scan with it (run 63)** |
 | lx-0001 | Wi-Fi runtime: a join the access point drops before it completes fails (and is tried once more), and a lost network's association is taken down in the firmware at once |
 | lx-0002 | Wi-Fi runtime: a 5 GHz access point is preferred (10 dB) when heard at −70 dBm or better; one that dropped a join is passed over for a minute; a join left unanswered after "come back later" is started over once |
 | lx-0003 | Wi-Fi runtime: a drop during the handshake after SAE has proved the passphrase is retried on another access point instead of reported as a wrong passphrase; the 5 GHz preference is 20 dB at −75 dBm or better |
