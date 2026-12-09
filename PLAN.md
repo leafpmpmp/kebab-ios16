@@ -1312,6 +1312,7 @@ Risks:
   - Auto-join 78 s after `fastboot reboot`. No `bluetoothd` process.
   - `SHARINGD?` at about 2 minutes: **13 threads; the main thread idles in its run loop** (`-[NSRunLoop run]` from `main`, `mach_msg` on the run loop's port).
   - Two `PROC?` lists a minute apart: no daemon restarting. `sharingd` 60, `rapportd` 82, `nearbyd` 211, `bluetoothuserd` 69 and `findmydeviced` 104 kept their pids; the changes were one-shot jobs and poster extensions after boot.
+  - **Owner, tapping a secured network never joined: "Prompt is instant".** The 10 s wait is gone. The image to keep on the phone is now `kebab-p69btoff.img`; the disabled-list property is a no-op on later boots ("already-applied").
 - Also seen in the hang, unrelated: `SafariBookmarksSyncAgent` refused at launch (Launch Constraint Violation), the App cryptex case that parked Safari.
 - **Research brief for outside help:** `research/gemini-wifid-autojoin.md` (the owner hands it to Gemini). It covers what unified auto-join reads, how to force the migration, dasd's conditions, reading iOS's logs offline, and what the record's values mean.
 
