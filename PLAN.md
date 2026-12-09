@@ -1862,7 +1862,26 @@ The status bar's battery is drawn red and empty: iOS has no power source. The On
 - **GPURENDER (capture source 38, 136,512 B):** result 0, two passes, not quarantined, 35 ms. Pass 1: 248 dwords submitted, fence 3; pass 2: 460 dwords, fence 4. Neither pass had a CP fault, CP protect error or SMMU global fault (GFSR 0). Checked on the PC against the fork's expected layout, both 64 KiB readbacks have 0 wrong bytes: two 32×32 RGBA targets of four quadrants (red, green, blue, yellow) plus the untouched sentinels and control words. Picture: `captures/zap-p75auth/gpurender-targets.png` (gitignored).
 - **Afterwards:** watchdog beats, Wi-Fi interrupts (1,608 after GPURENDER) and the console continue; no panic.
 
-- **Then:** the GPU interrupt (INTID 332 through a second `kebab_spi_claim`; Wi-Fi uses one of four) and stage 2.
+**The GPU interrupt done (2026-12-09, 0053, runs 76–78; owner: "Yes, start it", then "Yes, run them"):** INTID 332 is delivered, handled and cleared.
+- **The line:** the phone's device tree gives `kgsl_3d0_irq` as GIC SPI 300 (INTID 332), level high; the GMU's are 336/337. Nothing in the fork handled 332.
+- **0053 (`tools/patch-kebab-gpu-irq.py`), console GPUIRQ, once per boot after GPURENDER:**
+  - It checks the CP as GPURENDER left it (idle at ring word 460, fence 4, mask and status 0, no fault) and the line (level, not enabled, pending or active).
+  - It claims INTID 332 through 0037's `kebab_spi_claim()` (the second of four claims; boot CPU, priority 0xa0). Before any GPU write it enables the SPI, reads it back and disables it: the enable sticks only for a non-secure SPI.
+  - It unmasks only RBBM_INT_0 CP_CACHE_FLUSH_TS (bit 20), then runs two rounds. Each round is one fence in the render's own words (CP_EVENT_WRITE CACHE_FLUSH_TS with its IRQ bit).
+  - At interrupt level the handler only masks the SPI, keeps the time and wakes the console thread, which waits with `assert_wait` before the WPTR store. The thread checks the fence, clears bit 20 (RBBM_INT_CLEAR_CMD) and waits for the line to drop at the GIC.
+  - Afterwards the mask is 0 and the SPI disabled; the claim stays. GPU stores: the mask, the clear and WPTR, under the GPU owner's lock and the CP's gate.
+  - Record: capture source 47 (KGQ1, 1,256 B; the capture protocol's limit moves from 46 to 47), `tools/kebab-gpuirq-read.py`. Its `reason` field names the check that stopped it.
+  - Host model (GPU ring, fence and interrupt status, GIC line): 19 cases.
+- **Run 76: result 1, reason "gic", nothing written.** The distributor's group registers are Secure-only here (GICD_CTLR.DS is 0) and read as 0 from the kernel, as pe_fiq.c already notes for the redistributor. The group check could never pass. Its capture was refused (source limit 46). Fixed: the group is recorded, not checked, and the enable probe takes its place.
+- **Run 77: result 5, reason "unmask", quarantined.** The probe passed (the enable sticks). The moment bit 20 was unmasked the status read 0x100000: CP_CACHE_FLUSH_TS latches even while masked (the CP's and the render's fences set it) and RBBM_INT_0_STATUS reads it through the mask. The SPI was still disabled, so nothing was delivered; everything was restored. Fixed: bit 20 is cleared while masked and, if it still shows after the unmask, again until the status and the GIC's pending bit are 0 (`stale` in the record).
+- **Run 78: result 0, phase done, not quarantined, 2.5 ms (capture source 47).**
+  - Probe: enabled 1, nothing pending; no stale status at the unmask.
+  - Round 1 (fence 5, ring 460→467): one delivery of INTID 332 on the boot CPU 5.1 µs after the WPTR store; the thread woke at 20.6 µs. The status read exactly 0x100000, the GIC showed the line still pending with the SPI masked, and after the clear both were 0 at the first look.
+  - Round 2 (fence 6, ring 467→474): delivered after 3.9 µs, woken at 18.2 µs, the same checks.
+  - No stray delivery, two in all. Mask 0 and SPI disabled at the end. No CP fault, protect error or SMMU fault (GFSR 0) at any point.
+- **Builds:** run 76 kernel `4790d145…`, prelink `e5c67199…`, unmuted `f1af1f34…`, `kebab-p76irq.img` `b4d8e371…`. Run 77: kernel `25ee037e…`, prelink `771bcd93…`, unmuted `034006f5…`, `kebab-p77irq.img` `947739ee…`. Run 78: kernel `2bb31983…`, prelink `81088faf…`, unmuted `eba270ef…`, `kebab-p78irq.img` `62457172…`. All have run 75's ADT, trust caches and arguments. Wi-Fi associated 70–72 s after `fastboot reboot`. On each boot the full stage 1 chain (GMU, ZAP buffers, PASQUERY, ZAPAUTH once, ZAPEXIT, GPURENDER) returned what run 75's did.
+- **Afterwards:** the console, Wi-Fi and the watchdog continue; no panic. Logs `logs/p76irq.log`, `logs/p77irq.log`, `logs/p78irq.log`; records `captures/irq-p76/`, `captures/irq-p77/`, `captures/irq-p78/` (gitignored).
+- **Next: stage 2,** the kernel driver: a user client, GPU memory and page tables, fences on this interrupt, recovery.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
