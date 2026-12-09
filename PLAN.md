@@ -1285,6 +1285,19 @@ Risks:
   - Console lines have no times, so the gap isn't measured. One `net: so far` line falls inside it.
   - While the phone is on another network, the log reader blanks that network's name, not the home one. Pull iOS logs only after it's back on the home network.
   - **Then with the home network's Auto-Join back on** (owner: "it auto joined the Wi-Fi after hotspot is off"): the hotspot let us go again (reason 1, then 3). wifid tried the hotspot once (result 2), then joined the home network (result 1) with no touch in between. wifid still pid 42.
+
+**The password prompt comes 10 s late (owner: "it takes quite a while for the password prompt to show up", 2026-12-09)**
+
+- **Seen in run 64's log** (the forget-and-rejoin, read as format strings only):
+  - 22:54:37.6: WiFiKit in Settings finds no password in the keychain, and the join fails as "needs a password".
+  - Then the activity `Sharing/SFClient/wifiPasswordSharingAvailabilityWithCompletion`, and nothing more from Settings until "Hang detected: 10.05s" at 22:54:47.7. The keyboard and the password field appear right after.
+- **The 10 s is Apple's timeout.** `+[SFPasswordSharingService passwordSharingAvailability]` (Sharing) asks `sharingd` whether a nearby Apple device could share the password. It then waits on a semaphore for `dispatch_time(0, 0x2540BE400)` (10 s) and logs "Availability check timed out". WiFiKit calls it on Settings' main thread, so the screen is frozen meanwhile.
+- **`sharingd` never answers.** Its handler, `-[SDXPCConnection wifiPasswordSharingAvailabilityWithCompletion:]`, waits on nothing: an entitlement check, a cached value, "PWS availability", then the reply. So the request never reaches it.
+  - `sharingd` is alive (pid 60 since boot, run 64 and run 66, `PROC?`).
+  - It logged nothing after 16 s from boot (run 64: 71 lines, the last at 22:32:37, then 23 minutes of silence).
+- **`bluetoothd` restarts every 10.1 s.** Run 64: 141 launches in 23 minutes, about 50 ms each. Its lines can't be composed (no uuidtext), so they were read at their call sites in the binary. Each run reports no `BT_DEVICE_ADDRESS`, no Bluetooth service in the device tree, and "No valid serial port found (tried cu.bluetooth and uart.bluetooth)", then exits with an error. launchd restarts it (`KeepAlive` `SuccessfulExit = false`).
+- **Not proven:** that `sharingd` is stuck waiting on Bluetooth. Next would be a read-only thread report of `sharingd`, as `WEBKIT?` does for Safari (0018's `kebab_named_task_report`): each thread's kernel wait, user frames and the Mach port it waits on. That's one kernel build and a reboot.
+- Also seen in the hang, unrelated: `SafariBookmarksSyncAgent` refused at launch (Launch Constraint Violation), the App cryptex case that parked Safari.
 - **Research brief for outside help:** `research/gemini-wifid-autojoin.md` (the owner hands it to Gemini). It covers what unified auto-join reads, how to force the migration, dasd's conditions, reading iOS's logs offline, and what the record's values mean.
 
 **Milestones:**
