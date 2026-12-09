@@ -1352,6 +1352,28 @@ Risks: heat (hence the guard, and watching the phone); a firmware limit on the t
     - Memory speed doesn't move the swipe frame rate (within ±4 %, which is noise).
     - At 2,092 MHz the A77s did the same work at lower clocks, so the CPUs stall less on memory. The frame rate still stays near 15/s, so the limit is the CPU renderer's own work per frame, not memory. Copy times stayed at 3–5 ms.
   - **Kept off by default:** no vote at boot, and a reboot clears the vote. A boot-time vote would keep DDR at its most power-hungry level for no visible gain. The commands stay for later tests (with a touch boost, or a GPU).
+  - **The owner's view:** "I feel more lag when the core clock is slower, so there's more to the smoothness than just framerates." That fits test 2: the governor ran the A77s lower with fast memory. A 2 s average hides how quickly frames start and how even they are, which led to 0036.
+- **Touch boost and frame pacing (owner: "Sure", 2026-12-09), compat patch 0036** (`tools/patch-kebab-touch-boost.py`):
+  - **The boost** (`kebab_cpufreq.c`, `kebab_touch.c`):
+    - Every touch report with a finger down or an event in it moves a deadline to 500 ms ahead. While the deadline holds, the governor asks every CPU domain for its top step; the thermal guard's cap still applies.
+    - A report that starts a boost wakes the governor thread at once (`assert_wait_timeout` on a boost event) instead of at its next 20 ms tick.
+    - Off unless `/chosen/hios-touch-boost` = 1. The console has `BOOST?` (101), `BOOSTON` (102) and `BOOSTOFF` (103).
+  - **Frame pacing** (`KebabFramebuffer.cpp`, read-only): a `KEBAB FB PACE` line after each `FB PERF` window. It covers the intervals between "big" presents (at least a quarter of the panel copied): median, 95th percentile, largest, and how many exceed 50 and 100 ms. It also gives the time from a touch-down to the first big present after it.
+  - **Run 53** (kernel 50: `kernel.macho` `6c0beae1…`, prelink `91748e9d…`, unmuted `e40ad7e5…`; `kebab-p53boost.img` `b51c9e9e…` with `kernel.macho-srgb.adt`, so both start off; `logs/p53boost.log`). Booted normally.
+  - **The same 15 s home-page swipe four times in one boot (owner).** These are swipe windows with at least 10 big-frame intervals. "Slow gap" is the median of the windows' 95th percentiles; "worst" is the largest interval in any window.
+
+    | Test | Setting | Frames/s (median) | Typical gap | Slow gap | Worst | Gaps over 100 ms | Touch-down to first frame |
+    |---|---|---|---|---|---|---|---|
+    | 1 | both off | 14.3 | 70 ms | 116 ms | 271 ms | 7.5 % (16 of 212) | 41 ms (33 touches) |
+    | 2 | boost | 14.6 | 67 ms | 95 ms | 133 ms | 4.1 % (7 of 171) | 32 ms (30) |
+    | 3 | boost + A77 preference (mode 1) | **16.2** | 65 ms | 90 ms | 162 ms | 5.2 % (11 of 213; 3 of 192 after the first window) | 35 ms (29) |
+    | 4 | both off (control) | 14.4 | 69 ms | 98 ms | 286 ms | 6.3 % (17 of 268) | 33 ms (46) |
+
+  - **Reading:**
+    - **Boost:** the boost removes the worst stalls. Both off tests had their worst gap (271 and 286 ms) in the first window of the session, as a swipe starts on cores idling at 710/844 MHz. With the boost the worst was 133 ms, and gaps over 100 ms fell by about a third.
+    - **Boost with the A77 preference:** the only setting that raised the frame rate, by about 12 % (16.2 against 14.3–14.6). Its typical gap is shorter too. On run 49, without the boost, the preference gave only 6–9 %, because threads moved to A77s that were still at low clocks.
+    - **Touch-to-frame time** is about 30–40 ms in every test, so the response to a touch-down is not the problem. The roughly 70 ms typical gap (about 14 frames/s) is the CPU renderer's cost per frame.
+    - **Heat:** the boost held the cores at their top for the whole of each session (4 boosts, 25.5 s). The hottest sensor read 51 °C after all four tests, well under the 75 °C guard.
 
 ## Phase 9: Battery level (owner: "Battery level first", 2026-12-08)
 
