@@ -2023,7 +2023,7 @@ Sources:
 2. **The lasting interrupt and fence path.** The driver thread, sleeping waits, and many submissions across the ring's wrap (for example 10,000), with latency and throughput numbers. **Done (0055, run 80).**
    - **Between 2 and 3: the cheap CP gate.** **Done (0056, run 81).**
 3. **Per-client tables.** Two loopback clients with their own tables and ASIDs submit in turn. Neither can reach the other's BOs: a read of the other's address faults. **Done (0057, run 82).**
-4. **Faults and hangs.** Each ends the GPU for that boot.
+4. **Faults and hangs.** Each ends the GPU for that boot. **Done (0058, run 83).**
    - Tests: an IB that reads an unmapped address, and an IB that waits forever.
    - Expected: detected and recorded, the GPU stopped cleanly, the rest of the phone unaffected.
 5. **The user client.** Decoder and tunnel tested on the host; registered, but nothing matches it until stage 3.
@@ -2177,7 +2177,49 @@ Sources:
   - A round's `done_us` stops at the start of the status sample that saw the fence, so it reads 0–1 µs. The real time is under one sample.
 - Record: capture source 51 (KGT1, 2,496 B), `tools/kebab-gpuspace-read.py`; the capture protocol's last source is 51.
 - After GPUSPACE the GPU is quarantined for this boot; run 82 stays up without it.
-- **Next:** step 4, faults and hangs. Round 6 is already its first case at the GPU level; step 4 adds detecting faults and hangs from the driver's own path and the IB that waits forever. Asked for before it runs.
+
+**Step 4 done (2026-12-09, run 83; owner: "Yes, start step 4", then "Yes, both"): 0058, GPUFAULT and GPUHANG.**
+- **What runs:** console GPUFAULT or GPUHANG, one of them per boot, after GPUFAST (GPUSPACE must not have run), under the GPU owner's lock. It uses GPUFENCE's engine (driver thread, interrupt, sleeping waits) with the cheap gate, under the kernel's table.
+  - The watchdog: no retirement for 500 ms with work in flight. A waiter's own limit is 2 s. GPUFENCE and GPUFAST keep 100 ms and 250 ms.
+  - 8 fences, each retired before the next. Then one batch with a single WPTR store: `CP_INDIRECT_BUFFER` into region 4 (0x90010000, GPURENDER's target before), its fence, and 3 fences behind it.
+  - **GPUFAULT's buffer:** `CP_MEM_TO_MEM` from 0x20000000 (nothing maps it in the kernel's table), then `CP_MEM_WRITE` of a marker word.
+  - **GPUHANG's buffer:** `CP_WAIT_REG_MEM` (WRITE_EQ, POLL_MEMORY, delay 16) on a region 4 word that never holds the awaited value, then the same marker write.
+  - **The verdict:** when the watchdog fires, or the driver thread's gate refuses at a delivery, the cheap gate is asked why. 5 (an SMMU fault) means bank 1's FSR, FAR, FSYNR0/1 and GFSR are read through the VM owner: a fault there is EFAULT. A gate that passes means a hang (ETIMEDOUT). Any other answer is passed on as it is.
+  - The driver thread stops. Every wait in flight returns the verdict, and a later submission returns it before any gate or GPU access.
+  - **The close:** the SPI is disabled, then the mask is set to 0 and the latch cleared if the gate allows it. After a fault the gate refuses, so the mask stays at the timestamp bit with the SPI off. The CP is sampled if the gate allows it.
+  - **GPUHANG only:** the CPU then writes the awaited value. The CP must finish the batch and go idle.
+  - The CP is quarantined whatever the result. Bank 1's fault is never acknowledged.
+- **The engine** (KebabNativeA650Fence.h) gains the classified stop (`KGFClassify()`), settable watchdog and wait limits, and submissions of any words.
+  - It also closes the interrupt in a safer order: SPI off, then the GIC read until nothing is pending or active, and only then does the handler's waiting flag fall.
+  - A parallel host stress showed the old order (flag first) could count a handler already taken as a stray, failing GPUFENCE's final check. The chain's GPUFENCE and GPUFAST passed with the new order on both boots.
+- **Host model** (`t58/host`, 25 cases: GPUFENCE's and GPUFAST's 16, plus 9). The model's GPU runs the call (copy, memory wait, write), faults on any read outside region 4 (both gates then refuse with 5), and holds the GIC's active bit while a delivery is in flight.
+  - Both tests as on the phone. One of the two per boot. Before GPUFAST, or after GPUSPACE: nothing touched.
+  - A read that does not fault: the bad fence retires and the run fails, quarantined.
+  - A wait never released: the drain times out after 100 ms.
+  - A stale interrupt after the fault: the driver thread's gate gives the verdict at once.
+  - A power refusal during the good fences, and at the watchdog: neither a fault nor a hang.
+  - Under 64 parallel runs, the only failures came from the model's handler being descheduled for over 1 ms while marked active (the close's GIC poll bound); with a wider bound in a copy of the model, 64 of 64 passed.
+- **On the phone (run 83), one boot each.** The chain matched run 82 both times.
+  - **GPUFAULT:** `result=0`, phase done, in 508 ms. The 8 fences retired (client wait 61 µs on average).
+    - The watchdog gave the verdict after 506 ms: EFAULT. Bank 1: FSR 0x402 (translation fault), FAR 0x20000000, FSYNR0 0x70001 (level 1, a read), GFSR 0.
+    - All four waits and a later submission got EFAULT, the late one with no gate pass.
+    - The fence stayed at 20,017; the landing and marker words stayed untouched. The CP sample and the mask write were refused (5); the SPI is off, and nothing is pending at the GIC.
+  - **GPUHANG:** `result=0`, phase done, in 513 ms. The verdict after 511 ms: ETIMEDOUT, with no fault anywhere and every wait failed.
+    - The CP while waiting: `RBBM_STATUS` 0xc00015, `CP_RB_RPTR` 303 (the batch's end), but the RPTR shadow at 272.
+    - The mask went back to 0 and the SPI off. After the CPU's write the CP finished the batch in 18 µs: fence 20,021, shadow 303, `RBBM_STATUS` 0x1, the marker word written.
+  - The phone ran on normally after each: no panic, no Wi-Fi drop, the records captured over USB.
+- **Facts learned:**
+  - The kernel's table reports an unmapped address at level 1 (its root entry is empty); a client table's empty L3 entry was level 3.
+  - `CP_RB_RPTR` runs ahead of execution (the CP had read the whole batch while stuck in its first packet); the RPTR shadow stays at the packet being run. Use the shadow, or the fence, to know where the CP is.
+  - `CP_WAIT_REG_MEM` on memory works, and the CP sees a CPU write to non-cacheable memory within tens of µs. With the mask 0, the trailing fences left nothing in `RBBM_INT_0_STATUS`.
+  - With no fence after a bad call, only the watchdog can notice. Detection costs the watchdog period (500 ms, plus up to 10 ms for the idle wakeup).
+- **Still open:**
+  - RBBM's error interrupts (CP hardware error, opcode error, protect fault, hang detection) are still masked. Errors other than SMMU faults are found by the watchdog and recorded through the CP sample's status registers.
+  - After a fault the RBBM mask stays set for the boot (the gate refuses the write; the SPI is what is off). Recovery (step 7) has to clear it.
+  - From step 3: privileged-only kernel pages (`CP_APRIV_CNTL`) before step 5.
+- Record: capture source 52 (KGF1 for the engine, then KGE1, 1,904 B), `tools/kebab-gpufault-read.py`; the capture protocol's last source is 52.
+- After GPUFAULT or GPUHANG the GPU is quarantined for that boot. The phone is on run 83's second boot (after GPUHANG) without it.
+- **Next:** step 5, the user client (decoder and tunnel on the host, registered but matched by nothing until stage 3). `CP_APRIV_CNTL` for the kernel's pages comes first. Asked for before it runs.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
