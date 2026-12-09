@@ -2022,7 +2022,7 @@ Sources:
 1. **Page tables that grow.** Map a fresh BO at a new address in bank 1's table, have the render's command words write into it, unmap it and invalidate. On the phone: GPU writes land in a BO mapped after GPUVM. **Done (0054, run 79).**
 2. **The lasting interrupt and fence path.** The driver thread, sleeping waits, and many submissions across the ring's wrap (for example 10,000), with latency and throughput numbers. **Done (0055, run 80).**
    - **Between 2 and 3: the cheap CP gate.** **Done (0056, run 81).**
-3. **Per-client tables.** Two loopback clients with their own tables and ASIDs submit in turn. Neither can reach the other's BOs: a read of the other's address faults.
+3. **Per-client tables.** Two loopback clients with their own tables and ASIDs submit in turn. Neither can reach the other's BOs: a read of the other's address faults. **Done (0057, run 82).**
 4. **Faults and hangs.** Each ends the GPU for that boot.
    - Tests: an IB that reads an unmapped address, and an IB that waits forever.
    - Expected: detected and recorded, the GPU stopped cleanly, the rest of the phone unaffected.
@@ -2143,7 +2143,43 @@ Sources:
   - Waking the submitter now takes about 30 µs after the driver thread runs, where it took 120 µs; the interrupt path itself did not change.
 - Record: capture source 50 (KGF1 for the run, then KGS1, 3,456 B), `tools/kebab-gpufence-read.py` reads both; the capture protocol's last source is 50.
 - After GPUFAST the CP is idle at ring word 215, fence 20,009; the interrupt is masked and the SPI disabled.
-- **Next:** step 3, per-client tables; asked for before it runs.## Research: battery level and Bluetooth (2026-12-08, read-only)
+
+**Step 3 done (2026-12-09, run 82; owner: "Yes, start step 3", then "Yes, run chain + GPUSPACE"): 0057, GPUSPACE.**
+- **What runs:** console GPUSPACE, once per boot after GPUFAST, under the GPU owner's lock, polled (the interrupt stays masked).
+  - Two clients, each with its own 16 KiB table chunk (root, L2, L3) and ASID: A (ASID 3) with a 64 KiB buffer at 0x20000000, B (ASID 4) at 0x20100000.
+  - Each table also has the kernel table's root entries 1–3 (the ring and the fence page) and nothing else. The CPU walks both tables before the GPU sees them.
+  - **Switch,** with the CP idle: the full gate; bank 1's TTBR0 (root and ASID), read back; TLBIASID for that ASID and TLBSYNC; the full gate again.
+  - Every submission starts with `CP_EVENT_WRITE CACHE_INVALIDATE` (0x31), as msm's `a6xx_set_pagetable()` ends.
+  - **Rounds 1–4:** A, B, A, B. Each client's IB marks its 15 other pages and copies its secret from page 0 to page 1 with `CP_MEM_TO_MEM`. Both buffers are compared whole after every round.
+  - **Round 5:** the kernel's table again (ASID 2), a fence only.
+  - **Round 6:** A's IB copies from B's secret's address into A's page 2, then writes a word into A's page 3.
+  - After round 6 nothing is written to the GPU or the SMMU. Only the fence page, bank 1's fault registers and both gates' answers are read. The CP is quarantined and the GPU ends for the boot.
+- **The full gate's SMMU check** compared bank 1's TTBR0 with the attach value. It now compares it with `kvg_space_ttbr0`, the client table installed, while one is.
+- **Host model** (`t57/host`, 14 cases). It models bank 1 with TTBR0, an ASID-tagged TLB and fault registers; a UCHE tagged by address only; and the CP fetching the ring and IBs through the current table.
+  - The run, with the GPU continuing past the fault and with the CP stopping at it.
+  - A UCHE that ignores the invalidate: B's secret reaches A and is caught as a leak.
+  - B's page in A's table: the walk refuses before anything is touched.
+  - TTBR0 not taking; TLBSYNC stuck; `CP_MEM_TO_MEM` ignored (round 1 fails, the switch back to the kernel's table works).
+  - The fault reported elsewhere or as a global fault; the preconditions; an allocation failure.
+- **On the phone (run 82):** the chain and GPUFAST matched run 81. GPUSPACE returned `result=0`, phase done, in 106 ms (100 of them the final wait).
+  - **Rounds 1–5:** every word of both buffers as expected after each round (15 marked pages per client, the copies right). TTBR0 read back every time, each TLB sync took 2 polls, and every fence had landed by the first status sample.
+  - **Round 6:** bank 1's FSR 0x402 (a translation fault; bit 10 is the FORMAT field, long descriptor), FAR 0x20100100 (exactly B's secret), FSYNR0 0x70003 (level 3, a read), GFSR 0.
+  - A's landing word and the word after it stayed untouched; nothing else changed in either buffer. B's secret did not reach A.
+  - The CP stopped at the faulting read: the fence stayed at 20,014 and the RPTR shadow at word 280 for the whole 100 ms wait. Both gates refuse afterwards (5).
+  - The phone stayed up: the record was captured over USB afterwards.
+- **Facts learned:**
+  - Per-client tables work with the CPU switching them: TTBR0 at run time, TLBIASID per ASID. The CP fetches the ring through each client's table, which shares the kernel's root entries.
+  - `CP_MEM_TO_MEM` (0x73: flags, destination, source A) and `CACHE_INVALIDATE` work on this A650.
+  - With bank 1 terminating faults (no stall), the CP does not continue past a faulted read. It stops there and nothing after it runs, so a fault leaves the ring stuck. Step 4 can detect it by the fence not landing together with bank 1's FSR; the GPU then stays off until recovery (step 7) exists.
+  - Bank 1's FSR reads 0x400 with no fault (the FORMAT field). The fault mask (`KFContextFaultBits`) already ignores it.
+- **Still open:**
+  - The kernel's pages are in every client table with the same unprivileged attributes. Privileged-only needs `CP_APRIV_CNTL` programming, which nothing does yet; needed before step 5.
+  - A round's `done_us` stops at the start of the status sample that saw the fence, so it reads 0–1 µs. The real time is under one sample.
+- Record: capture source 51 (KGT1, 2,496 B), `tools/kebab-gpuspace-read.py`; the capture protocol's last source is 51.
+- After GPUSPACE the GPU is quarantined for this boot; run 82 stays up without it.
+- **Next:** step 4, faults and hangs. Round 6 is already its first case at the GPU level; step 4 adds detecting faults and hangs from the driver's own path and the IB that waits forever. Asked for before it runs.
+
+## Research: battery level and Bluetooth (2026-12-08, read-only)
 
 Sources: our device tree (`work/wifi-research/kebab-live.dts`), the fork's `docs/BLUETOOTH-*-20261031.md` and kernel tree, and the OnePlus 8 port's `docs/subsystems/power.md` and `bluetooth.md` (fetched read-only; its `HKBattery.cpp`, `instantnoodle_battery.c`, `hk_bt.c` aren't in our checkout).
 
