@@ -1374,6 +1374,9 @@ Risks: heat (hence the guard, and watching the phone); a firmware limit on the t
     - **Boost with the A77 preference:** the only setting that raised the frame rate, by about 12 % (16.2 against 14.3–14.6). Its typical gap is shorter too. On run 49, without the boost, the preference gave only 6–9 %, because threads moved to A77s that were still at low clocks.
     - **Touch-to-frame time** is about 30–40 ms in every test, so the response to a touch-down is not the problem. The roughly 70 ms typical gap (about 14 frames/s) is the CPU renderer's cost per frame.
     - **Heat:** the boost held the cores at their top for the whole of each session (4 boosts, 25.5 s). The hottest sensor read 51 °C after all four tests, well under the 75 °C guard.
+  - **The owner's verdict:** "I actually don't feel better with either boosts. Responsiveness is equally bad. Maybe we can improve on other things and come back later when the gap is smaller."
+    - **Why that's plausible:** a 12 % gain moves the typical gap only from about 70 to 62 ms. At roughly 14–16 frames/s the content trails the finger by several frames whatever the clocks, so the per-frame render cost is what the owner feels.
+    - **Decision:** the boost, the A77 preference and the DDR vote all stay off by default. Their switches stay in, to be tried again once frames are much cheaper (a GPU, or a cheaper CPU render path). The phone stays on run 53 with all three off.
 
 ## Phase 9: Battery level (owner: "Battery level first", 2026-12-08)
 
