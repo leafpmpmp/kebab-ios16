@@ -2019,7 +2019,7 @@ Sources:
 - The user client's own IOKit path first runs from userland at stage 3.
 
 **Steps.** Each is a patch, tested on the host, then a run; each GPU step is asked for.
-1. **Page tables that grow.** Map a fresh BO at a new address in bank 1's table, have the render's command words write into it, unmap it and invalidate. On the phone: GPU writes land in a BO mapped after GPUVM.
+1. **Page tables that grow.** Map a fresh BO at a new address in bank 1's table, have the render's command words write into it, unmap it and invalidate. On the phone: GPU writes land in a BO mapped after GPUVM. **Done (0054, run 79).**
 2. **The lasting interrupt and fence path.** The driver thread, sleeping waits, and many submissions across the ring's wrap (for example 10,000), with latency and throughput numbers.
 3. **Per-client tables.** Two loopback clients with their own tables and ASIDs submit in turn. Neither can reach the other's BOs: a read of the other's address faults.
 4. **Faults and hangs.** Each ends the GPU for that boot.
@@ -2043,6 +2043,34 @@ Sources:
 - Where houji puts each client's GPU addresses (`kClientWindows`), whether its slots share one table, and whether we must widen bank 1's window past 32 bits.
 - The highest bank bit: the Android DT says 16, but it hasn't been checked against this phone's DDR type. It affects UBWC only.
 - Which INTID is bank 1's fault interrupt, if we ever enable it.
+
+**Step 1 done (2026-12-09, run 79; owner: "Yes, start step 1", then "Yes, run the chain and GPUMAP"): 0054, GPUMAP.**
+- **What runs:** console GPUMAP, once per boot after GPUIRQ, under the GPU owner's lock, on the CP GPUIRQ left (ring word 474, fence 6).
+  - A new 16 KiB chunk gives a second-level table under bank 1's empty root entry 0 and a third-level table for 0x20000000.
+  - Two 64 KiB buffers (A, B), each four non-contiguous 16 KiB CPU pages, are mapped as sixteen 4 KiB GPU pages. Before the root entry points at them, the CPU walks the new tables against the OS's own physical addresses.
+  - Round 1: A mapped; the ring calls a command buffer in A's last page (CP_INDIRECT_BUFFER at 0x2000f000), which marks A's other fifteen pages (fence 7).
+  - Round 2: A unmapped, TLBIASID 2 + TLBSYNC, B mapped at the same address; the same call marks B (fence 8). A stale translation or a stale fetch would leave B unmarked or holding round 1's markers.
+  - Round 3: everything unhooked, the TLB invalidated, one fence (9) on the fixed regions alone. The memory is freed only when nothing failed.
+  - `KebabA650GpuBacking` gained `kebab_a650_gpu_backing_table()` (the root table, for the holder of the published token).
+- **Host model** (`t54/host`, kept out of the repo like 0053's): 14 cases, including a TLB that ignores the invalidation (caught in round 2 as CONTENT), a bad leaf (caught by the walk before anything is hooked), a used root entry, a GPU fault, a hang, a stuck TLB sync, refusals and a failed allocation.
+- **On the phone (run 79):** the chain matched run 78 line for line, then GPUMAP returned `result=0 phase=done`.
+  - 15/30/30 markers, no mismatches.
+  - All 32 leaf entries are exactly `pa | 0x0060000000000F63`, and each buffer's CPU pages are scattered.
+  - Root entry 0 went 0 → table → 0; memory freed; no fault and no CP error.
+  - TLB sync completed in 2–4 polls; 3.8 ms in all.
+- **Facts learned:**
+  - The CP fetches command buffers through bank 1's ordinary 4 KiB user mappings (unprivileged, never-executable leaves are fine).
+  - Invalidating by ASID with GPUVM's two stores is enough between unmap and remap; the CP's fetch kept no stale copy.
+  - `rbbm_irq` reads 0 with the mask at 0, even after fences with the interrupt flag (as 0053 found).
+  - Bank 1's FSR reads 0x400 throughout. That is its FORMAT field (AArch64), not a fault; `KFContextFaultBits` already ignores it.
+  - `done_us` (about 250 µs a round) is the cost of the first status sample (many gated register reads), not GPU time. Step 2 needs a cheaper completion check.
+- **Reading the chain's end lines:** only some commands print `result=0;`.
+  - LOWDMA normally ends `result=17 flags=0x419`.
+  - ZAPAUTH, ZAPEXIT and ZAPSTAGE end with `worker=0`; their `terminal;` line or run 78's identical line is the check.
+  - GPURENDER ends `result=0` without `;`.
+- After GPUMAP the CP is idle at ring word 503, fence 9; the interrupt is masked and the SPI disabled.
+- Record: capture source 48 (KGM1, 1,584 B), `tools/kebab-gpumap-read.py`; the capture protocol's last source is 48.
+- **Next:** step 2, the lasting interrupt and fence path; asked for before it runs.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
