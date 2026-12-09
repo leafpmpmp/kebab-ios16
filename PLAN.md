@@ -2021,6 +2021,7 @@ Sources:
 **Steps.** Each is a patch, tested on the host, then a run; each GPU step is asked for.
 1. **Page tables that grow.** Map a fresh BO at a new address in bank 1's table, have the render's command words write into it, unmap it and invalidate. On the phone: GPU writes land in a BO mapped after GPUVM. **Done (0054, run 79).**
 2. **The lasting interrupt and fence path.** The driver thread, sleeping waits, and many submissions across the ring's wrap (for example 10,000), with latency and throughput numbers. **Done (0055, run 80).**
+   - **Between 2 and 3: the cheap CP gate.** **Done (0056, run 81).**
 3. **Per-client tables.** Two loopback clients with their own tables and ASIDs submit in turn. Neither can reach the other's BOs: a read of the other's address faults.
 4. **Faults and hangs.** Each ends the GPU for that boot.
    - Tests: an IB that reads an unmapped address, and an IB that waits forever.
@@ -2095,7 +2096,54 @@ Sources:
 - **What this means for the design:** the device core needs a cheap check for the hot path. The full gate (owner tokens, backing pins, the VM's live check, clock gates, power) runs when the core takes the GPU and when something fails; per access, only what can change underneath (power and the fault registers).
 - Record: capture source 49 (KGF1, 1,344 B), `tools/kebab-gpufence-read.py`; the capture protocol's last source is 49.
 - After GPUFENCE the CP is idle at ring word 871, fence 10,009; the interrupt is masked and the SPI disabled.
-## Research: battery level and Bluetooth (2026-12-08, read-only)
+
+**The cheap CP gate done (2026-12-09, run 81; owner: "Yes, cheap gate first", then "Yes, run chain and GPUFAST"): 0056, GPUFAST.**
+- **What runs:** console GPUFAST, once per boot after GPUFENCE, under the GPU owner's lock.
+  - **Profile:** 64 rounds, each timing every part of the full CP gate alone. Read-only, the same calls the gate makes, nothing else running.
+  - **Run:** GPUFENCE's 10,000 fences again (the same engine, now told where to start and which gate to use), from where GPUFENCE ended (word 871, fence 10,009) to word 215, fence 20,009, 69 wraps.
+  - Every access in the run takes the cheap gate; the full gate runs first, after at most 1,024 cheap passes or 10 ms, at every status sample and at the end.
+- **The cheap gate** keeps the thread context, the GPU owner's lock and every owner's token and book (in memory). It reads what can change underneath: the clock controller's CX and config (before any GPU register), the GPU's power status, and the SMMU's fault status (global and the five context banks).
+  - It leaves to the full gate what changes only through owners the held lock keeps out: the GMU and its resources and interrupt, the bus, the clock branches, the SMMU's programming and the backing's pins.
+- **Host model** (`t56/host`): GPUFENCE's 10 cases unchanged, plus 6. GPUFAST as on the phone (the cadence held, the run's passes counted), GPUFAST before GPUFENCE or after a failed one, a part refusing in the profile (nothing touched or quarantined), the cheap gate refusing mid-run, a full pass refusing mid-run, and an 11 ms cheap pass (the next pass is a full one). It passes repeatedly, four copies in parallel, and under ThreadSanitizer with no races in the new code.
+- **On the phone (run 81):** the chain matched run 80, GPUFENCE ran as in run 80 (full gate 90.7 µs, 2,063 deliveries), then GPUFAST returned `result=0`, profile and run done.
+  - All 10,000 fences retired in order; 2,219 deliveries, none empty or stray; no fault in 9 samples; the mask is 0 and the SPI disabled afterwards.
+  - Gate passes: 12,195 cheap, 24 full. The longest cheap run was 778: the 10 ms limit came before 1,024.
+- **Where the full gate's time goes** (each part alone, averages; 129 µs in all, timed alone; 92 µs inside GPUFENCE):
+
+  | Part | µs |
+  |---|---|
+  | The SMMU's live check (fault status and programming, 23 register reads) | 67.1 |
+  | The VM owner and its parents | 40.0 |
+  | – of which the GMU's interrupt owner | 22.1 |
+  | – of which the GMU's resources after firmware (bus, 3 clock branches) | 16.6 |
+  | – of which the namespace and first attach, the GMU boot gate (memory) | 0.6, 0.4 |
+  | The CP context | 15.2 |
+  | – of which the backing's pins (every page of 7 pools) | 13.7 |
+  | The clock gates (12 registers) | 5.9 |
+  | The GPU's power (5 registers) | 2.5 |
+  | The thread check | 0.1 |
+  | **The cheap gate** | **16.0** (11.6 in the run) |
+
+- **Numbers, GPUFAST against GPUFENCE (averages):**
+
+  | | GPUFENCE (run 80) | GPUFAST (run 81) |
+  |---|---|---|
+  | One gate pass | 91.8 µs | 11.6 µs cheap, 115 µs full |
+  | A submission | 90.3 µs | 12.4 µs |
+  | A delivery's service | 108.7 µs | 17.8 µs |
+  | WPTR store to the handler | 4.4 µs | 4.3 µs |
+  | WPTR store to the driver thread | 15.9 µs | 18.9 µs |
+  | WPTR store to the submitter | 138 µs | 48.8 µs |
+  | One at a time | 246 µs per fence | 63.8 µs per fence |
+  | 128 in flight | 11,213 fences/s | **72,307 fences/s** |
+
+- **Facts learned:**
+  - The SMMU's registers are the slow ones. Its live check is half the full gate; the GPU's and the clock controller's registers cost about 0.5 µs a read. Each SMMU read through the VM owner also repeats the VM's memory checks (0.6 µs).
+  - The cheap gate is now most of a submission (11.6 of 12.4 µs). If it matters later, the SMMU fault status could be read without the per-read VM checks, or once per delivery instead of per access. Not needed for steps 3–7.
+  - Waking the submitter now takes about 30 µs after the driver thread runs, where it took 120 µs; the interrupt path itself did not change.
+- Record: capture source 50 (KGF1 for the run, then KGS1, 3,456 B), `tools/kebab-gpufence-read.py` reads both; the capture protocol's last source is 50.
+- After GPUFAST the CP is idle at ring word 215, fence 20,009; the interrupt is masked and the SPI disabled.
+- **Next:** step 3, per-client tables; asked for before it runs.## Research: battery level and Bluetooth (2026-12-08, read-only)
 
 Sources: our device tree (`work/wifi-research/kebab-live.dts`), the fork's `docs/BLUETOOTH-*-20261031.md` and kernel tree, and the OnePlus 8 port's `docs/subsystems/power.md` and `bluetooth.md` (fetched read-only; its `HKBattery.cpp`, `instantnoodle_battery.c`, `hk_bt.c` aren't in our checkout).
 
