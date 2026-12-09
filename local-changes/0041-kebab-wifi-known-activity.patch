@@ -1,0 +1,11 @@
+--- a/bsd/dev/kebab_wifi_known.c
++++ b/bsd/dev/kebab_wifi_known.c
+@@ -45,6 +45,8 @@
+ 	"/private/var/preferences/SystemConfiguration/com.apple.wifi.plist",
+ 	"/private/var/preferences/SystemConfiguration/com.apple.wifi-networks.plist",
+ 	"/private/var/preferences/SystemConfiguration/com.apple.wifi-private-mac-networks.plist",
++	/* kebab 0041: the XPC activity scheduler's record, for wifid's ListMigrationActivity */
++	"/private/var/root/Library/Preferences/com.apple.xpc.activity2.plist",
+ };
+ 
+ void

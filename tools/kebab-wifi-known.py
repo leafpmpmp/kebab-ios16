@@ -6,8 +6,10 @@ the phone's Wi-Fi addresses ('MMM..'). This decoder hides the rest of what must 
 prints anything: any other address (an access point's), other networks' names, and places
 (latitude, longitude). Dates are printed as they are, so is everything else.
 
-usage: kebab-wifi-known.py CONSOLE_LOG [--raw-out DIR]
+usage: kebab-wifi-known.py CONSOLE_LOG [--raw-out DIR] [--file N] [--match REGEX]
   --raw-out DIR   also write each file's bytes (as the kernel printed them) to DIR, for a closer look
+  --file N        only file N (0 known networks, 1 com.apple.wifi.plist, ..., 4 the XPC activity record)
+  --match REGEX   only the parts whose key matches (case ignored), each with the keys that lead to it
 """
 import argparse
 import datetime
@@ -122,15 +124,34 @@ def show(value, key='', depth=0, out=None):
         out.append(f'{pad}{label}{value!r}')
 
 
+def find(value, pattern, trail, found):
+    """the parts of value whose key matches: (trail of keys, key, value)"""
+    if isinstance(value, dict):
+        items = value.items()
+    elif isinstance(value, list):
+        items = ((f'#{i}', v) for i, v in enumerate(value))
+    else:
+        return
+    for k, v in items:
+        if isinstance(k, str) and pattern.search(k):
+            found.append((trail, k, v))
+        else:
+            find(v, pattern, trail + [clean_key(k)], found)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('log', type=Path)
     parser.add_argument('--raw-out', type=Path)
+    parser.add_argument('--file', type=int)
+    parser.add_argument('--match')
     args = parser.parse_args()
     files = read_files(args.log)
     if not files:
         raise SystemExit('no complete WIFIKNOWN dump in that log')
     for n in sorted(files):
+        if args.file is not None and n != args.file:
+            continue
         path, header, data = files[n]
         print(f'== file {n}: {path}, {len(data)} bytes; overwritten: {header}')
         if args.raw_out:
@@ -142,7 +163,15 @@ def main():
             print(f'   does not decode: {type(e).__name__}: {e}')
             continue
         out = []
-        show(value, '', 1, out)
+        if args.match:
+            found = []
+            find(value, re.compile(args.match, re.I), [], found)
+            for trail, k, v in found:
+                out.append('  ' + ' / '.join(trail + [clean_key(k)]))
+                show(v, '', 2, out)
+            out.append(f'  ({len(found)} parts match)')
+        else:
+            show(value, '', 1, out)
         print('\n'.join(out))
 
 
