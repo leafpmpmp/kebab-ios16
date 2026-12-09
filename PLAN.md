@@ -1316,12 +1316,50 @@ Risks:
 - Also seen in the hang, unrelated: `SafariBookmarksSyncAgent` refused at launch (Launch Constraint Violation), the App cryptex case that parked Safari.
 - **Research brief for outside help:** `research/gemini-wifid-autojoin.md` (the owner hands it to Gemini). It covers what unified auto-join reads, how to force the migration, dasd's conditions, reading iOS's logs offline, and what the record's values mean.
 
+**Safari's black page and stuck bar (owner's video, 2026-12-09: "the safari window is black but when I pinch it it renders… it varies run-by-run")**
+
+- **From run 66's unified log** (its Persist file pulled on run 69 and decoded on the Mac; format strings only): Safari committed the load 0.4 s after launch, but `-[WKWebView _updateVisibleContentRects:]` kept logging "have not received a commit … after visible content rect update" until the first layer-tree commit, **30.34 s after the load** (16:59:08.111 → 16:59:38.453). The earlier launch in the same log: 30.29 s. The owner's pinch at 16:59:37 just preceded it.
+- **Live on run 69** (`WEBKIT?` every 3.5 s for 95 s, `logs/p69btoff-wk.txt`):
+  - WebContent's `RemoteLayerTreeDrawingArea::updateRendering` waited in `RemoteImageBufferProxyFlusher::flush()` for the GPU process.
+  - The GPU process's renderer (`RemoteDisplayListRecorder::flushContext` → `CA::CG::ContextDelegate::operation_`) waited in `dispatch_sync` on CoreAnimation's render queue. That queue's thread slept in `usleep` inside `CAMetalContextCreate`'s `dispatch_once` (from `CA::CG::AccelRenderer::acquire`). Both were released between 17:59:03 and 17:59:06.
+- **The wait** (QuartzCore 20H392, `___CAMetalContextCreate_block_invoke`): `IOServiceGetMatchingServices(IOServiceMatching("IOAcceleratorES"))` every 100 ms (`usleep(0x186a0)`), at most 300 times, then `MTLCreateSystemDefaultDevice`. With no GPU driver, **the first accelerated drawing in each process waits 30 s**. IOMISS: `com.apple.WebKit find-all ProviderClass:IOAcceleratorES x302`, and the same for backboardd at boot.
+- **Everything that matches `IOAcceleratorES`** in the 20H392 shared cache:
+  - Metal's `MTLRegisterDevices` skips a service without `MetalPluginName` (`getMetalPluginClassForService` returns nil).
+  - OpenGL ES's `eagl_init` hands the service to GLEngine; on failure it unloads GLEngine and reports no GL.
+  - The rest only read statistics: IOAccelMemoryInfo, GPURawCounter, SpriteKit's and SceneKit's performance statistics, ConditionInducer, DVTInstrumentsFoundation.
+- **0048 (`tools/patch-kebab-no-accelerator.py`):** a registered service of class `KebabNoAccelerator`, a subclass of a class named `IOAcceleratorES`, attached to the platform expert next to the CPU scaler.
+  - It has no `MetalPluginName` and no user client: opens are refused with `kIOReturnUnsupported`, and the first 16 are logged.
+  - Neither the kernel nor its prelinked kexts had a class of that name.
+  - Kernel 67 = kernel 66 + 0048 (`kernel.macho` `824f4d39…`, `prelink.bin` `425d7ee0…`, unmuted `e2eb711c…`).
+- **Run 70** (`kebab-p70noaccel.img` `7c9ebd1f…`, `logs/p70noaccel.log`, 18:11):
+  - No `IOAcceleratorES` miss from any process.
+  - Gone from backboardd: 302 `find-all` lookups, 4,136 `find-one`, and as many for `IOAcceleratorESLegacy`.
+  - Nothing opened the service. 0048's boot line doesn't reach the USB console (early `IOLog`).
+- **Owner: "progress bar is stuck again".** `WEBKIT?` showed two waits, one on the other:
+  - MobileSafari's main thread is in `-[WBSHistoryItem lastVisit]`: a `dispatch_sync` onto History's queue, from `-[History _webView:didNavigateWithNavigationData:]`.
+  - That queue is held by `-[WBSHistoryServiceStore loadWithCompletionHandler:]`, waiting on a group (`waitForGroupOrStopCondition`) for `com.apple.Safari.History`. AMFI refuses that daemon (the App cryptex case).
+  - launchd keeps the request queued across its retries, so neither a reply nor an error comes: bluetoothd's pattern.
+  - **Not 0048:** run 69's snapshots show the main thread in that same wait, unmoved (0.99 s of CPU), for all 95 s of the black-page test. That test hit both waits.
+  - Run 69's refusals: `SafariBookmarksSyncAgent` 311, `webbookmarksd` 311, `com.apple.Safari.History` 77.
+- **The fix: the three refused App cryptex jobs added to launchd's disabled list.** They are `com.apple.Safari.History`, `com.apple.WebBookmarks.webbookmarksd` and `com.apple.SafariBookmarksSyncAgent`, all system LaunchDaemons running as `mobile`.
+  - A disabled job registers no services, so Safari's requests fail at once. The daemons can't run anyway.
+  - Undo: a blob back to the 543-byte list, which is kept on the phone as the backup below.
+  - `tools/kebab-launchd-disabled.py` was run on the 543-byte list (`77e59af5…`, from `launchd-disabled-bt.blob`; run 70 measured it on the phone as "already-applied"). Result: 703 bytes (`afba2b9d…`), 8 → 11 entries, none changed.
+  - `kernel.macho-srgb-saf.adt` `c6f477d6…` (from `af9a549d…`): the property grows from 623 to 783 bytes.
+- **Run 71** (kernel 67 + `kernel.macho-srgb-saf.adt`, `kebab-p71safari.img` `df76eb50…`, `logs/p71safari.log`, 18:22):
+  - The kernel wrote the backup `disabled.plist.hios-before-77e59af5` (`result=0`), then the new list (`rewritten-with-backup old-bytes=543 new-bytes=703`).
+  - Auto-join 78 s after `fastboot reboot`.
+  - **0 Launch Constraint Violations** (run 69: 699). No `IOAcceleratorES` miss.
+  - **Owner: "It's the best it's ever been. Previously it mostly load apple.com only, now I tried three and all of them works, and quite a lot faster."** The image to keep on the phone is now `kebab-p71safari.img`.
+  - Still seen, not looked at: MobileSafari is refused the CPU scaler once (`open KebabSoftwareScaler type 0 -> 0xe00002e2`), because 0031 admits only backboardd and SpringBoard. Probably Safari's tab snapshots.
+  - Safari still has no history and no bookmark sync, because those daemons can't run. That was already so.
+
 **Milestones:**
 1. **Power and PCIe link.** Extend the VRM allow-list (S6A, S4A, S5A, S8C, L5C, L9A, L5A) and add ARC for `cx.lvl`; NORTH-tile TLMM writes for GPIO20/79/80/81 (keep BT_EN GPIO21 low, ≥100 ms between them); GDSC, clocks, BCR resets, PARF, the DTB's PHY sequence, LTSSM. Staged console commands. **Done when** config space reads `17cb:1101`. Never touch a PCIe0 register while its GDSC is off (NoC error → crash dump).
 2. **IOMMU, MSI, DMA, MHI.** **DONE 2026-12-07 (run 14: FW_INIT_DONE).** Our RAM is above 4 GiB and ath11k uses a 32-bit DMA mask for QCA6390, so the chip needs its own SMMU context (SID 0x1c01, stage-1 4K tables, IOVA below 4 GiB) without disturbing the display's CB5 or the UFS bypass domain. Contiguous DMA pool, MSI to GICD SETSPI (poll first, as the donor also does), MHI host, BHI/BHIe for `amss.bin`, mission mode. **Done when** QRTR/QMI reports the firmware ready.
 3. **ath11k.** **DONE 2026-12-07 (run 16: a scan heard 53 access points).** Build ath11k + LinuxKPI + `lx` into our kernel, audit for 4K-page assumptions, deliver firmware. **Done when** a scan prints networks on the console.
 4. **iOS.** en0, Apple80211 ioctls, IORegistry stand-ins, wifid under the real Sandbox/AMFI, MAC from persist. **Done when** Settings lists networks, joins WPA2, gets DHCP, and Safari loads a page.
-   **Network part DONE 2026-12-08 (runs 17–24).** Wi-Fi starts at boot. wifid runs under the real Sandbox/AMFI. Settings lists networks and joined the owner's WPA3 (SAE) network. DHCP, traffic (321 MB on run 18), auto-join after a reboot, and apps on the network (Maps search, TV). **Safari loads pages, slowly, without those daemons (run 54, 2026-12-09; see "Wi-Fi polish").** **Safari was parked (owner, 2026-12-08):** its History and bookmark daemons are in the App cryptex, whose launch constraint (category 1) needs a cryptex volume authorized by Apple's per-device ticket. The App cryptex is staged and mounted (0019, 0020), but AMFI still refuses them, and the only route left is an exception to that check, which the owner declined.
+   **Network part DONE 2026-12-08 (runs 17–24).** Wi-Fi starts at boot. wifid runs under the real Sandbox/AMFI. Settings lists networks and joined the owner's WPA3 (SAE) network. DHCP, traffic (321 MB on run 18), auto-join after a reboot, and apps on the network (Maps search, TV). **Safari loads pages, slowly, without those daemons (run 54, 2026-12-09; see "Wi-Fi polish").** **Fast and reliable since run 71 (2026-12-09; see "Safari's black page and stuck bar").** **Safari was parked (owner, 2026-12-08):** its History and bookmark daemons are in the App cryptex, whose launch constraint (category 1) needs a cryptex volume authorized by Apple's per-device ticket. The App cryptex is staged and mounted (0019, 0020), but AMFI still refuses them, and the only route left is an exception to that check, which the owner declined.
 5. **Robustness.** Keep system sleep off while Wi-Fi is up at first (the donor's firmware crashes on resume); then sleep, throughput, auto-join.
 
 ## Phase 8: CPU clocks and a thermal guard (2026-12-08)
