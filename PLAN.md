@@ -1277,7 +1277,13 @@ Risks:
 - **Rejoin after a loss (owner: "Yes, test rejoin", run 66, 16:43):** console `WIFILOSS` twice, 20 s apart, with nobody touching the phone.
   - Each time: link down, the lost network left, wifid's `DEAUTH` query answered, a scan of the network's 2 channels, then **`ASSOCIATE` and result 1, 3 s after the loss**. wifid stayed pid 42, and traffic carried on (6 frames sent during the gap were dropped).
   - Runs 54 and 55 got the same scans and no join. So the cause was the same as at boot: every candidate refused below +7 dBm (0043), and, once one passed, wifid's crash on a saved network (0044).
-  - Not tested: a real outage (access point off, or out of range). Then the scans find nothing, and wifid's retry schedule decides when it comes back.
+- **A real outage (owner's phone hotspot, run 66, about 16:47–16:50; the home network's Auto-Join turned off for the test):**
+  - The owner joined the hotspot by hand (2.4 GHz, channel 11, a private address of its own), then turned it off for a minute or two and on again.
+  - **Off:** the hotspot let us go (disassociation and deauthentication, reason 1). The loss reached iOS, and wifid asked to join it again at once. The driver's directed scans (6 per attempt) didn't find it, so the attempt failed (result 2). A second attempt the same way, with background scans and a passive 36-channel scan between.
+  - **On again:** the third attempt found it, now on channel 6 at −18 dBm, and joined (result 1).
+  - No touch between the loss and the rejoin, wifid stayed pid 42, no crash. So iOS comes back by itself after a real outage too.
+  - Console lines have no times, so the gap isn't measured. One `net: so far` line falls inside it.
+  - While the phone is on another network, the log reader blanks that network's name, not the home one. Pull iOS logs only after it's back on the home network.
 - **Research brief for outside help:** `research/gemini-wifid-autojoin.md` (the owner hands it to Gemini). It covers what unified auto-join reads, how to force the migration, dasd's conditions, reading iOS's logs offline, and what the record's values mean.
 
 **Milestones:**
