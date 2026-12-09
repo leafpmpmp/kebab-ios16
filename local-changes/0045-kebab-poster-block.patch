@@ -1,0 +1,70 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2188,6 +2188,56 @@
+ 
+ 
+ /*
++ * kebab 0045: executables this port doesn't start. The Astronomy wallpaper draws only with Metal;
++ * with no GPU it throws on a nil Metal buffer, and PosterBoard's gallery refresh starts it again
++ * about every 5 s for as long as the phone is on.
++ */
++static const char *const kebab_refused_paths[] = {
++	"/System/Library/CoreServices/AegirProxyApp.app/PlugIns/AegirPoster.appex/AegirPoster",
++};
++static uint32_t kebab_refused_count;
++
++static bool
++kebab_exec_refused(vnode_t vp)
++{
++	const char *name = vnode_getname(vp);
++	bool refused = false;
++	char *path;
++	int length = MAXPATHLEN;
++
++	if (name == NULL) {
++		return false;
++	}
++	/* (the last part of the name first, so that other programs cost no path lookup) */
++	if (strcmp(name, "AegirPoster") != 0) {
++		vnode_putname(name);
++		return false;
++	}
++	vnode_putname(name);
++	path = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	if (path == NULL) {
++		return false;
++	}
++	if (vn_getpath(vp, path, &length) == 0) {
++		for (unsigned i = 0; i < sizeof(kebab_refused_paths) / sizeof(kebab_refused_paths[0]); i++) {
++			if (strcmp(path, kebab_refused_paths[i]) == 0) {
++				refused = true;
++				break;
++			}
++		}
++	}
++	if (refused) {
++		uint32_t count = os_atomic_inc(&kebab_refused_count, relaxed);
++
++		if (count == 1 || count % 100 == 0) {
++			printf("KEBAB EXEC REFUSED: %s (it draws only with Metal, and there is no GPU): %u times\n", path, count);
++		}
++	}
++	kfree_data(path, MAXPATHLEN);
++	return refused;
++}
++
++/*
+  * exec_activate_image
+  *
+  * Description:	Iterate through the available image activators, and activate
+@@ -2287,6 +2337,10 @@
+ 	if (error) {
+ 		goto bad;
+ 	}
++	if (kebab_exec_refused(imgp->ip_vp)) {        /* kebab 0045 */
++		error = EPERM;
++		goto bad;
++	}
+ 
+ 	/* Copy; avoid invocation of an interpreter overwriting the original */
+ 	if (once) {

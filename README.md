@@ -34,7 +34,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 |---|---|
 | `PLAN.md` | The route map and the full progress log, phase by phase |
 | `tools/` | Image tools (`kebab-adt.py`, `kebab-payload.py`, `kebab-bootimg.sh`, `kebab-trust-bundle.py`, `kebab-userdata.py`, …), console and capture (`kebab-console.py`, `kebab-capture.py`), offline-Setup helpers, the compat-patch generators (`patch-kebab-*.py`) and the C sources they add (`kebab_wifi_*.c`, `kebab_lx.c`), and the ath11k build (`kebab-mk-ath11k.sh`) |
-| `local-changes/` | The generated patches: `0006`–`0044` for the kernel, `lx-*` for the Wi-Fi runtime (applied by `kebab-mk-ath11k.sh`), plus the UEFI, DarwinBoot and Preboot diffs |
+| `local-changes/` | The generated patches: `0006`–`0045` for the kernel, `lx-*` for the Wi-Fi runtime (applied by `kebab-mk-ath11k.sh`), plus the UEFI, DarwinBoot and Preboot diffs |
 | `build-records/` | One JSON per boot image: kernel arguments, hashes of the kernel, ADT and trust cache |
 | `owner/` | The owner-manifest (the private platform seed next to it is not committed) |
 
@@ -80,6 +80,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 | 0042 | Console `LOGLS` and `LOGGET`: list iOS's unified-log folders and send a log file through the console (LZ4 chunks unpacked; the joined network's name and passphrase, also as hex, and the phone's addresses overwritten); `tools/kebab-log-pull.py` and `tools/kebab-logarchive.py` rebuild a `.logarchive` on the Mac |
 | 0043 | Answers Apple80211 `RSSI_BOUNDS` (106), wifid's auto-join floor (−80 dBm) |
 | 0044 | Sets `/chosen`'s `mac-address-wifi0` to the radio's address when the interface is made, so MobileGestalt's `WifiAddressData` isn't empty; wifid crashed on joining a known network without it. With 0043, iOS auto-joins, after a reboot too (run 65). The log reader also overwrites an address in Foundation's `<0a1b2c3d 4e5f>` form |
+| 0045 | Refuses to execute the Astronomy wallpaper extension (`AegirPoster`): it draws only with Metal, threw on a nil Metal buffer with no GPU, and PosterBoard's gallery refresh restarted it about every 5 s |
 | lx-0001 | Wi-Fi runtime: a join the access point drops before it completes fails (and is tried once more), and a lost network's association is taken down in the firmware at once |
 | lx-0002 | Wi-Fi runtime: a 5 GHz access point is preferred (10 dB) when heard at −70 dBm or better; one that dropped a join is passed over for a minute; a join left unanswered after "come back later" is started over once |
 | lx-0003 | Wi-Fi runtime: a drop during the handshake after SAE has proved the passphrase is retried on another access point instead of reported as a wrong passphrase; the 5 GHz preference is 20 dB at −75 dBm or better |

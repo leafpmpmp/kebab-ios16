@@ -1268,6 +1268,12 @@ Risks:
   - **Cost:** a launch and a crash every ~5 s, for as long as the phone is on (CPU, battery), and the unified log fills faster, so older evidence rotates away sooner. Run 20's did.
   - **Not fixable inside the extension** (Apple's code, Apple's trust caches). Ways out: a GPU with Metal (the pending GPU decision), or keeping the extension from launching (Astronomy would then be missing or blank in the gallery; it can't render here anyway).
 - **Pulling a later boot's log needs that boot's `timesync` file:** with the one pulled on the boot before, `log show` decoded 4 lines.
+- **0045 (`tools/patch-kebab-poster-block.py`), owner: "Block it for now":** `exec_activate_image` refuses (`EPERM`) to execute `AegirPoster`, matched by its full path after the usual permission check. The kernel prints `KEBAB EXEC REFUSED` on the first refusal and every 100th. Kernel-only: undo by building without it. Kernel 64 = 0042 + 0043 + 0044 + 0045.
+- **Run 66** (`kernel.macho` `18daf182…`, `prelink.bin` `f8838e1f…`, unmuted `2ae14daa…`; `kebab-p66poster.img` `0276a447…`, `logs/p66poster.log`, `logs/p66archive`, 16:06):
+  - Auto-join as on run 65: `ASSOCIATE` 75 s after `fastboot reboot`, no touch, private address, wifid one process, traffic both ways.
+  - The gallery refresh came at 16:11 (5 minutes after boot, as before; 335 snapshot starts). Astronomy's 60 launches all failed in that minute (`Bootstrapping failed`, then `Finished with error`), and **PosterBoard then stopped**: no message from it from 16:12 to 16:16:42, the end of the pull. On run 65's reboot it had retried 12 times a minute without end, crashing each time.
+  - No uncaught exception from any process. Exec lines in 10 minutes: 825 (846 on run 65's reboot), so the loop was a small part of the launches.
+  - Astronomy is now missing or blank in the wallpaper gallery. Choosing it would give a blank Lock Screen until there's a GPU.
 - **Research brief for outside help:** `research/gemini-wifid-autojoin.md` (the owner hands it to Gemini). It covers what unified auto-join reads, how to force the migration, dasd's conditions, reading iOS's logs offline, and what the record's values mean.
 
 **Milestones:**
