@@ -8,6 +8,8 @@ time references: this writes them from the header chunk of the oldest log file (
 continuous time and wall time), with the end far ahead. Tested on the Mac's own logs, where the
 archive then shows every line, unpacked chunk sets ("bv4-") included.
 
+One boot per folder: with two, `log show` printed only the oldest one's lines, so this refuses.
+
 usage: kebab-logarchive.py DIR
 """
 import plistlib
@@ -40,6 +42,10 @@ def main():
     refs = [r for p in root.glob('*/*.tracev3') if (r := header(p))]
     if not refs:
         sys.exit(f'{root}: no log files with a header')
+    # `log show` printed nothing from the second boot of a two-boot archive (run 64): one boot each
+    boots = {r['UUID'] for r in refs}
+    if len(boots) > 1:
+        sys.exit(f'{root}: the log files come from {len(boots)} boots; give each boot a folder of its own')
     oldest = min(refs, key=lambda r: r['WallTime'])
     end = dict(oldest, ContinuousTime=oldest['ContinuousTime'] + 10**15, WallTime=oldest['WallTime'] + 10**17)
     info = {'OSArchiveVersion': 4, 'EndTimeRef': end}

@@ -1,0 +1,65 @@
+--- a/bsd/dev/kebab_wifi_known.c
++++ b/bsd/dev/kebab_wifi_known.c
+@@ -21,7 +21,7 @@
+ 
+ #define FILE_MOST       (512u * 1024u)
+ #define LINE_BYTES      48u
+-#define FORMS           (4 + 2 * 3 + 2 * 7)   /* kebab 0042: and the name and passphrase as hex text, 3 ways each */
++#define FORMS           (4 + 2 * 3 + 2 * 9)   /* kebab 0042: and the name and passphrase as hex text, 3 ways each; 0044: 9 per address */
+ 
+ void kebab_wifi_known_secret(const uint8_t *name, unsigned name_length, const uint8_t *key, unsigned key_length,
+     const uint8_t private_address[6]);
+@@ -69,13 +69,17 @@
+ 	lck_mtx_unlock(&known_lock);
+ }
+ 
+-/* an address in the ways it is written: raw; "0a:1b:..", in small and capital letters; "a:1b:.." (ether_ntoa); and without colons */
++/*
++ * an address in the ways it is written: raw; "0a:1b:..", in small and capital letters; "a:1b:.." (ether_ntoa); without colons;
++ * and as Foundation prints 6 bytes, "0a1b2c3d 4e5f" (kebab 0044)
++ */
+ static unsigned
+ address_forms(struct form *out, const uint8_t address[6])
+ {
+ 	static const char *const formats[] = {
+ 		"%02x:%02x:%02x:%02x:%02x:%02x", "%02X:%02X:%02X:%02X:%02X:%02X", "%x:%x:%x:%x:%x:%x", "%X:%X:%X:%X:%X:%X",
+ 		"%02x%02x%02x%02x%02x%02x", "%02X%02X%02X%02X%02X%02X",
++		"%02x%02x%02x%02x %02x%02x", "%02X%02X%02X%02X %02X%02X",
+ 	};
+ 	unsigned n = 0;
+ 
+--- a/iokit/Kernel/HKWLAN.cpp
++++ b/iokit/Kernel/HKWLAN.cpp
+@@ -24,6 +24,7 @@
+  * IO80211Family and IONetworkingFamily name theirs; neither has anything but properties.
+  */
+ 
++#include <IOKit/IODeviceTreeSupport.h>   /* kebab 0044 */
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IOService.h>
+@@ -108,6 +109,24 @@
+ 		controller->setProperty("IOMACAddress", mac);
+ 		mac->release();
+ 	}
++	/*
++	 * kebab 0044: MobileGestalt's WifiAddressData reads /chosen's mac-address-wifi0 (iBoot puts it
++	 * there from syscfg). Without it wifid's hardware address is NULL, and its join of a known
++	 * network dies putting that into PRIVATE_MAC_ADDRESS_VALUE.
++	 */
++	{
++		IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++
++		if (chosen != NULL) {
++			if ((mac = OSData::withBytes(address, 6)) != NULL) {
++				chosen->setProperty("mac-address-wifi0", mac);
++				mac->release();
++			}
++			chosen->release();
++		} else {
++			IOLog("HKWLAN: no /chosen, so MobileGestalt has no Wi-Fi address\n");
++		}
++	}
+ 	controller->setProperty("IOBuiltin", true);
+ 	if ((controller = (IO80211Controller *) publish(controller, platform, "HKWLANController")) == NULL) {
+ 		wlan->release();

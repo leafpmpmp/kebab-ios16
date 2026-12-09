@@ -2,7 +2,7 @@
 """Capture the kebab kernel's USB CDC-ACM console to a log file.
 
 Only one program may hold the port, so this is the single capturer. It waits
-for the console (USB VID 0x1209, else any /dev/ttyACM*), appends everything to
+for the console (USB 1209:0001, nothing else), appends everything to
 the log with the raw bytes untouched, and reopens the port when the phone
 resets. To send a console command (for example FASTBOOT after a panic), drop a
 file into --send-dir: its bytes are written to the port and the file is renamed
@@ -11,7 +11,6 @@ to *.sent.
 usage: kebab-console.py --log boot.log [--send-dir DIR] [--max-seconds 900]
 """
 import argparse
-import glob
 import time
 from pathlib import Path
 
@@ -20,11 +19,12 @@ from serial.tools import list_ports
 
 
 def find_port():
+    # Only the phone's console. Falling back to any /dev/ttyACM* (as this did) took another board's
+    # port while the phone sat in fastboot, and kept it: the phone's console was never opened.
     for port in list_ports.comports():
-        if port.vid == 0x1209:
+        if port.vid == 0x1209 and port.pid == 0x0001:
             return port.device
-    ports = sorted(glob.glob('/dev/ttyACM*'))
-    return ports[0] if ports else None
+    return None
 
 
 def main():
