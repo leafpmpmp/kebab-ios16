@@ -1,0 +1,96 @@
+--- a/bsd/dev/KebabGpuCxMxOwner.inc
++++ b/bsd/dev/KebabGpuCxMxOwner.inc
+@@ -12,6 +12,15 @@
+ static uint64_t kebab_gpu_pinned_rail_floor(void);
+ static KebabGpuCxMxRecord kebab_gpu_cxmx_last_failure;
+ static uint32_t kebab_gpu_cxmx_has_failure;
++/* kebab 0050: TCS1 cmd0 keeps the last command this owner sent (touch, Wi-Fi or DDR). Accept it only
++ * if our tables produce exactly that command and its used_mask bit is set; never an ARC address. */
++static int kebab_gpu_cxmx_own_command(uint32_t msgid,uint32_t addr,uint32_t data,uint32_t used)
++{
++ kebab_rpmh_cmd cmd={msgid,addr,data};uint32_t bit;
++ if(((addr>>16)&15u)==3u || !kebab_rpmh_cmd_allowed(&cmd))return 0;
++ bit=kebab_rpmh_cmd_bit(&cmd);
++ return bit!=0 && (used&bit)==bit;
++}
+ int kebab_rpmh_gpu_cxmx(unsigned action,const KebabGpuCxMxIo *io,const KebabGpuCxMxBinding *binding,KebabGpuCxMxRecord *out)
+ {
+  uint32_t before,dead,used_mask;int result=22;
+@@ -31,7 +40,7 @@
+  } else if(kebab_gpu_cxmx_ledger.complete) {
+   if(before==UINT32_MAX)result=75;else {++kebab_gpu_cxmx_ledger.refs;result=0;}
+  } else {
+-  result=KebabGpuCxMxRun(io,binding,(uint32_t)__atomic_load_n(&kebab_rpmh_global_lock.used,__ATOMIC_ACQUIRE),used_mask,&kebab_gpu_cxmx_ledger,out);
++  result=KebabGpuCxMxRun(io,binding,(uint32_t)__atomic_load_n(&kebab_rpmh_global_lock.used,__ATOMIC_ACQUIRE),used_mask,&kebab_gpu_cxmx_ledger,out,kebab_gpu_cxmx_own_command);
+  }
+  if(kebab_gpu_cxmx_ledger.quarantined)__atomic_store_n(&kebab_rpmh_global_lock.dead,1,__ATOMIC_RELEASE);
+  out->same_native_owner=1;out->owner_dead=(uint32_t)__atomic_load_n(&kebab_rpmh_global_lock.dead,__ATOMIC_ACQUIRE);out->owner_used_mask=used_mask;
+--- a/osfmk/kern/KebabGpuCxMxReassert.h
++++ b/osfmk/kern/KebabGpuCxMxReassert.h
+@@ -85,11 +85,14 @@
+ }
+ /* Fixed reviewed boot shape. Exact 676-word binding adds the remaining
+  * register/configuration checks; absence of an enabled slot is not ownership. */
+-static inline int KebabGpuCxMxBaseline(const KebabRscQueryRecord *q,uint32_t used)
++/* kebab 0050: own(msgid,address,data,used) is 1 only for a command the caller's own RPMh owner
++ * provably sent (exactly a table command, its used_mask bit set). NULL keeps the fork's exact rule. */
++typedef int (*KebabGpuCxMxOwnCommand)(uint32_t,uint32_t,uint32_t,uint32_t);
++static inline int KebabGpuCxMxBaseline(const KebabRscQueryRecord *q,uint32_t used,KebabGpuCxMxOwnCommand own)
+ {
+  unsigned t,s;const uint32_t *p;
+  if(q->result || q->valid_words[0]!=676 || q->valid_words[1]!=676 || q->stable_words!=676 ||
+- q->num_tcs!=8 || q->num_commands!=16 || q->irq_status || (q->irq_enable&2) || used!=5)return 0;
++ q->num_tcs!=8 || q->num_commands!=16 || q->irq_status || (q->irq_enable&2) || (own?(used&5u)!=5u:used!=5))return 0;
+  p=&q->sample[0][4];
+  if(p[0] || p[1]!=0x1010000 || p[2]!=1 || p[3]!=3)return 0;
+  for(s=0;s<2;s++)if(p[4+s*5]!=0x10108 || p[5+s*5]!=(s?0x30010u:0x30000u) || p[6+s*5]!=5 || p[7+s*5]!=0x10101)return 0;
+@@ -102,12 +105,26 @@
+    if(((address>>16)&15)==3 && !(t==0 && s<2))return 0;
+    if(t==0 && s<2)continue;
+    if(t==1 && s==0) {
+-    if(p[4]!=0x10108 || address!=0x42f04 || p[6]!=1 || (status!=0 && status!=0x10101))return 0;
++    /* kebab 0050: the fork's touch ENABLE, or the last command our own owner sent */
++    if((status!=0 && status!=0x10101) ||
++     ((p[4]!=0x10108 || address!=0x42f04 || p[6]!=1) && !(own && own(p[4],address,p[6],used))))return 0;
+    } else if(status)return 0;
+   }
+  }
+  return 1;
+ }
++/* kebab 0050: the binding's 676 words, except TCS1 cmd0's message, address and data when they
++ * are our own owner's last command (Baseline has already required that or the fork's value). */
++static inline int KebabGpuCxMxDiffers(const KebabGpuCxMxBinding *b,const KebabRscQueryRecord *q,uint32_t used,KebabGpuCxMxOwnCommand own)
++{
++ unsigned i;const uint32_t *p=&q->sample[0][4+84];
++ int ours=own && own(p[4],p[5],p[6],used);
++ for(i=0;i<KebabRscQueryWords;i++) {
++  if(ours && i>=4+84+4 && i<=4+84+6)continue;
++  if(b->expected[i]!=q->sample[0][i])return 1;
++ }
++ return 0;
++}
+ static inline int KebabGpuCxMxFresh(KebabGpuCxMxContext *c)
+ {
+  uint32_t status,irq,idle;
+@@ -158,7 +175,7 @@
+  return KebabGpuCxMxClearOwnIrq(c);
+ }
+ static inline int KebabGpuCxMxRun(const KebabGpuCxMxIo *io,const KebabGpuCxMxBinding *binding,
+- uint32_t owner_used,uint32_t used_mask,KebabGpuCxMxLedger *ledger,KebabGpuCxMxRecord *r)
++ uint32_t owner_used,uint32_t used_mask,KebabGpuCxMxLedger *ledger,KebabGpuCxMxRecord *r,KebabGpuCxMxOwnCommand own)
+ {
+  KebabGpuCxMxContext c;KebabRscQueryIo query;unsigned i;int result=22;
+  if(!r)return 22;KebabGpuCxMxInitRecord(r);
+@@ -167,8 +184,10 @@
+  if(ledger->quarantined || ledger->attempted){r->gate_reason=2;r->result=5;return 5;}
+  c.io=io;c.record=r;c.ledger=ledger;query.cookie=&c;query.read32=KebabGpuCxMxRead;query.barrier=KebabGpuCxMxBarrier;
+  result=KebabRscQuery(&query,&r->before);if(result) {r->gate_reason=4;goto done;}
+- if(owner_used!=1 || used_mask!=binding->expected_used_mask || !KebabGpuCxMxBaseline(&r->before,used_mask)) {r->gate_reason=5;result=95;goto done;}
+- if(memcmp(binding->expected,r->before.sample[0],sizeof binding->expected)) {r->gate_reason=6;result=11;goto done;}
++ if(owner_used!=1 ||
++  (own?(used_mask&binding->expected_used_mask)!=binding->expected_used_mask:used_mask!=binding->expected_used_mask) ||
++  !KebabGpuCxMxBaseline(&r->before,used_mask,own)) {r->gate_reason=5;result=95;goto done;}
++ if(KebabGpuCxMxDiffers(binding,&r->before,used_mask,own)) {r->gate_reason=6;result=11;goto done;}
+  /* IRQ_ENABLE is never written. IRQ completion is not required: fresh
+   * WRITE_ACK ISSUED+COMPL and RSC idle prove the polled transaction. */
+  result=KebabGpuCxMxSendOne(&c,0,0x30010);if(result)goto done;
