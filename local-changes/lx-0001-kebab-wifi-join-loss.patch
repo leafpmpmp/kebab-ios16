@@ -1,0 +1,233 @@
+diff -ruN a/src/lx_80211.c b/src/lx_80211.c
+--- a/src/lx_80211.c	2026-12-09 09:56:45.019524495 +0800
++++ b/src/lx_80211.c	2026-12-09 10:02:21.291574003 +0800
+@@ -103,6 +103,13 @@
+ 	bool kept;				/* the channels' flags and powers as the driver set them have been put by */
+ 	int applying;				/* a regulatory domain is being applied to the channels right now */
+ 	struct workqueue_struct *work;		/* for what the driver has "the stack" run for it */
++	/*
++	 * kebab: a lost network's association taken down (loss_runs()). A queue of its own: on `work`
++	 * it would wait for the station's mutex in front of the driver's own work, the sending of
++	 * management frames among it, which a join holding that mutex waits for.
++	 */
++	struct workqueue_struct *loss;
++	struct work_struct loss_work;
+ 	struct mutex station;			/* the kernel's requests (one thread's) and the recovery from a restart, one at a time */
+ 	struct linuxkpi_ieee80211_regdomain *regd;
+ 	struct ieee80211_vif *vif;		/* the one interface, while it is up */
+@@ -187,6 +194,8 @@
+ 
+ static struct lx_radio *the_radio;
+ static const uint8_t no_network[ETH_ALEN];	/* the address of the network an interface has joined, while it has joined none */
++static void loss_runs(struct work_struct *work);	/* kebab */
++static void station_leave(struct lx_radio *radio);
+ 
+ static struct lx_radio *
+ radio_of(struct ieee80211_hw *hw)
+@@ -215,6 +224,8 @@
+ 	radio->hw.wiphy = wiphy;
+ 	radio->hw.priv = (uint8_t *)radio + ours;
+ 	radio->work = alloc_ordered_workqueue("wifi-80211", 0);
++	radio->loss = alloc_ordered_workqueue("wifi-loss", 0);	/* kebab */
++	INIT_WORK(&radio->loss_work, loss_runs);
+ 	mutex_init(&wiphy->mtx);
+ 	mutex_init(&radio->station);
+ 	return (&radio->hw);
+@@ -293,6 +304,10 @@
+ 		destroy_workqueue(radio->work);
+ 		radio->work = NULL;
+ 	}
++	if (radio->loss != NULL) {			/* kebab */
++		destroy_workqueue(radio->loss);
++		radio->loss = NULL;
++	}
+ }
+ 
+ void
+@@ -569,22 +584,66 @@
+ 
+ /*
+  * The network is gone by itself: frames stop passing and the kernel is told, which tells iOS (it
+- * looks for the network again and joins it when it is back). What the driver still holds of the
+- * access point is let go of when the station leaves or joins again.
++ * looks for the network again and joins it when it is back). kebab: what the driver and its
++ * firmware still hold of the access point (the station, its keys, the channel) is let go of at
++ * once by loss_runs(), as mac80211 does on a lost connection: left held, the firmware went on
++ * sending as a station of the access point, which answered with a deauthentication every 10 s
++ * until iOS left (run 20). Called where nothing may wait for the station's mutex (the driver's
++ * events, the frames received), hence the queue. Once per loss: the first caller clears joined.
+  */
+ static void
+ link_lost(struct lx_radio *radio, int error, const char *why)
+ {
+-	if (radio == NULL || !radio->joined) {
++	if (radio == NULL || !__atomic_exchange_n(&radio->joined, false, __ATOMIC_SEQ_CST)) {
+ 		return;
+ 	}
+-	radio->joined = false;
+ 	radio->last_error = error;
+ 	lx_tell("lx: THE NETWORK IS LOST: %s\n", why);
++	if (radio->loss != NULL) {
++		queue_work(radio->loss, &radio->loss_work);
++	}
+ 	lx_os_net_link(0);
+ 	lx_os_station_lost(error);
+ }
+ 
++/*
++ * kebab: a network lost and not yet left, left: the deauthentication of station_leave() if the
++ * access point has not let us go itself, the keys dropped, the driver's station stepped down
++ * (the firmware's peer deleted), the channel given back. With the station's mutex, so after
++ * any request of the kernel's under way: a join that came first has left the lost network
++ * itself and holds a new one (joined), or failed and holds none (no station); either way there
++ * is nothing left here to do.
++ */
++static void
++loss_runs(struct work_struct *work)
++{
++	struct lx_radio *radio = __containerof(work, struct lx_radio, loss_work);
++
++	mutex_lock(&radio->station);
++	if (!radio->joined && radio->sta != NULL) {
++		lx_station_say();
++		lx_tell("lx: the lost network is left (%s)\n", radio->answer == ANSWER_GONE ? "the access point has let us go "
++		    "already: nothing is sent to it" : "the access point is told so, in case it is still there");
++		station_leave(radio);
++		lx_tell("lx: the firmware holds no station of the lost network any more\n");
++	}
++	mutex_unlock(&radio->station);
++}
++
++/* kebab: the console's WIFILOSS: the network taken as lost, as when its beacons stop; a test of what a loss does */
++int
++lx_station_lose(void)
++{
++	struct lx_radio *radio = the_radio;
++
++	if (radio == NULL || !radio->joined) {
++		lx_tell("lx: no network is joined: there is nothing to lose\n");
++		return (ENOTCONN);
++	}
++	link_lost(radio, ETIMEDOUT, "asked from the console (a test: as when its beacons stop)");
++	return (0);
++}
++
+ /* (the firmware has counted the beacons it missed before saying so: there is no probing left to do here) */
+ void
+ linuxkpi_ieee80211_beacon_loss(struct ieee80211_vif *vif)
+@@ -1262,14 +1321,23 @@
+ 			}
+ 			return;
+ 		}
+-		answer = ANSWER_GONE;
++		bool joined;
++
+ 		lx_tell("lx: THE ACCESS POINT %s US, reason %u\n", f[0] == 0xc0 ? "DEAUTHENTICATES" : "DISASSOCIATES", status);
+-		if (radio->joined) {
+-			radio->joined = false;
+-			radio->last_error = ECONNRESET;
+-			lx_os_net_link(0);
+-			lx_os_station_lost(ECONNRESET);
++		/*
++		 * kebab: the answer set and joined read under one hold of the lock, as join() reads the
++		 * one and sets the other at its end: a join this comes during fails, a network joined is lost.
++		 */
++		lx_os_lock();
++		radio->answer = ANSWER_GONE;
++		radio->answer_status = (uint16_t)status;
++		lx_os_wakeup(&radio->answer);
++		joined = radio->joined;
++		lx_os_unlock();
++		if (joined) {
++			link_lost(radio, ECONNRESET, "the access point has let us go");
+ 		}
++		return;
+ 	}
+ 	if (answer != ANSWER_NONE) {
+ 		lx_os_lock();
+@@ -2405,6 +2473,19 @@
+ }
+ 
+ /*
++ * kebab: the access point let us go (a disassociation or a deauthentication) after it had taken
++ * our association, before we were joined: the join fails. Run 20: right after our message 4, an
++ * access point that still held the station from before the phone restarted.
++ */
++static int
++door_in_join(struct lx_radio *radio, const char *when)
++{
++	lx_tell("lx: THE ACCESS POINT HAS LET US GO during the join, %s (reason %u): the join fails\n", when,
++	    radio->answer_status);
++	return (ECONNRESET);
++}
++
++/*
+  * Join the network of that name with that passphrase, in the order mac80211 goes through
+  * (net/mac80211/mlme.c of Linux: ieee80211_mgd_auth(), ieee80211_mgd_assoc(), and what the
+  * supplicant does after them): the access point found by a scan that asks for the network; the
+@@ -2429,6 +2510,7 @@
+ 	unsigned long long began;
+ 	unsigned group_cipher = 0, length;
+ 	int ret, error = 0, answer = ANSWER_NONE;
++	bool gone;
+ 
+ 	if (name_length == 0 || name_length > sizeof(radio->want)) {
+ 		return (EINVAL);
+@@ -2716,6 +2798,10 @@
+ 		goto out;
+ 	}
+ 	lx_pause_ms(30);			/* (for message 4 to have left unciphered, before there is a key to cipher with) */
++	if (radio->answer == ANSWER_GONE) {	/* kebab: let go of right after our message 4 (run 20): no keys for that */
++		error = door_in_join(radio, "after the handshake");
++		goto out;
++	}
+ 	radio->pairwise_key = key_set(radio, radio->wpa.pairwise, 4, 0, true, &ret);
+ 	if (ret == 0) {
+ 		radio->group_key = key_set(radio, radio->wpa.group, radio->group_cipher, radio->wpa.group_index, false, &ret);
+@@ -2749,7 +2835,21 @@
+ 	radio->sent = radio->sent_lost = radio->received = radio->received_group = radio->rekeys = 0;
+ 	radio->joined_at = lx_os_nanoseconds();
+ 	radio->signal = target->signal;
+-	radio->joined = true;
++	/*
++	 * kebab: joined only if the access point has not let us go by now; read and set under the
++	 * lock management_received() sets the answer and reads joined under, so that a "go away"
++	 * either fails this join or finds the network joined and loses it, never neither.
++	 */
++	lx_os_lock();
++	gone = radio->answer == ANSWER_GONE;
++	if (!gone) {
++		radio->joined = true;
++	}
++	lx_os_unlock();
++	if (gone) {
++		error = door_in_join(radio, "with the keys given");
++		goto out;
++	}
+ 	lx_os_net_link(1);
+ 	lx_tell("lx: THE NETWORK IS JOINED: frames can pass\n");
+ 	return (0);
+@@ -2923,6 +3023,12 @@
+ 	mutex_lock(&radio->station);
+ 	radio->joining = true;
+ 	error = station_join(radio, what);
++	if (error == ECONNRESET) {
++		/* kebab: once more, as the supplicant would: the access point has let go of what it held of us by now */
++		lx_tell("lx: the join is tried once more in a second\n");
++		lx_pause_ms(1000);
++		error = station_join(radio, what);
++	}
+ 	radio->last_error = error;
+ 	radio->joining = false;
+ 	mutex_unlock(&radio->station);
+diff -ruN a/src/lx.h b/src/lx.h
+--- a/src/lx.h	2026-12-09 09:56:45.019569506 +0800
++++ b/src/lx.h	2026-12-09 09:57:41.653125926 +0800
+@@ -20,6 +20,7 @@
+ int	lx_station_send(const unsigned char *frame, unsigned long length);	/* lx_80211.c: an Ethernet frame for the network */
+ int	lx_station_offer(void);	/* lx_80211.c: the station given to the kernel to ask (sys/hk_sta.h); 0, or an errno */
+ void	lx_station_withdraw(void);	/* lx_80211.c: ... and taken back */
++int	lx_station_lose(void);		/* lx_80211.c (kebab): the network taken as lost (the console's WIFILOSS); 0, or an errno */
+ int	lx_pci_probe(void);		/* lx_pci.c: the device behind the host bridge given to its driver; 0, or an errno */
+ void	lx_pci_remove(void);		/* lx_pci.c: ... and taken from it */
+ void	*lx_pci_driver(void);		/* lx_pci.c: what the driver made of it (its struct ath11k_base); NULL: none */

@@ -1106,11 +1106,32 @@ Risks:
 - **Owner, 2026-12-08: "Park Safari".** Milestone 4's network part is done; Safari waits for a way to authorize the App cryptex.
   - `tools/kebab_app_cryptex.c` is now in its 0020 state. `local-changes/0019-kebab-app-cryptex.patch` keeps the 0019 state as it was built.
 - **Still open from milestone 4:**
-  - The runtime's join/loss handling (run 20): a disassociation during the join should fail the join, and a lost network should take the firmware's association down.
+  - ~~The runtime's join/loss handling (run 20)~~: done 2026-12-09, lx-0001 (see "Wi-Fi polish" below).
   - The mode-off timeout at driver stop.
   - Location (no GPS driver, no Wi-Fi positioning).
-  - The 1 ms polled interrupts (milestone 5).
+  - ~~The 1 ms polled interrupts (milestone 5)~~: done 2026-12-09, 0037.
 - **Normal image without the DNS trace:** `kebab-p25wifi.img` (`dcce19fc…`) = kernel 24 + `kernel.macho-wifi-wlan.adt` (Wi-Fi, `/chosen/wlan`, no `hios-net-names`) + the three-module trust cache, normal arguments. It's the image to keep on the phone.
+
+
+**Wi-Fi polish (owner: "Wi-Fi polish", 2026-12-09): lx-0001 and 0037**
+
+- **How the runtime is changed:** the donor's `wifi/lx` stays as copied on the Mac (`~/kebab/work/ath11k/donor/lx`). `tools/kebab-mk-ath11k.sh` now copies its `src/` to `$B/lx/src`, applies `$B/lx-patches/*.patch` (the repository's `local-changes/lx-*.patch`), and builds from that copy. The copy and its objects are remade when the donor's files or the patches change. The object also exports `lx_station_lose`.
+- **lx-0001 (`lx_80211.c`): join and loss.**
+  - **A dismissal during the join fails the join.** The "go away" handler sets the answer and reads `joined` under one hold of the runtime's lock. The join reads the answer and sets `joined` under the same lock at its end, so a disassociation or deauthentication either fails the join or finds the network joined and loses it. There's also a check before the keys are given. The join then returns `ECONNRESET` and is tried once more after a second (`boundary_join`).
+  - **A lost network is left at once.** `link_lost()` (beacon loss, connection loss, an unanswered SA Query, a protected "go away", a firmware restart) clears `joined` atomically, tells iOS, and queues `loss_runs()` on a new ordered queue, `wifi-loss`. `loss_runs()` takes the station mutex and, if the network is still lost and not yet left, runs `station_leave()`. That sends our deauthentication unless the access point already let us go, drops the keys, deletes the firmware's peer and gives the channel back. It needs its own queue because a job on the runtime's `wifi-80211` queue waiting for that mutex would block the driver's management-frame sending, which a join holding the mutex waits for.
+  - `lx_station_lose()`: the console's `WIFILOSS`, a loss as when the beacons stop.
+- **0037 (`tools/patch-kebab-wifi-irq.py`): SPIs delivered by the GIC.**
+  - `pe_fiq.c`: `kebab_spi_claim(first, count, function, argument)` takes up to 32 SPIs within one word. They must all be disabled, must not overlap another claim or the display's 115, and must lie within `GICD_TYPER`'s lines. Each gets `GICD_IROUTER` = the boot CPU (its MPIDR saved in `pe_init_fiq()`) and priority 0xa0, both read back. `kebab_spi_enable`/`disable`/`pend` act only on claimed SPIs. `sleh_irq()` calls `kebab_spi_dispatch()` after the display's and the GMU's, before the EOI. Up to 4 claims; none given back. The GPU driver would use the same path.
+  - `kebab_lx.c`: INTIDs 800–831 are claimed when the first vector is attached. At interrupt level, `irq_fires()` masks the SPI (`ICENABLER`) and wakes `wifi-irq`. The thread runs the runtime's function with the vector masked until `lx_os_irq_enable()` unmasks it at the GIC (Linux's threaded handler with `IRQF_ONESHOT`). An MSI that arrives while its vector is masked stays pending and is delivered on unmask. A vector delivered after the driver masked it is set pending again ("kept"). Every 100 ms the thread checks the pending bits of unmasked vectors ("found by the look"). If the claim is refused, the old 1 ms polling is used.
+  - `WIFINET` adds the interrupt counts; console `WIFILOSS` (104).
+- **Run 54** (kernel 51 = 0036 + 0037, with `ath11k.o` + lx-0001; `kernel.macho` `84ce8867…`, `prelink.bin` `f346de90…`, unmuted `7ac119a1…`; `kebab-p54irq.img` `cee6b742…`, `logs/p54irq.log`):
+  - The claim was accepted: "INTIDs 800..831 are claimed at the GIC". The driver was up 264 ms after its start (309 ms on run 53).
+  - **Interrupts:** 326 in the first 32 s while scanning (about 10/s, where the old thread woke 1,000 times a second); 19,480 in 532 s with traffic. **None found by the look and none kept**: every MSI was delivered by the GIC.
+  - **Join:** the owner joined at 5,240 MHz, −41 dBm, and used an app: 5,234 frames sent and 8,226 received.
+  - **`WIFILOSS`:** the loss was told to iOS (link down, error 60), then "the lost network is left (the access point is told so …)" and "the firmware holds no station of the lost network any more". On run 20 the firmware stayed associated for about 3 minutes, and the access point sent reason 7 every 10 s.
+  - **iOS doesn't rejoin by itself after a loss:** for 2 minutes wifid only scanned (14 scan requests). Right after the link event it asks `APPLE80211_IOC_DEAUTH` (29), which we refuse. Run 20 behaved the same. Not a runtime issue: a follow-up for the Apple80211 side.
+  - **The owner's first manual rejoin reproduced run 20:** the runtime picked the 2.4 GHz side (channel 2, −35 dBm, the strongest), and the access point disassociated us (reason 1) and deauthenticated us (reason 6) right after our handshake. **New:** "THE ACCESS POINT HAS LET US GO during the join, after the handshake: the join fails" (run 20 reported "joined"). The retry a second later was refused at the SAE commit (status 37, "request declined"), as on run 20, so iOS showed a failed join. The owner's second tap went to the 5 GHz side (channel 48) and joined at once.
+  - **Reading:** the access point turns this dual-band phone away from its 2.4 GHz radio (inference: band steering). Every 2.4 GHz join since run 20 was dropped; every 5 GHz join succeeded (runs 18, 54 ×2). The runtime picks the strongest signal, and 2.4 GHz reads a few dB stronger here.
 
 **Milestones:**
 1. **Power and PCIe link.** Extend the VRM allow-list (S6A, S4A, S5A, S8C, L5C, L9A, L5A) and add ARC for `cx.lvl`; NORTH-tile TLMM writes for GPIO20/79/80/81 (keep BT_EN GPIO21 low, ≥100 ms between them); GDSC, clocks, BCR resets, PARF, the DTB's PHY sequence, LTSSM. Staged console commands. **Done when** config space reads `17cb:1101`. Never touch a PCIe0 register while its GDSC is off (NoC error → crash dump).

@@ -34,7 +34,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 |---|---|
 | `PLAN.md` | The route map and the full progress log, phase by phase |
 | `tools/` | Image tools (`kebab-adt.py`, `kebab-payload.py`, `kebab-bootimg.sh`, `kebab-trust-bundle.py`, `kebab-userdata.py`, …), console and capture (`kebab-console.py`, `kebab-capture.py`), offline-Setup helpers, the compat-patch generators (`patch-kebab-*.py`) and the C sources they add (`kebab_wifi_*.c`, `kebab_lx.c`), and the ath11k build (`kebab-mk-ath11k.sh`) |
-| `local-changes/` | The generated patches: `0006`–`0036` for the kernel, plus the UEFI, DarwinBoot and Preboot diffs |
+| `local-changes/` | The generated patches: `0006`–`0037` for the kernel, `lx-*` for the Wi-Fi runtime (applied by `kebab-mk-ath11k.sh`), plus the UEFI, DarwinBoot and Preboot diffs |
 | `build-records/` | One JSON per boot image: kernel arguments, hashes of the kernel, ADT and trust cache |
 | `owner/` | The owner-manifest (the private platform seed next to it is not committed) |
 
@@ -72,6 +72,8 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 | 0034 | Console `DDR?`, read-only: the AOP's DDR frequency statistics (with no vote DDR sits at 1,353 of 2,092 MHz) and a memory bandwidth test on an A55 and an A77 |
 | 0035 | Console `MC0?` (read-only), `MC0MAX` and `MC0BASE`: one RPMh `MC0` vote each per boot for the DDR clock (2,092 or 1,555 MHz); none at boot. Faster memory didn't change the swipe frame rate |
 | 0036 | Touch boost: every core at its top step from a touch until 500 ms after it (`/chosen/hios-touch-boost`, console `BOOST?`/`BOOSTON`/`BOOSTOFF`; off by default), and `KEBAB FB PACE` frame-interval and touch-to-frame statistics. With the A77 preference, about 12 % more frames and fewer long gaps |
+| 0037 | SPIs for our drivers: `kebab_spi_claim()` routes a range to the boot CPU and `sleh_irq()` calls its function. The radio's MSIs (INTIDs 800–831) are delivered this way instead of polled every millisecond. Console `WIFILOSS` simulates a lost network |
+| lx-0001 | Wi-Fi runtime: a join the access point drops before it completes fails (and is tried once more), and a lost network's association is taken down in the firmware at once |
 
 ## Not in the repository (and why)
 
@@ -85,7 +87,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 
 The QCA6390 has no driver in iOS. The route transplants the OnePlus 8 HackiOS port's stack ([Evsio0n/instantnoodle-xnu](https://github.com/Evsio0n/instantnoodle-xnu)), keeping stock iOS with real AMFI, Sandbox and encrypted Data:
 1. Our own kernel code brings up power, the PCIe link, the SMMU context and the MSI path (milestones 1–2, proven on runs 8–14).
-2. Linux's unmodified ath11k (7.0.14), built on FreeBSD 15.1's LinuxKPI headers and the port's `wifi/lx` runtime into one object (`tools/kebab-mk-ath11k.sh`), is linked into our kernel and runs on `kebab_lx.c` (milestone 3).
+2. Linux's unmodified ath11k (7.0.14), built on FreeBSD 15.1's LinuxKPI headers and the port's `wifi/lx` runtime (with our `local-changes/lx-*.patch`) into one object (`tools/kebab-mk-ath11k.sh`), is linked into our kernel and runs on `kebab_lx.c` (milestone 3). Its interrupts are delivered by the GIC (0037).
 3. Then iOS's side (milestone 4, network part done): `en0` with the kernel's interface KPI, the Apple80211 requests answered in the kernel, and registry stand-ins so wifid and configd find the radio. wifid only loads when the device tree has a `wlan` entry (an empty `/chosen/wlan` node, `tools/kebab-adt-node.py`).
 
 Firmware comes from linux-firmware `ath11k/QCA6390/hw2.0` (`amss.bin`, `m3.bin`) and the phone's own board file from persist (`bdwlan.elf`), passed in through `/chosen` properties of the ADT.

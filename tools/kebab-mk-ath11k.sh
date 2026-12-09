@@ -15,7 +15,9 @@
 #
 # Layout (on the Mac, ~/kebab/work/ath11k = $B):
 #   linux-7.0.14.tar.xz, freebsd-15.1-src.txz   the two archives (owner-approved download, 2026-12-07)
-#   donor/lx/                                   the donor's wifi/lx
+#   donor/lx/                                   the donor's wifi/lx, as copied (never edited)
+#   lx-patches/*.patch                          ours to it (the repository's local-changes/lx-*.patch)
+#   lx/src/                                     the donor's runtime with ours applied: what is built
 #   donor/kernel-abi/hk_{lx,qmi,sta}.h          the kernel interface the object is built against
 #   src/ath11k, src/spectral_common.h           the driver, untouched
 #   freebsd/sys/                                FreeBSD's, patched
@@ -80,7 +82,23 @@ if [ "$(cat freebsd/.release 2>/dev/null)" != "$FREEBSD $FREEBSD_SHA256 $PATCHES
 	echo "$FREEBSD $FREEBSD_SHA256 $PATCHES" > freebsd/.release
 fi
 S=$B/freebsd/sys
-[ "$1" = fetch ] && { echo "kebab-mk-ath11k.sh: sources ready: $B/src/ath11k, $S"; exit 0; }
+
+# --- the donor's runtime, with our changes to it (kebab: the join and loss fixes, lx-0001); made
+# afresh, and its objects with it, when the donor's files or the patches change
+LXPATCHES=$(cat "$W"/src/* lx-patches/*.patch 2>/dev/null | shasum -a 256 | cut -d' ' -f1)
+if [ "$(cat lx/.release 2>/dev/null)" != "$LXPATCHES" ]; then
+	rm -rf lx obj/lx_*
+	mkdir lx
+	cp -R "$W"/src lx/src
+	for p in lx-patches/*.patch; do
+		[ -f "$p" ] && { patch -s -N -d lx -p1 < "$p" || { echo "kebab-mk-ath11k.sh: $p did not apply" >&2; exit 1; }; }
+	done
+	find lx -name '*.orig' -delete
+	if find lx -name '*.rej' | grep -q .; then echo "kebab-mk-ath11k.sh: a patch to the runtime did not apply" >&2; exit 1; fi
+	echo "$LXPATCHES" > lx/.release
+fi
+L=$B/lx/src
+[ "$1" = fetch ] && { echo "kebab-mk-ath11k.sh: sources ready: $B/src/ath11k, $S, $L"; exit 0; }
 
 # --- what FreeBSD's build would generate: its device framework's interfaces, empty option headers
 if [ ! -d gen ]; then
@@ -123,14 +141,14 @@ compile() {
 	$CC $CFLAGS "$@" -MMD -MF "$obj.d" -c "$src" -o "$obj" 2> "$obj.err" || rm -f "$obj"
 }
 for f in $DRIVER; do compile src/ath11k/$f.c obj/ath11k_$f.o $DFLAGS & done
-for f in "$W"/src/*.c; do [ -f "$f" ] && compile "$f" obj/lx_$(basename "$f" .c).o $DFLAGS -I$W/src & done
+for f in "$L"/*.c; do [ -f "$f" ] && compile "$f" obj/lx_$(basename "$f" .c).o $DFLAGS -I$L & done
 wait
 bad=
 for f in obj/*.err; do
 	[ -s "$f" ] && [ ! -f "${f%.err}" ] && { echo "--- $(basename "$f" .o.err)"; grep -m6 -A3 "error:" "$f"; bad=1; }
 done
 [ -z "$bad" ] || exit 1
-OBJECTS=$(for f in $DRIVER; do echo obj/ath11k_$f.o; done; for f in "$W"/src/*.c; do echo obj/lx_$(basename "$f" .c).o; done)
+OBJECTS=$(for f in $DRIVER; do echo obj/ath11k_$f.o; done; for f in "$L"/*.c; do echo obj/lx_$(basename "$f" .c).o; done)
 
 # --- one object; what it still wants is the kernel's (lx_os_*, qmi_*, a few C library names), a stub, or an error
 KERNEL="memcmp memcpy memmove memset strcmp strncmp strlen strchr strrchr strlcpy strlcat bzero
@@ -153,7 +171,7 @@ for s in $(cat out/undefined.txt); do
 done
 [ -z "$missing" ] || exit 1
 $CC -c out/stubs.s -o out/stubs.o
-printf '_lx_diagnostic\n_lx_prepare\n_lx_start\n_lx_stop\n_lx_transmit\n_lx_suspend\n_lx_resume\n' > out/exported.txt
+printf '_lx_diagnostic\n_lx_prepare\n_lx_start\n_lx_stop\n_lx_transmit\n_lx_suspend\n_lx_resume\n_lx_station_lose\n' > out/exported.txt
 ld -r -arch arm64 -exported_symbols_list out/exported.txt out/all.o out/stubs.o -o out/ath11k.o 2> out/ld.err ||
 	{ cat out/ld.err; exit 1; }
 rm -f out/all.o
