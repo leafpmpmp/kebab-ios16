@@ -34,7 +34,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 |---|---|
 | `PLAN.md` | The route map and the full progress log, phase by phase |
 | `tools/` | Image tools (`kebab-adt.py`, `kebab-payload.py`, `kebab-bootimg.sh`, `kebab-trust-bundle.py`, `kebab-userdata.py`, …), console and capture (`kebab-console.py`, `kebab-capture.py`), offline-Setup helpers, the compat-patch generators (`patch-kebab-*.py`) and the C sources they add (`kebab_wifi_*.c`, `kebab_lx.c`), and the ath11k build (`kebab-mk-ath11k.sh`) |
-| `local-changes/` | The generated patches: `0006`–`0037` for the kernel, `lx-*` for the Wi-Fi runtime (applied by `kebab-mk-ath11k.sh`), plus the UEFI, DarwinBoot and Preboot diffs |
+| `local-changes/` | The generated patches: `0006`–`0038` for the kernel, `lx-*` for the Wi-Fi runtime (applied by `kebab-mk-ath11k.sh`), plus the UEFI, DarwinBoot and Preboot diffs |
 | `build-records/` | One JSON per boot image: kernel arguments, hashes of the kernel, ADT and trust cache |
 | `owner/` | The owner-manifest (the private platform seed next to it is not committed) |
 
@@ -73,7 +73,9 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 | 0035 | Console `MC0?` (read-only), `MC0MAX` and `MC0BASE`: one RPMh `MC0` vote each per boot for the DDR clock (2,092 or 1,555 MHz); none at boot. Faster memory didn't change the swipe frame rate |
 | 0036 | Touch boost: every core at its top step from a touch until 500 ms after it (`/chosen/hios-touch-boost`, console `BOOST?`/`BOOSTON`/`BOOSTOFF`; off by default), and `KEBAB FB PACE` frame-interval and touch-to-frame statistics. With the A77 preference, about 12 % more frames and fewer long gaps |
 | 0037 | SPIs for our drivers: `kebab_spi_claim()` routes a range to the boot CPU and `sleh_irq()` calls its function. The radio's MSIs (INTIDs 800–831) are delivered this way instead of polled every millisecond. Console `WIFILOSS` simulates a lost network |
+| 0038 | Apple80211: wifid's `APPLE80211_IOC_DEAUTH` (29) query after a link loss is answered (the reason in 802.11 terms and the access point last joined) instead of refused |
 | lx-0001 | Wi-Fi runtime: a join the access point drops before it completes fails (and is tried once more), and a lost network's association is taken down in the firmware at once |
+| lx-0002 | Wi-Fi runtime: a 5 GHz access point is preferred (10 dB) when heard at −70 dBm or better; one that dropped a join is passed over for a minute; a join left unanswered after "come back later" is started over once |
 
 ## Not in the repository (and why)
 

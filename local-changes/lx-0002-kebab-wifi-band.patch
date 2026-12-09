@@ -1,0 +1,134 @@
+diff -ruN a/src/lx_80211.c b/src/lx_80211.c
+--- a/src/lx_80211.c	2026-12-09 10:24:00.830750156 +0800
++++ b/src/lx_80211.c	2026-12-09 10:39:48.133892688 +0800
+@@ -86,6 +86,7 @@
+ 	uint8_t address[ETH_ALEN];
+ 	uint16_t frequency, capability, interval;
+ 	int8_t signal;
++	int score;				/* kebab: what it is chosen by (target_score()) */
+ 	unsigned elements_length;
+ 	uint8_t elements[ELEMENTS_MOST];
+ };
+@@ -190,6 +191,9 @@
+ 	struct work_struct mic_work;
+ 	bool countermeasures_running;		/* (mic_work leaves the network itself: it is not waited for then) */
+ 	uint8_t leave_reason;			/* of our deauthentication when we leave: 3, or 14 (Michael failures) */
++	bool comeback_seen;			/* kebab: the last join was told to come back later (status 30) */
++	uint8_t shunned[ETH_ALEN];		/* kebab: the access point that let us go during a join ... */
++	unsigned long long shunned_until;	/* ... passed over until then (nanoseconds) */
+ };
+ 
+ static struct lx_radio *the_radio;
+@@ -203,6 +207,31 @@
+ 	return (__containerof(hw, struct lx_radio, hw));
+ }
+ 
++/*
++ * kebab: what an access point of the wanted network is chosen by: its signal, 10 dB more at 5 GHz
++ * when it is heard at -70 dBm or better, and 100 dB less if it let us go during a join in the
++ * last minute (it is still taken if nothing else of the network is heard). Run 54: a dual-band
++ * access point turned us away from its 2.4 GHz side, heard a few dB stronger, right after each
++ * handshake, and refused that side's SAE a second later; its 5 GHz side took us at once.
++ */
++#define FIVE_GHZ_BONUS		10
++#define FIVE_GHZ_FLOOR		(-70)
++#define SHUNNED_NS		60000000000ull
++
++static int
++target_score(const struct lx_radio *radio, const uint8_t *address, unsigned frequency, int signal)
++{
++	int score = signal;
++
++	if (frequency >= 4000 && signal >= FIVE_GHZ_FLOOR) {
++		score += FIVE_GHZ_BONUS;
++	}
++	if (radio->shunned_until > lx_os_nanoseconds() && memcmp(address, radio->shunned, ETH_ALEN) == 0) {
++		score -= 100;
++	}
++	return (score);
++}
++
+ /* ---- the radio, as the driver makes and registers it -------------------------------------------- */
+ 
+ struct ieee80211_hw *
+@@ -776,9 +805,11 @@
+ 
+ 	lx_os_lock();
+ 	if (name != NULL && radio->want_length != 0 && name[1] == radio->want_length &&
+-	    memcmp(name + 2, radio->want, radio->want_length) == 0 && (!radio->target.found || signal > radio->target.signal) &&
++	    memcmp(name + 2, radio->want, radio->want_length) == 0 && (!radio->target.found ||
++	    target_score(radio, frame + 16, frequency, signal) > radio->target.score) &&
+ 	    length - 36 <= ELEMENTS_MOST && radio->sta == NULL) {
+ 		radio->target.found = true;
++		radio->target.score = target_score(radio, frame + 16, frequency, signal);
+ 		memcpy(radio->target.address, frame + 16, ETH_ALEN);
+ 		radio->target.frequency = (uint16_t)frequency;
+ 		radio->target.interval = (uint16_t)(frame[32] | frame[33] << 8);
+@@ -2480,8 +2511,10 @@
+ static int
+ door_in_join(struct lx_radio *radio, const char *when)
+ {
+-	lx_tell("lx: THE ACCESS POINT HAS LET US GO during the join, %s (reason %u): the join fails\n", when,
+-	    radio->answer_status);
++	lx_tell("lx: THE ACCESS POINT HAS LET US GO during the join, %s (reason %u): the join fails, and that access point "
++	    "is passed over for a minute (lx-0002)\n", when, radio->answer_status);
++	memcpy(radio->shunned, radio->target.address, ETH_ALEN);
++	radio->shunned_until = lx_os_nanoseconds() + SHUNNED_NS;
+ 	return (ECONNRESET);
+ }
+ 
+@@ -2532,6 +2565,7 @@
+ 	memcpy(radio->want, name, name_length);
+ 	radio->want_length = (uint8_t)name_length;
+ 	bzero(target, sizeof(*target));
++	radio->comeback_seen = false;		/* kebab */
+ 	if ((ret = station_up(radio)) != 0) {
+ 		return (ret);
+ 	}
+@@ -2542,8 +2576,9 @@
+ 
+ 		if (network->name_length == name_length && memcmp(network->name, name, name_length) == 0 && network->elements_length != 0 &&
+ 		    (is_zero_ether_addr(what->bssid) || memcmp(what->bssid, network->sender, ETH_ALEN) == 0) &&
+-		    (!target->found || network->signal > target->signal)) {
++		    (!target->found || target_score(radio, network->sender, network->frequency, network->signal) > target->score)) {
+ 			target->found = true;
++			target->score = target_score(radio, network->sender, network->frequency, network->signal);
+ 			memcpy(target->address, network->sender, ETH_ALEN);
+ 			target->frequency = network->frequency;
+ 			target->interval = network->interval;
+@@ -2573,6 +2608,8 @@
+ 	obstacle = radio->open ? (element(target->elements, target->elements_length, 48) != NULL || (target->capability & 0x10) ?
+ 	    "it is protected, and was asked for as an open network" : NULL) : protection(target, what->passphrase_length != 0,
+ 	    what->akm, &group_cipher, &radio->akm, &radio->mfp);
++	lx_tell("lx: the access point is chosen by its score, %d (lx-0002: its signal; 10 more at 5 GHz when heard at -70 dBm "
++	    "or better; 100 less if it let us go during a join in the last minute)\n", target->score);
+ 	lx_tell("lx: the network that is wanted: an access point on channel %u (%u MHz) at %d dBm, capabilities %#x, beacons every "
+ 	    "%u units; HT %s, VHT %s, WMM %s; %s%s\n", channel != NULL ? channel_of(channel->center_freq) : 0, channel != NULL ?
+ 	    channel->center_freq : 0, target->signal, target->capability, target->interval, element(target->elements,
+@@ -2726,6 +2763,7 @@
+ 			unsigned ms = radio->comeback_ms < 100 ? 1000 : radio->comeback_ms > 3000 ? 3000 : radio->comeback_ms;
+ 
+ 			lx_tell("lx: ASSOCIATION: the access point says come back in %u ms (it is asking the station it had for us)\n", ms);
++			radio->comeback_seen = true;	/* kebab */
+ 			lx_pause_ms(ms);
+ 			answer = ANSWER_NONE;
+ 			attempt--;
+@@ -3023,9 +3061,15 @@
+ 	mutex_lock(&radio->station);
+ 	radio->joining = true;
+ 	error = station_join(radio, what);
+-	if (error == ECONNRESET) {
+-		/* kebab: once more, as the supplicant would: the access point has let go of what it held of us by now */
+-		lx_tell("lx: the join is tried once more in a second\n");
++	if (error == ECONNRESET || (error == ETIMEDOUT && radio->comeback_seen)) {
++		/*
++		 * kebab: once more, from the authentication, as the supplicant would: the access point has
++		 * let go of what it held of us by now. ECONNRESET: it let us go during the join (lx-0001);
++		 * a time-out after "come back later": it held the station from before the phone restarted,
++		 * and dropped our new authentication with it (run 55).
++		 */
++		lx_tell("lx: the join is tried once more in a second (%s)\n", error == ECONNRESET ? "the access point let us go" :
++		    "no answer after its \"come back later\"");
+ 		lx_pause_ms(1000);
+ 		error = station_join(radio, what);
+ 	}

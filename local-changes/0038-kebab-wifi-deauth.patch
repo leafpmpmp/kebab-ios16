@@ -1,0 +1,52 @@
+--- a/bsd/dev/hk_apple80211.c
++++ b/bsd/dev/hk_apple80211.c
+@@ -213,6 +213,8 @@
+ static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
+ static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
+ static unsigned room_least = ~0u, elements_cut; /* the least room for elements a scan's result was given, and how often it was short */
++static uint8_t deauth_address[6];             /* kebab 0038: the access point last joined (never printed) ... */
++static uint32_t deauth_reason;                  /* ... and why it was last left, in 802.11 terms (DEAUTH, 29) */
+ 
+ /* ---- channels ---------------------------------------------------------------------------------------- */
+ 
+@@ -428,6 +430,20 @@
+ 		kfree_data(bss, sizeof(*bss));
+ 		return error;
+ 	}
++	case 29: {                              /* kebab 0038: why the last network was left, and its access point */
++		struct {
++			uint32_t version, reason;
++			uint8_t address[6], unused[2];
++		} answer = { .version = 1 };
++
++		lck_mtx_lock(&apple80211_lock);
++		answer.reason = deauth_reason;
++		memcpy(answer.address, deauth_address, sizeof(answer.address));
++		lck_mtx_unlock(&apple80211_lock);
++		error = give(request, &answer, sizeof(answer));
++		bzero(&answer, sizeof(answer));
++		return error;
++	}
+ 	default:
+ 		break;
+ 	}
+@@ -766,8 +782,19 @@
+ 		if (state != NULL) {
+ 			hk_sta_state(state);
+ 			link.rssi = status == 1 ? state->bss.rssi : 0;
++			if (status == 1 && state->phase == HK_STA_JOINED) {
++				lck_mtx_lock(&apple80211_lock);
++				memcpy(deauth_address, state->bss.bssid, sizeof(deauth_address));
++				lck_mtx_unlock(&apple80211_lock);
++			}
++			bzero(state, sizeof(*state));
+ 			kfree_data(state, sizeof(*state));
+ 		}
++		if (status != 1) {              /* kebab 0038: 3 we left, 4 its beacons stopped, 1 otherwise */
++			lck_mtx_lock(&apple80211_lock);
++			deauth_reason = status == 0 ? 3 : status == ETIMEDOUT ? 4 : 1;
++			lck_mtx_unlock(&apple80211_lock);
++		}
+ 		post(EVENT_SSID_CHANGED, NULL, 0);
+ 		post(EVENT_BSSID_CHANGED, NULL, 0);
+ 		post(EVENT_LINK_CHANGED, &link, sizeof(link));
