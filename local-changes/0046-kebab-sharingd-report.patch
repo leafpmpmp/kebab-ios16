@@ -1,0 +1,124 @@
+--- a/bsd/dev/kebab_task_report.c
++++ b/bsd/dev/kebab_task_report.c
+@@ -7,6 +7,9 @@
+  * thread's state, CPU time, the kernel wait and its frames, and for a thread waiting in a system
+  * call the user frames and the Mach port it waits on. Read-only; no thread is suspended. Run 20
+  * (2026-12-08): pages arrive over Wi-Fi but Safari freezes, even on a page of plain HTML.
++ *
++ * kebab 0046: SHARINGD?, the same report for sharingd, which never answers Settings' question
++ * whether a nearby device could share a Wi-Fi password (Settings waits 10 s for it).
+  */
+ #if defined(KEBAB)
+ #include <kern/task.h>
+@@ -25,6 +28,7 @@
+ #define WK_MOST 10
+ 
+ struct wk_selection {
++	bool (*wanted)(const char *name);   /* kebab 0046 */
+ 	unsigned scanned, count;
+ 	struct {
+ 		task_t task;
+@@ -51,7 +55,7 @@
+ 	proc_lock(process);
+ 	strlcpy(name, proc_best_name(process), sizeof(name));
+ 	proc_unlock(process);
+-	if (wk_wanted(name) && selection->count < WK_MOST) {
++	if (selection->wanted(name) && selection->count < WK_MOST) {
+ 		task_t task = proc_task(process);
+ 
+ 		if (task != TASK_NULL) {
+@@ -66,9 +70,15 @@
+ 	return selection->scanned >= 1024 ? PROC_RETURNED_DONE : PROC_RETURNED;
+ }
+ 
+-void kebab_webkit_report(void);
+-void
+-kebab_webkit_report(void)
++static bool
++sd_wanted(const char *name)   /* kebab 0046 */
++{
++	return strcmp(name, "sharingd") == 0;
++}
++
++/* kebab 0046: one body for WEBKIT? and SHARINGD?; the names are fixed here, never taken from USB */
++static void
++task_report_run(bool (*wanted)(const char *), const char *title, const char *what, const char *prefix)
+ {
+ 	static struct wk_selection selection;   /* (the console's thread only) */
+ 	char label[24];
+@@ -77,19 +87,34 @@
+ 		return;
+ 	}
+ 	bzero(&selection, sizeof(selection));
++	selection.wanted = wanted;
+ 	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, wk_select, &selection, NULL, NULL);
+-	printf("KEBAB WEBKIT: %u processes of Safari's (of %u scanned)\n", selection.count, selection.scanned);
++	printf("KEBAB %s: %u %s (of %u scanned)\n", title, selection.count, what, selection.scanned);
+ 	for (unsigned i = 0; i < selection.count; i++) {
+-		printf("KEBAB WEBKIT: pid %d uid %u %s\n", selection.found[i].pid, selection.found[i].uid, selection.found[i].name);
++		printf("KEBAB %s: pid %d uid %u %s\n", title, selection.found[i].pid, selection.found[i].uid, selection.found[i].name);
+ 	}
+ 	kebab_usb_log_flush();
+ 	for (unsigned i = 0; i < selection.count; i++) {
+-		snprintf(label, sizeof(label), "WK-%d", selection.found[i].pid);
++		snprintf(label, sizeof(label), "%s-%d", prefix, selection.found[i].pid);
+ 		kebab_named_task_report(selection.found[i].task, label);
+ 		task_deallocate(selection.found[i].task);
+ 		kebab_usb_log_flush();
+ 	}
+-	printf("KEBAB WEBKIT: end\n");
++	printf("KEBAB %s: end\n", title);
+ 	kebab_usb_log_flush();
+ }
++
++void kebab_webkit_report(void);
++void
++kebab_webkit_report(void)
++{
++	task_report_run(wk_wanted, "WEBKIT", "processes of Safari's", "WK");
++}
++
++void kebab_sharingd_report(void);   /* kebab 0046 */
++void
++kebab_sharingd_report(void)
++{
++	task_report_run(sd_wanted, "SHARINGD", "processes", "SD");
++}
+ #endif /* KEBAB */
+--- a/bsd/dev/kebab_usb.c
++++ b/bsd/dev/kebab_usb.c
+@@ -322,6 +322,7 @@
+ #define UD_PREFS_LIST 106u   /* kebab 0040 */
+ #define UD_LOG_LIST 107u     /* kebab 0042 */
+ #define UD_LOG_GET 108u      /* kebab 0042 */
++#define UD_SHARINGD_REPORT 109u   /* kebab 0046 */
+ #define UD_DMA_POOL_PREPARE 46u
+ #define UD_GPU_PAS_QUERY 47u
+ #define UD_GPU_POWER_PREPARE 48u
+@@ -436,6 +437,7 @@
+ extern void kebab_prefs_list(void);   /* kebab 0040 */
+ extern void kebab_log_list(void);     /* kebab 0042 */
+ extern void kebab_log_get(void);      /* kebab 0042 */
++extern void kebab_sharingd_report(void);   /* kebab 0046 */
+ extern void kebab_log_pull_arm(const char *text, uint32_t length);   /* kebab 0042 */
+ void kebab_usb_log_whole(const char *buf, size_t len);              /* kebab 0042 */
+ extern void kebab_display_clock_test(void);
+@@ -1921,6 +1923,9 @@
+ 		if (ud_command_seen(buf, received, "LOGLS\n", sizeof("LOGLS\n") - 1)) {
+ 			return UD_LOG_LIST;           /* kebab 0042 */
+ 		}
++		if (ud_command_seen(buf, received, "SHARINGD?\n", sizeof("SHARINGD?\n") - 1)) {
++			return UD_SHARINGD_REPORT;    /* kebab 0046 */
++		}
+ 		/* kebab 0042: LOGGET carries its request, copied out here before the buffer is re-armed */
+ 		for (uint32_t i = 0; i + sizeof("LOGGET ") - 1 <= received; i++) {
+ 			if (!memcmp(buf + i, "LOGGET ", sizeof("LOGGET ") - 1)) {
+@@ -2378,6 +2383,8 @@
+ 	} else if (command == UD_LOG_GET) {      /* kebab 0042 */
+ 		kebab_log_get();
+ 		kebab_usb_log_flush();
++	} else if (command == UD_SHARINGD_REPORT) {   /* kebab 0046 */
++		kebab_sharingd_report();
+ 	} else if (command == UD_REBOOT_SPMI_REPORT) {
+ 		kebab_spmi_report();
+ 	} else if (command == UD_REBOOT_PON_REPORT) {

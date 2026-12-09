@@ -1,0 +1,20 @@
+--- a/bsd/kern/kebab_bootdiag.c
++++ b/bsd/kern/kebab_bootdiag.c
+@@ -1033,7 +1033,16 @@
+         if (current_size == head[3] && !memcmp(digest, new_hash, 32)) action = "already-applied";
+         else if (!head[2] || current_size != head[2] || memcmp(digest, old_hash, 32)) error = ESTALE;
+         else {
+-            error = kebab_launchd_write(KEBAB_LAUNCHD_DISABLED_BACKUP, O_CREAT | O_EXCL, 0600, current, current_size);
++            /* kebab 0047: the fixed name holds the first backup; later ones are named by the old list's hash */
++            static char backup[sizeof(KEBAB_LAUNCHD_DISABLED_BACKUP) + 8];   /* the longer of the two names, and more */
++            strlcpy(backup, KEBAB_LAUNCHD_DISABLED_BACKUP, sizeof(backup));
++            error = kebab_launchd_write(backup, O_CREAT | O_EXCL, 0600, current, current_size);
++            if (error == EEXIST) {
++                snprintf(backup, sizeof(backup), "%s.hios-before-%02x%02x%02x%02x", KEBAB_LAUNCHD_DISABLED_PATH,
++                    old_hash[0], old_hash[1], old_hash[2], old_hash[3]);
++                error = kebab_launchd_write(backup, O_CREAT | O_EXCL, 0600, current, current_size);
++            }
++            printf("KEBAB LAUNCHD DISABLED: backup %s: result=%d\n", backup, error);
+             if (!error) error = kebab_launchd_write(KEBAB_LAUNCHD_DISABLED_PATH, O_TRUNC, 0, payload, head[3]);
+             if (!error) action = "rewritten-with-backup";
+         }
