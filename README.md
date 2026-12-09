@@ -34,7 +34,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 |---|---|
 | `PLAN.md` | The route map and the full progress log, phase by phase |
 | `tools/` | Image tools (`kebab-adt.py`, `kebab-payload.py`, `kebab-bootimg.sh`, `kebab-trust-bundle.py`, `kebab-userdata.py`, …), console and capture (`kebab-console.py`, `kebab-capture.py`), offline-Setup helpers, the compat-patch generators (`patch-kebab-*.py`) and the C sources they add (`kebab_wifi_*.c`, `kebab_lx.c`), and the ath11k build (`kebab-mk-ath11k.sh`) |
-| `local-changes/` | The generated patches: `0006`–`0047` for the kernel, `lx-*` for the Wi-Fi runtime (applied by `kebab-mk-ath11k.sh`), plus the UEFI, DarwinBoot and Preboot diffs |
+| `local-changes/` | The generated patches: `0006`–`0048` for the kernel, `lx-*` for the Wi-Fi runtime (applied by `kebab-mk-ath11k.sh`), plus the UEFI, DarwinBoot and Preboot diffs |
 | `build-records/` | One JSON per boot image: kernel arguments, hashes of the kernel, ADT and trust cache |
 | `owner/` | The owner-manifest (the private platform seed next to it is not committed) |
 
@@ -83,6 +83,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 | 0045 | Refuses to execute the Astronomy wallpaper extension (`AegirPoster`): it draws only with Metal, threw on a nil Metal buffer with no GPU, and PosterBoard's gallery refresh restarted it about every 5 s |
 | 0046 | Console `SHARINGD?`: `WEBKIT?`'s read-only thread report (kernel waits, user frames, the Mach port waited on) for `sharingd` |
 | 0047 | 0010's launchd disabled-list one-shot can change the list again: when run 7's fixed-name backup exists, the replaced list is backed up under a name with its SHA-256's first 8 hex digits |
+| 0048 | Publishes an `IOAcceleratorES` service with no driver behind it (no Metal plug-in, no user client), so CoreAnimation's once-per-process 30 s wait for a GPU driver ends at once (backboardd at boot, each WebKit GPU process before Safari's first frame) |
 | lx-0001 | Wi-Fi runtime: a join the access point drops before it completes fails (and is tried once more), and a lost network's association is taken down in the firmware at once |
 | lx-0002 | Wi-Fi runtime: a 5 GHz access point is preferred (10 dB) when heard at −70 dBm or better; one that dropped a join is passed over for a minute; a join left unanswered after "come back later" is started over once |
 | lx-0003 | Wi-Fi runtime: a drop during the handshake after SAE has proved the passphrase is retried on another access point instead of reported as a wrong passphrase; the 5 GHz preference is 20 dB at −75 dBm or better |

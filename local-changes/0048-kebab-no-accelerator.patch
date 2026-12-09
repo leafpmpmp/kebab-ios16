@@ -1,0 +1,87 @@
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -9,6 +9,7 @@
+ iokit/Kernel/arm/KebabGpuSmmuNativeCandidate.cpp                optional iokitcpp
+ iokit/Kernel/arm/KebabGpuFirstAttachNative.cpp                  optional iokitcpp
+ iokit/Kernel/arm/KebabSoftwareScaler.cpp                       optional iokitcpp
++iokit/Kernel/arm/KebabNoAccelerator.cpp                        optional iokitcpp
+ iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
+ 
+ # NEGRONI device-tree platform (empty translation unit on other boards)
+--- a/iokit/Kernel/arm/KebabPlatformExpert.cpp
++++ b/iokit/Kernel/arm/KebabPlatformExpert.cpp
+@@ -14,6 +14,7 @@
+ class AppleCLCD;
+ extern "C" int kebab_display_start(IOService *provider);
+ extern "C" int kebab_scaler_start(IOService *provider);
++extern "C" int kebab_no_accelerator_start(IOService *provider);   /* kebab 0048 */
+ #include <kern/debug.h>
+ #include <pexpert/pexpert.h>
+ #include <libkern/c++/OSMetaClass.h>
+@@ -210,6 +211,8 @@
+ 	/* Bring the panel up so IOMobileFramebuffer.framework finds it. */
+ 	/* Register the real CPU copy service before the compositor starts. */
+ 	if (!kebab_scaler_start(this)) IOLog("KEBAB SCALER: CPU service start failed\n");
++	/* kebab 0048: end CoreAnimation's 30 s wait for a GPU driver (there is none) at once. */
++	if (!kebab_no_accelerator_start(this)) IOLog("KEBAB NOACCEL: start failed\n");
+ 	kebab_display_start(this);
+ }
+ 
+--- /dev/null
++++ b/iokit/Kernel/arm/KebabNoAccelerator.cpp
+@@ -0,0 +1,55 @@
++/* kebab 0048: an IOAcceleratorES service with no driver behind it.
++ *
++ * QuartzCore 20H392's CAMetalContextCreate waits, once per process, for an IOAcceleratorES
++ * service to exist (300 polls 100 ms apart) before it asks Metal for a device. With no GPU
++ * driver that is a 30 s stall for backboardd at boot and for each WebKit GPU process before
++ * its first frame. This service ends the wait at the first poll. It names no Metal plug-in,
++ * so Metal still finds no device, and it opens no user client, so OpenGL ES still fails to
++ * start. The class name is the matching key, not a claim about the hardware. */
++#include <pexpert/arm64/board_config.h>
++#if defined(KEBAB)
++#include <IOKit/IOService.h>
++#include <IOKit/IOLib.h>
++#include <libkern/OSAtomic.h>
++#include <sys/proc.h>
++
++extern "C" int kebab_no_accelerator_start(IOService *provider);
++
++class IOAcceleratorES : public IOService {
++    OSDeclareDefaultStructors(IOAcceleratorES);
++};
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++
++class KebabNoAccelerator : public IOAcceleratorES {
++    OSDeclareDefaultStructors(KebabNoAccelerator);
++public:
++    IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(KebabNoAccelerator, IOAcceleratorES);
++
++IOReturn
++KebabNoAccelerator::newUserClient(task_t, void *, UInt32 type, OSDictionary *, IOUserClient **handler)
++{
++    static SInt32 logged;
++    if (handler) *handler = NULL;
++    if (OSIncrementAtomic(&logged) < 16) {
++        char name[MAXCOMLEN + 1];
++        proc_selfname(name, sizeof(name));
++        IOLog("KEBAB NOACCEL: open by %s type %u refused\n", name, (unsigned)type);
++    }
++    return kIOReturnUnsupported;
++}
++
++extern "C" int
++kebab_no_accelerator_start(IOService *provider)
++{
++    KebabNoAccelerator *service = new KebabNoAccelerator;
++    if (!service) return 0;
++    if (!service->init() || !service->attach(provider)) { service->release(); return 0; }
++    if (!service->start(provider)) { service->detach(provider); service->release(); return 0; }
++    service->registerService();
++    IOLog("KEBAB NOACCEL: IOAcceleratorES service published (no Metal plug-in, no user client)\n");
++    service->release();
++    return 1;
++}
++#endif
