@@ -1,0 +1,53 @@
+diff -ruN a/src/lx_80211.c b/src/lx_80211.c
+--- a/src/lx_80211.c	2026-12-09 11:40:35.203104529 +0800
++++ b/src/lx_80211.c	2026-12-09 11:40:44.439575197 +0800
+@@ -208,14 +208,16 @@
+ }
+ 
+ /*
+- * kebab: what an access point of the wanted network is chosen by: its signal, 10 dB more at 5 GHz
+- * when it is heard at -70 dBm or better, and 100 dB less if it let us go during a join in the
++ * kebab: what an access point of the wanted network is chosen by: its signal, 20 dB more at 5 GHz
++ * when it is heard at -75 dBm or better, and 100 dB less if it let us go during a join in the
+  * last minute (it is still taken if nothing else of the network is heard). Run 54: a dual-band
+  * access point turned us away from its 2.4 GHz side, heard a few dB stronger, right after each
+  * handshake, and refused that side's SAE a second later; its 5 GHz side took us at once.
++ * lx-0003: 10 dB at -70 (lx-0002) was not enough where the 2.4 GHz side is heard at -27 to -31
++ * dBm and the 5 GHz side at -40 to -45 (runs 56 and 58).
+  */
+-#define FIVE_GHZ_BONUS		10
+-#define FIVE_GHZ_FLOOR		(-70)
++#define FIVE_GHZ_BONUS		20	/* kebab lx-0003: was 10 at -70 dBm (lx-0002) */
++#define FIVE_GHZ_FLOOR		(-75)
+ #define SHUNNED_NS		60000000000ull
+ 
+ static int
+@@ -2608,8 +2610,8 @@
+ 	obstacle = radio->open ? (element(target->elements, target->elements_length, 48) != NULL || (target->capability & 0x10) ?
+ 	    "it is protected, and was asked for as an open network" : NULL) : protection(target, what->passphrase_length != 0,
+ 	    what->akm, &group_cipher, &radio->akm, &radio->mfp);
+-	lx_tell("lx: the access point is chosen by its score, %d (lx-0002: its signal; 10 more at 5 GHz when heard at -70 dBm "
+-	    "or better; 100 less if it let us go during a join in the last minute)\n", target->score);
++	lx_tell("lx: the access point is chosen by its score, %d (lx-0002/0003: its signal; 20 more at 5 GHz when heard at -75 "
++	    "dBm or better; 100 less if it let us go during a join in the last minute)\n", target->score);
+ 	lx_tell("lx: the network that is wanted: an access point on channel %u (%u MHz) at %d dBm, capabilities %#x, beacons every "
+ 	    "%u units; HT %s, VHT %s, WMM %s; %s%s\n", channel != NULL ? channel_of(channel->center_freq) : 0, channel != NULL ?
+ 	    channel->center_freq : 0, target->signal, target->capability, target->interval, element(target->elements,
+@@ -2820,6 +2822,17 @@
+ 		lx_os_sleep(&radio->handshake, 20 * 1000000ull);
+ 	}
+ 	lx_os_unlock();
++	if (radio->handshake != LX_WPA_KEYS && radio->answer == ANSWER_GONE && radio->akm == LX_WPA_AKM_SAE) {
++		/*
++		 * kebab lx-0003: SAE has proved the passphrase to both sides, so being let go of in the
++		 * handshake is not a wrong passphrase: the join is tried again, elsewhere if it can be.
++		 * Runs 56 and 58: the 2.4 GHz side disassociated us (reason 1) after its first message,
++		 * and iOS said "incorrect password".
++		 */
++		error = door_in_join(radio, "in the handshake, after SAE had proved the passphrase on both sides (not a wrong "
++		    "passphrase)");
++		goto out;
++	}
+ 	if (radio->handshake != LX_WPA_KEYS) {
+ 		lx_tell("lx: THE HANDSHAKE DID NOT COME THROUGH in %llu ms: %s%s (%u of its messages came)\n", (lx_os_nanoseconds() - began) /
+ 		    1000000ull, radio->answer == ANSWER_GONE ? "the access point has shown us the door (a wrong passphrase gives this)" :
