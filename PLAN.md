@@ -1801,7 +1801,7 @@ The status bar's battery is drawn red and empty: iOS has no power source. The On
 3. **DONE (0052, run 75). The ZAP buffers without the loader** (no hardware): replace only the LOWDMA producer (its DarwinBoot claim, KEBMMAP1, policy, binding constant and owner-manifest checks) with the fixed region above; keep LOWDMANC, LOWDMARW (the RAM pattern test), ZAPSTAGE and ZAPAUTH and their bounds, alignment and ownership checks; re-pin ZAPSTAGE's metadata hash to this phone's `.mdt`.
 4. **DONE (0051, run 74; owner: "Yes, run them"). On the phone: GPUPOWER → GMUINIT.** Rails, GDSC, clocks, the GMU's firmware and the HFI handshake: the first new kind of hardware write. Stopped there.
 5. **DONE (run 75, fresh boot; owner: "Yes, run step 5"). GPUVM → GPUOOB → GPUCP** on a fresh boot (the first command, without the ZAP).
-6. **Ask: PASQUERY, then ZAPAUTH (once per boot) → ZAPEXIT → GPURENDER.** The first TrustZone calls for the GPU.
+6. **DONE (run 75, fresh boot; owner: "Yes, run step 6"). PASQUERY, then ZAPAUTH (once per boot) → ZAPEXIT → GPURENDER.** The first TrustZone calls for the GPU.
 
 **Steps 1 and 2 done (2026-12-09, run 73):**
 - **SQE (owner: "Download linux-firmware's"):** `qcom/a650_sqe.fw` from git.kernel.org linux-firmware, 31,964 B, SHA-256 `c863ceac…`, version 0x112: exactly the fork's pin. Kept in `work/firmware/linux-firmware-a650/` (gitignored).
@@ -1849,6 +1849,18 @@ The status bar's battery is drawn red and empty: iOS has no power source. The On
   - IRQ mask unchanged at 0; RBBM_CLOCK_CNTL 0x8aa8aa82 as programmed; 148 writes, 64 reads.
 - **Afterwards:** a watchdog beat after GPUCP, Wi-Fi interrupts continue, no panic.
 - **Next, asked for separately: step 6** on a fresh boot: the GMU chain, the ZAP buffers (LOWDMA → LOWDMANC → LOWDMARW → ZAPSTAGE), PASQUERY (an INFO-only TrustZone query), then ZAPAUTH once (PAS INIT / MEM_SETUP / AUTH for PAS id 13; it runs GPUVM/GPUOOB/GPUCP itself), ZAPEXIT (CP_SET_SECURE_MODE 0) and GPURENDER.
+
+**Step 6 done (2026-12-09, run 75, fresh boot, `logs/p75auth.log`): stage 1 bring-up is complete; the GPU authenticated its ZAP, left secure mode and rendered.**
+- **Before the TrustZone calls:** the GMU chain (all twelve 0) and the ZAP buffers (LOWDMA 17/0x419, LOWDMANC 0/0xf/260 pages, LOWDMARW 0/phase 8/0x7f, ZAPSTAGE 0/phase 4/0x3f with 1,064,960 bytes copied and verified, read before ZAPAUTH).
+- **PASQUERY (capture source 16):** INFO calls only, no PAS call. SMCCC 1.1 (0x10001), 64-bit convention; INIT 0x02000201, MEM_SETUP 0x02000202, AUTH_RESET 0x02000205, SHUTDOWN 0x02000206 and IS_SUPPORTED 0x02000207 all available.
+- **ZAPAUTH, sent once:** all three PAS calls for PAS id 13 returned x0=0, x1=0:
+  - INIT (0x42000201, this phone's metadata at 0x99100000): 15 ms, 4 attempts (TrustZone's "call again" responses).
+  - MEM_SETUP (0x42000202, image 0x99000000, 4 KiB): 0.1 ms. Then the 4 KiB logical image was copied and verified, and the GPU chain (GPUVM/GPUOOB/GPUCP) ran inside the same SCM transaction.
+  - AUTH_AND_RESET (0x42000205): 1.3 ms.
+  - Terminal result 0, phase 11 (DONE), authenticated=1, no quarantine. TrustZone accepted this phone's own `a650_zap.mdt`/`.b02` in the fixed region.
+- **ZAPEXIT:** result 0, phase 7, one kick, complete=1. CP_SET_SECURE_MODE 0 went through the GPU's own command stream; no SMC and no direct TRUST register write.
+- **GPURENDER (capture source 38, 136,512 B):** result 0, two passes, not quarantined, 35 ms. Pass 1: 248 dwords submitted, fence 3; pass 2: 460 dwords, fence 4. Neither pass had a CP fault, CP protect error or SMMU global fault (GFSR 0). Checked on the PC against the fork's expected layout, both 64 KiB readbacks have 0 wrong bytes: two 32×32 RGBA targets of four quadrants (red, green, blue, yellow) plus the untouched sentinels and control words. Picture: `captures/zap-p75auth/gpurender-targets.png` (gitignored).
+- **Afterwards:** watchdog beats, Wi-Fi interrupts (1,608 after GPURENDER) and the console continue; no panic.
 
 - **Then:** the GPU interrupt (INTID 332 through a second `kebab_spi_claim`; Wi-Fi uses one of four) and stage 2.
 
