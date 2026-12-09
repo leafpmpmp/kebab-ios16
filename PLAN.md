@@ -1762,6 +1762,26 @@ The status bar's battery is drawn red and empty: iOS has no power source. The On
     - Screen off: `DCS28+10 error 0 power mode 0x88` (4 times). Screen on: `DCS11+29 error 0 power mode 0x9c` with brightness restored (3 times).
     - **Owner: "Gone, wakes fine".** The faulty columns are dark while the screen is off.
 
+## Phase 10: GPU, option B, kernel first (owner, 2026-12-09)
+
+**The decision:** option B of "GPU feasibility under this route's rules" (appendix). The kernel stages come first and need no rule change; the owner trust module, the `/System/Library/Extensions` overlay and the sandbox naming matter only when the userland driver loads (stage 3), and patching Apple's code (QuartzCore text fixups) stays over the line unless the owner decides otherwise.
+
+**Stages:**
+1. **Bring-up:** firmware, a low-memory region for the ZAP image, GPU power and clocks, the GMU, ZAP authentication, the secure-mode exit, a first command. Standing rule until the owner lifts it for a step: no GPU command runs on the phone without asking first (each new kind of hardware write is asked for).
+2. **The kernel driver:** the user client the userland driver talks to, GPU memory and page tables, fences and interrupts (0037's SPI claims), recovery.
+3. **Userland:** AdrenoMetal + metal2vulkan + Turnip for 20H392 (houji's), loaded by backboardd. Needs the rule changes above.
+4. **Metal for apps, heat, stability.**
+
+**Stage 1 research (2026-12-09):**
+
+**Firmware, from the phone itself: DONE (run 72, read-only, no download).**
+- **Where it is:** Android's `vendor_a`, a logical partition inside `super` on LU0. iOS lives only in `userdata`, so `super` is as OnePlus left it. Its LP metadata (10.2, 3 slots, 7,516,192,768 B) lists `odm_a`, `product_a`, `system_a`, `system_ext_a`, `vendor_a` (680,583,168 B, one linear extent) and leftover snapshot entries `odm_a-cow` and `product_a-cow` (a Virtual A/B merge never finished). `vendor_a` has no `-cow`, so its blocks in `super` are final. It is EROFS, LZ4 with zero padding, 4 KiB clusters and compact 2-byte indexes.
+- **0049 (`tools/patch-kebab-super-pull.py`):** console `SUPERGET <offset> <length>` sends bytes of the partition named exactly `super` on LU0, in LOGGET's line format with a CRC32. `kebab_ufs_super_read()` follows the keymaster reader: the GPT header and table are checked by CRC, whole 4 KiB blocks of at most 1 MiB, nothing written, the driver's state restored under the root's lock. Kernel run 72 (`kernel.macho` `e9134579…`, `prelink.bin` `bdd295be…`, unmuted `2b4e0430…`), same ADT/trust caches/arguments as run 71; `kebab-p72super.img` `c3f51c2d…`, `logs/p72super.log`. Associated with Wi-Fi 84 s after `fastboot reboot`, as before.
+- **`tools/kebab-super-read.py`** drives SUPERGET through the console's `--send-dir`, caches blocks in `work/super-cache/`, and reads LP metadata (SHA-256 checked), ext4 and EROFS (plain, inline and compact-index LZ4 per Linux `fs/erofs/zmap.c`). About 30 requests in all.
+- **`/vendor/firmware` has:** `a650_sqe.fw` 31,632 B (`b4c27420…`), `a650_gmu.bin` 41,548 B (`df79fa84…`), `a650_zap.mdt` 6,860 B (`dc4cd6a3…`), `.b00` 148 B (`ec9b9d5a…`), `.b01` 6,712 B (`ebf259d2…`), `.b02` 1,676 B (`a415e545…`), `a650_zap.elf` 13,964 B (`3dd2292c…`). Copied to `work/firmware/a650/` (gitignored: OEM firmware stays out of the repo).
+- **Checked:** `.mdt` = `.b00` + `.b01`; the `.elf`'s three segments equal `.b00`/`.b01`/`.b02` (each file decompressed on its own); the signed hash segment holds the SHA-384 of `.b00` and `.b02`; `a650_gmu.bin`'s 16 blocks end exactly at its end. The SQE is not the 31,964 B one pinned earlier: a different version.
+- **The ZAP image:** ELF32 (machine 164), one loadable segment of 1,676 B at `p_paddr` 0x5000, flags 0x08000007 (relocatable), `p_align` 1 MiB; the hash segment is 6,712 B (8 KiB in memory). Android loads it into `pil_gpu_region@8e21a000` (8 KiB, `no-map`) with PAS id 13, so 1,676 B fits with room to spare.
+
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
 Sources: our device tree (`work/wifi-research/kebab-live.dts`), the fork's `docs/BLUETOOTH-*-20261031.md` and kernel tree, and the OnePlus 8 port's `docs/subsystems/power.md` and `bluetooth.md` (fetched read-only; its `HKBattery.cpp`, `instantnoodle_battery.c`, `hk_bt.c` aren't in our checkout).
@@ -1859,6 +1879,7 @@ Sources:
 - **A:** keep the rules and accept the CPU renderer's limits.
 - **B:** allow a narrow owner trust module for our own GPU code and start a GPU project. The kernel driver needs no rule change and could come first; the rule change matters only when the userland driver loads.
 - **C:** revisit the iPadOS 17 route once the 8T shows UI there.
+- **Owner, 2026-12-09: "B, kernel first"** (after Safari's fixes, with nothing new on the other ports since 2026-12-06). See Phase 10.
 
 **Second opinion (owner, 2026-12-08): Gemini deep research, "OnePlus 8T UniXNU GPU Acceleration" (PDF, 18 pages, written without our progress)**, checked against sources:
 - **Its route is UniXNU's:** AdrenoMetal → metal2vulkan → Turnip → a built-in Adreno650 kernel driver. Trust comes through `--owner-trust-cache` (Apple's caches plus an owner module with the plug-in and Turnip cdhashes), `--gpu-addon` (union-mounted over `/System/Library/Extensions` from Data) and `zzw-native-adreno-sandbox-grant`.
