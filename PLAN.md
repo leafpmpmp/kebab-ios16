@@ -1111,7 +1111,7 @@ Risks:
   - Location (no GPS driver, no Wi-Fi positioning).
   - ~~The 1 ms polled interrupts (milestone 5)~~: done 2026-12-09, 0037.
   - ~~2.4 GHz joins dropped by the owner's access point~~: 5 GHz preferred, done 2026-12-09, lx-0002 (see "Band and rejoin" below).
-  - iOS doesn't rejoin by itself after a loss (runs 20, 54, 55), even with wifid's DEAUTH query answered (0038).
+  - ~~iOS doesn't rejoin by itself after a loss (runs 20, 54, 55), even with wifid's DEAUTH query answered (0038).~~ Done 2026-12-09, run 66: the auto-join floor (0043) and the hardware address (0044) were the cause (see "Rejoin after a loss" below).
 - **Normal image without the DNS trace:** `kebab-p25wifi.img` (`dcce19fc…`) = kernel 24 + `kernel.macho-wifi-wlan.adt` (Wi-Fi, `/chosen/wlan`, no `hios-net-names`) + the three-module trust cache, normal arguments. It's the image to keep on the phone.
 
 
@@ -1154,7 +1154,7 @@ Risks:
   - **Owner: "Joined first time".** The log shows the case and the retry: "come back in 1024 ms", NO ANSWER (status 30), "the join is tried once more in a second (no answer after its "come back later")", then score −24 (−34 dBm + 10), channel 48, "THE ACCESS POINT ACCEPTS", "THE NETWORK IS JOINED".
 - **Build note:** `rebuild.sh` passes `ath11k.o` only as a link input (`XNU_EXTRA_LD_ARCHIVES`), so `make` doesn't relink when only the object changes. Kernel 53's first build came out identical to kernel 52 (`4e5c9009…`). Touching `bsd/dev/kebab_lx.c` in `xnu-work` forced the relink. **After a runtime-only change, touch `kebab_lx.c` before `rebuild.sh`.**
 - **Seen, not explained:** in three of the four scans that chose the target while scanning, the 5 GHz side read −88 or −90 dBm, where the cache read −34 to −40 dBm a moment before. At that reading it gets no 5 GHz bonus, so a 2.4 GHz side heard in the same scan would still win. 5 GHz was chosen every time anyway.
-- **Still open:** iOS doesn't rejoin by itself after a loss; the decision is inside wifid. Next would be to read what wifid logs after the link event.
+- ~~**Still open:** iOS doesn't rejoin by itself after a loss; the decision is inside wifid. Next would be to read what wifid logs after the link event.~~ Done 2026-12-09, run 66 (below).
 
 **Why iOS doesn't auto-join (owner: "Yes, dig into wifid", 2026-12-09)**
 
@@ -1274,6 +1274,10 @@ Risks:
   - The gallery refresh came at 16:11 (5 minutes after boot, as before; 335 snapshot starts). Astronomy's 60 launches all failed in that minute (`Bootstrapping failed`, then `Finished with error`), and **PosterBoard then stopped**: no message from it from 16:12 to 16:16:42, the end of the pull. On run 65's reboot it had retried 12 times a minute without end, crashing each time.
   - No uncaught exception from any process. Exec lines in 10 minutes: 825 (846 on run 65's reboot), so the loop was a small part of the launches.
   - Astronomy is now missing or blank in the wallpaper gallery. Choosing it would give a blank Lock Screen until there's a GPU.
+- **Rejoin after a loss (owner: "Yes, test rejoin", run 66, 16:43):** console `WIFILOSS` twice, 20 s apart, with nobody touching the phone.
+  - Each time: link down, the lost network left, wifid's `DEAUTH` query answered, a scan of the network's 2 channels, then **`ASSOCIATE` and result 1, 3 s after the loss**. wifid stayed pid 42, and traffic carried on (6 frames sent during the gap were dropped).
+  - Runs 54 and 55 got the same scans and no join. So the cause was the same as at boot: every candidate refused below +7 dBm (0043), and, once one passed, wifid's crash on a saved network (0044).
+  - Not tested: a real outage (access point off, or out of range). Then the scans find nothing, and wifid's retry schedule decides when it comes back.
 - **Research brief for outside help:** `research/gemini-wifid-autojoin.md` (the owner hands it to Gemini). It covers what unified auto-join reads, how to force the migration, dasd's conditions, reading iOS's logs offline, and what the record's values mean.
 
 **Milestones:**
