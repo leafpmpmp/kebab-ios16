@@ -1883,6 +1883,163 @@ The status bar's battery is drawn red and empty: iOS has no power source. The On
 - **Afterwards:** the console, Wi-Fi and the watchdog continue; no panic. Logs `logs/p76irq.log`, `logs/p77irq.log`, `logs/p78irq.log`; records `captures/irq-p76/`, `captures/irq-p77/`, `captures/irq-p78/` (gitignored).
 - **Next: stage 2,** the kernel driver: a user client, GPU memory and page tables, fences on this interrupt, recovery.
 
+**Stage 2 design (2026-12-09; owner: "Yes, start stage 2"). Research only, no hardware.**
+
+Sources:
+- **On the Mac, read only:**
+  - the community A6xx driver in `UniXNU-kebab-4k/drivers/Adreno650` (yecw 4e939b8, MIT). Its board is the Xiaomi Pad 6, and it has never run on an 8T.
+  - its Turnip backend, `UniXNU/patches/mesa/turnip-darwin-kmd.patch`.
+  - our kernel tree.
+- **On the web** (pages read, nothing cloned or built): `lonzzi/UniXNU-houji` (99beb109, 2026-11-01), `UniXNU/Adreno740` (fabdf173), and the forks `xVanTuring/Adreno650` and `FFT-infra/Adreno650`.
+- **This phone's Android device tree,** `work/kebab-android-boot_a.dtb`.
+
+**What the userland expects (houji's, the stage 3 plan):**
+- **Discovery:**
+  - Metal matches `IOAcceleratorES` and reads `MetalPluginName` (`NativeAdrenoMetal`) and `MetalPluginClassName` (`NativeAdrenoMetalDevice`).
+  - It then loads `/System/Library/Extensions/NativeAdrenoMetal.bundle`.
+  - Turnip, inside the bundle, opens the same service itself with open type 0x4147.
+- **Names for the stock sandbox:**
+  - The accelerator class is `AGXAccelerator`, a subclass of a class named `IOAcceleratorES`. The user client is `AGXDeviceUserClient`.
+  - The sandbox admits only some method selectors, so every call travels through one of them as `{'NTNL', method, payload}`. Turnip finds that selector by probing 0–255 with method 0xffffffff.
+  - houji keeps the stock sandbox verdict. Upstream instead patches the sandbox, which our rules don't allow.
+- **The ABI is NativeAdreno version 1 plus SubmitBatch.** houji's Turnip refuses any other version. Every call takes fixed-size little-endian records:
+
+  | # | Method | Notes |
+  |---|---|---|
+  | 1 | Query | version, VA and PA bits, flags, maximum BO size |
+  | 2 | BoAlloc | |
+  | 3 | BoMap | the client chooses the GPU address |
+  | 4 | BoFree | |
+  | 5 | Submit | up to 16 IBs |
+  | 6 | WaitFence | |
+  | 7 | GetTimestamp | the 19.2 MHz always-on counter |
+  | 8 | GetStatus | fault and reset counters |
+  | 9, 10 | SetMetadata, GetMetadata | |
+  | 11, 12 | CreateQueue, CloseQueue | |
+  | 13, 14 | BoCpuMap, BoCpuUnmap | through `clientMemoryForType`, write-combined |
+  | 15 | GetDeviceInfo | |
+  | 16 | BoImport | pins the caller's own pages (IOSurfaces) |
+  | 17 | SubmitBatch | up to 128 IBs |
+
+  - Upstream has moved to version 2, where method 17 is SetPriority and methods 18–20 were added. The copy on the Mac is version 2.
+  - The two don't interoperate, but they differ only in Submit's size, method 17 and one Query flag.
+- **Device facts for GetDeviceInfo,** from the Redmi K40 port; chip, highest bank bit and UBWC mode agree with this phone's Android DT:
+  - chip 0x06050002, which Turnip reads as A650;
+  - GMEM 0x120000 at 0; UCHE trap 0x1fffffffff000;
+  - highest bank bit 16 (`qcom,highest-bank-bit`);
+  - UBWC swizzle 6, 8-channel macrotile, UBWC 4 (`qcom,ubwc-mode` 4);
+  - the client chooses its GPU addresses.
+- **16 KiB pages:**
+  - houji runs the iPhone X userland on a 16 KiB kernel, as we do.
+  - GPU pages stay 4 KiB. Each BO's CPU memory is rounded up to whole 16 KiB pages it owns alone, so a CPU map never shows a neighbour's memory.
+  - Imports stay 4 KiB-aligned, Turnip's minimum. The kernel therefore pins whole 16 KiB pages and maps only the 4 KiB pages asked for.
+
+**The community driver, and why we don't port it as is:**
+- **Size:** about 7,300 dense lines for the part we need (user client, memory, VM, submit, ring, IRQ, SMMU tables). Without diagnostics, the A7xx framing and its own table code, it would be about 3,500–4,500.
+- **It refuses to run on a 16 KiB kernel.**
+  - `NativeAdrenoQueryCpu4K` requires a page size of 4096 and 4 KiB TCR granules, on every allocation and import.
+  - It also computes CPU page numbers as `pa>>12` when it re-applies cache attributes before every submission.
+- **Its `IOAcceleratorES` base** is bound to addresses in the iOS 17 kernelcache. Ours (0048) is our own class.
+- **Other differences from our style:**
+  - Waits poll the fence word, woken by the interrupt or every 100 µs.
+  - One global lock covers everything.
+  - Fences are one global sequence with no owner check.
+  - The client whose job hung isn't told.
+- **What it confirms:**
+  - **Per-client page tables on one context bank.** The CPU switches them when the submitting client changes: drain, write TTBR0 with the client's ASID, invalidate that ASID.
+    - The CP's own switch (CP_SMMU_TABLE_UPDATE) needs a TrustZone call (`qcom_scm_set_gpu_smmu_aperture`) and isn't used on A650.
+  - The A6xx ring framing per submission, and the A6xx interrupt mask 0x03d0e242.
+  - **Hang detection:** a check every 500 ms; neither the fence nor the IB position moved means a hang.
+  - **Recovery:** a CP restart without a power cycle (hardware init, SQE, ring, CP_ME_INIT), then the later jobs are replayed.
+
+**What our kernel already has:**
+- **The address space:**
+  - SMMU context bank 1, ASID 2, stream SID 0 with mask 0x401 (GPUVM).
+  - A 3-level table with 4 KiB granules and 32-bit GPU addresses (TCR 0x00802020), from a 64 KiB table pool.
+  - Six fixed regions at 0x90000000–0x90021000 (ring, IB, SQE, shader, 64 KiB readback, fence; 27 pages). The table is built once; nothing maps or unmaps afterwards.
+  - CPU memory comes in 16 KiB pages mapped as four 4 KiB GPU pages, Normal non-cacheable.
+  - The SMMU reports 48-bit input, 36-bit output and five non-secure banks; bank 0 is the GMU's.
+- **Faults:**
+  - Bank 1 aborts the faulting access and records it in its status register. It has no fault interrupt and doesn't stall.
+  - The DT gives the GPU SMMU's interrupts as SPIs 672/673 (global) and 678–685 (context banks), that is INTIDs 704/705 and 710–717. Which one is bank 1's is unverified.
+- **The CP:**
+  - One privileged 1,024-word ring.
+  - The A650 protect table (39 registers, CP_PROTECT_CNTL 0xb), so command buffers can't reach RBBM, SMMU or GMU registers.
+  - `CP_INDIRECT_BUFFER`, already used by GPUCP.
+- **Fences and the interrupt (0053):**
+  - CP_EVENT_WRITE CACHE_FLUSH_TS writes the fence and raises RBBM bit 20, which reaches INTID 332 in about 5 µs.
+  - The claim stays; the mask is open only during GPUIRQ.
+- **Every step is a once-per-boot console command** that holds the previous step's owner token.
+
+**The design:**
+1. **The device core** takes over the CP from GPUIRQ as its only owner. It writes the ring with wrap-around, keeps 64-bit sequence numbers in a privileged fence page, and retires work in order.
+2. **GPU memory (BOs):**
+   - Pinned 16 KiB pages, contiguous only on request, zeroed and cleaned, mapped as 4 KiB GPU pages.
+   - CPU maps go write-combined into the client's task, rounded to 16 KiB.
+   - Imports pin the caller's pages (`withAddressRange` + `prepare`).
+   - A BO is unmapped and freed only after the last fence that used it has retired.
+3. **Address spaces:**
+   - Our own table code replaces the fixed 64 KiB table with one that allocates table pages as needed, maps and unmaps, and invalidates the TLB by VA and ASID.
+   - **One table per client from the start,** each with its own ASID. The CPU switches tables when the submitting client changes, as in the community driver: drain, write TTBR0, invalidate.
+   - The kernel's ring, fence and scratch pages appear in every table as privileged-only, so a client's command buffers can't write them. APRIV lets the CP's own accesses through.
+   - **The client address window is open.**
+     - The community driver gives user clients [4 GiB, 2^input bits) and refuses them outright when the SMMU's input size is 32 bits or less. K40's 0x20000000 plus 1.5 GiB is only its kernel connection's window.
+     - houji gives each connection a slot with its own window (`kClientWindows`); the values weren't in the pages read.
+     - If clients need addresses above 4 GiB, bank 1's TCR widens from 32 bits. The SMMU supports 48.
+4. **Submission.** Each submission puts on the ring, in order:
+   1. the per-client table switch, if needed;
+   2. cache invalidates;
+   3. one `CP_INDIRECT_BUFFER` per IB;
+   4. CP_EVENT_WRITE CACHE_FLUSH_TS with its IRQ bit, writing the sequence number.
+
+   Every IB must lie inside a readable mapping of that client.
+5. **The interrupt:**
+   - INTID 332 stays claimed and is handled for good, not just during GPUIRQ.
+   - The handler masks the SPI and wakes a driver thread.
+   - The thread reads and clears the RBBM status, retires fences, wakes waiters, then unmasks. Waits are real sleeps, not polling.
+   - The A6xx error bits are unmasked too: CP hardware error, opcode error, protect fault, AHB error, hang.
+6. **Hangs and faults:**
+   - A watchdog checks every 500 ms; no progress means a hang. Bank 1's fault status is read at each retire and on a timeout.
+   - On either, the driver:
+     1. stops new submissions;
+     2. records the ring pointers, the IB, the CP and SMMU status and the faulting address;
+     3. tells the guilty client (GetStatus faults) and fails its waits.
+   - **First version: the GPU then stays off until reboot.** CPU drawing is unaffected.
+   - **Later, as its own step:** the community driver's CP restart without a power cycle. Only if that isn't enough, a full GX power cycle, whose ZAP "resume" would be a new kind of TrustZone call.
+7. **The user client:**
+   - `AGXDeviceUserClient`, speaking houji's ABI (version 1 + SubmitBatch) and the NTNL tunnel.
+   - A handle table per connection; on close, everything is freed once the client's work has retired.
+   - The core below it doesn't depend on the ABI version, so upstream's version 2 could be added later as a second decoder.
+8. **Nothing is published to Metal in stage 2.** 0048's `KebabNoAccelerator` stays as it is. Setting `MetalPluginName` before the bundle exists would make every Metal client try to load a missing plug-in. The `AGXAccelerator` service with the plug-in names comes with stage 3.
+
+**Testing without userland:**
+- Under the current rules no owner-built program can run on the phone, so stage 2 is tested in the kernel.
+- Console commands drive a loopback client through the same core calls the user client makes.
+- Host models, like 0053's, cover the method decoding, the handle tables, the page tables and the ring.
+- The user client's own IOKit path first runs from userland at stage 3.
+
+**Steps.** Each is a patch, tested on the host, then a run; each GPU step is asked for.
+1. **Page tables that grow.** Map a fresh BO at a new address in bank 1's table, have the render's command words write into it, unmap it and invalidate. On the phone: GPU writes land in a BO mapped after GPUVM.
+2. **The lasting interrupt and fence path.** The driver thread, sleeping waits, and many submissions across the ring's wrap (for example 10,000), with latency and throughput numbers.
+3. **Per-client tables.** Two loopback clients with their own tables and ASIDs submit in turn. Neither can reach the other's BOs: a read of the other's address faults.
+4. **Faults and hangs.** Each ends the GPU for that boot.
+   - Tests: an IB that reads an unmapped address, and an IB that waits forever.
+   - Expected: detected and recorded, the GPU stopped cleanly, the rest of the phone unaffected.
+5. **The user client.** Decoder and tunnel tested on the host; registered, but nothing matches it until stage 3.
+6. **The chain at boot without the console.** A kernel thread runs the stage 1 chain (ZAPAUTH still once), so the GPU is ready before backboardd starts. Needed before stage 3.
+7. **Recovery by CP restart,** asked for separately.
+
+**Size:** roughly 3,000–4,000 lines of our own, plus host models.
+
+**Licences:**
+- NativeAdreno is MIT. houji keeps each file's upstream terms: its own kernel code is BSD-2-Clause, and metal2vulkan (userland, stage 3) is GPL-2.0-or-later or LGPL-3.0-or-later.
+- Our kernel takes facts and small pieces with attribution, as `KebabA650CpRegisters.h` already does.
+
+**Open points:**
+- Where houji puts each client's GPU addresses (`kClientWindows`), whether its slots share one table, and whether we must widen bank 1's window past 32 bits.
+- The highest bank bit: the Android DT says 16, but it hasn't been checked against this phone's DDR type. It affects UBWC only.
+- Which INTID is bank 1's fault interrupt, if we ever enable it.
+
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
 Sources: our device tree (`work/wifi-research/kebab-live.dts`), the fork's `docs/BLUETOOTH-*-20261031.md` and kernel tree, and the OnePlus 8 port's `docs/subsystems/power.md` and `bluetooth.md` (fetched read-only; its `HKBattery.cpp`, `instantnoodle_battery.c`, `hk_bt.c` aren't in our checkout).
