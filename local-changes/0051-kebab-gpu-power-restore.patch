@@ -1,0 +1,63 @@
+--- a/bsd/dev/KebabGpuCxMxOwner.inc
++++ b/bsd/dev/KebabGpuCxMxOwner.inc
+@@ -21,6 +21,13 @@
+  bit=kebab_rpmh_cmd_bit(&cmd);
+  return bit!=0 && (used&bit)==bit;
+ }
++/* kebab 0051: the same check for the native MMIO writer, which must be able to put exactly that
++ * command's address and data back when GPUPOWER restores TCS1 cmd0 after the CX/MX votes. */
++int kebab_rpmh_gpu_own_command(uint32_t msgid,uint32_t addr,uint32_t data);
++int kebab_rpmh_gpu_own_command(uint32_t msgid,uint32_t addr,uint32_t data)
++{
++ return kebab_gpu_cxmx_own_command(msgid,addr,data,__atomic_load_n(&kebab_rpmh_global_lock.used_mask,__ATOMIC_ACQUIRE));
++}
+ int kebab_rpmh_gpu_cxmx(unsigned action,const KebabGpuCxMxIo *io,const KebabGpuCxMxBinding *binding,KebabGpuCxMxRecord *out)
+ {
+  uint32_t before,dead,used_mask;int result=22;
+--- a/iokit/Kernel/arm/KebabNativeGpuCxMx.h
++++ b/iokit/Kernel/arm/KebabNativeGpuCxMx.h
+@@ -11,7 +11,10 @@
+  * it must exclude panic and teardown throughout this normal worker call.
+  * RSC CPU always-on aperture comes from original SM8250 DTB.
+  * There is no GPUCC/GMU/GX/SMMU, ARC-address MMIO or bus-fault recovery. */
+-struct KebabNativeCxMxAccess {uintptr_t rsc;void *cookie;int (*check)(void *);};
++/* kebab 0051: own/own_addr/own_data = TCS1 cmd0's address and data before the run, when the RPMh
++ * owner confirms they are its own last command; the writer may restore exactly those. */
++struct KebabNativeCxMxAccess {uintptr_t rsc;void *cookie;int (*check)(void *);uint32_t own,own_addr,own_data;};
++extern "C" int kebab_rpmh_gpu_own_command(uint32_t msgid,uint32_t addr,uint32_t data);
+ static int kebab_native_cxmx_read(void *cookie,uint32_t offset,uint32_t *out)
+ {
+  KebabNativeCxMxAccess *a=(KebabNativeCxMxAccess *)cookie;
+@@ -27,8 +30,8 @@
+  if(offset==KebabCxMxControl && value!=0 && value!=0x10000 && value!=0x1010000)return 22;
+  if((offset==KebabCxMxWait || offset==KebabCxMxEnable) && value>1)return 22;
+  if(offset==KebabCxMxMsg && value!=0x10108)return 22;
+- if(offset==KebabCxMxAddress && value!=0x30010 && value!=0x30000 && value!=0x42f04)return 22;
+- if(offset==KebabCxMxData && value!=5 && value!=1)return 22;
++ if(offset==KebabCxMxAddress && value!=0x30010 && value!=0x30000 && value!=0x42f04 && !(a->own && value==a->own_addr))return 22;
++ if(offset==KebabCxMxData && value!=5 && value!=1 && !(a->own && value==a->own_data))return 22;
+  *(volatile uint32_t *)(a->rsc+offset)=value;
+  /* Drain this actual store even if teardown is noticed by the next
+   * callback. The existing native VRM writer also uses unconditional dsb. */
+@@ -55,7 +58,7 @@
+ static int kebab_native_gpu_cxmx(unsigned action,void *cookie,int (*check)(void *),KebabGpuCxMxRecord *out)
+ {
+  IOMemoryDescriptor *rsc_memory=0;IOMemoryMap *rsc_map=0;int result=22;
+- KebabNativeCxMxAccess access={0,cookie,check};
++ KebabNativeCxMxAccess access={0,cookie,check,0,0,0};
+  if(!out)return 22;KebabGpuCxMxInitRecord(out);
+  if(action>2)return 22;if(!check || check(cookie)){out->result=95;return 95;}
+  if(action!=KebabGpuCxMxAcquire)return kebab_rpmh_gpu_cxmx(action,0,0,out);
+@@ -66,6 +69,12 @@
+  if(!rsc_map || rsc_map->getLength()<0x10000)goto no_memory;
+  access.rsc=rsc_map->getVirtualAddress();if(!access.rsc)goto no_memory;
+  {
++  uint32_t message=0,address=0,data=0;
++  if(!kebab_native_cxmx_read(&access,KebabCxMxMsg,&message) && !kebab_native_cxmx_read(&access,KebabCxMxAddress,&address) &&
++     !kebab_native_cxmx_read(&access,KebabCxMxData,&data) && kebab_rpmh_gpu_own_command(message,address,data))
++   {access.own=1;access.own_addr=address;access.own_data=data;}
++ }
++ {
+   KebabGpuCxMxIo io={&access,kebab_native_cxmx_read,kebab_native_cxmx_write,kebab_native_cxmx_barrier,kebab_native_cxmx_now_us};
+   result=kebab_rpmh_gpu_cxmx(action,&io,&KebabGpuCxMxNativeBinding,out);
+  }
