@@ -1306,7 +1306,8 @@ Risks: heat (hence the guard, and watching the phone); a firmware limit on the t
     - **Recovery:** `FASTBOOT` sent through the panic console brought the phone back.
   - **Run 51** (kernel 48: `kernel.macho` `f80f8a89…`, prelink `2abc7857…`, unmuted `699e33c9…`; `kebab-p51ddr.img` `15f3175d…`, `kernel.macho-srgb.adt`; `logs/p51ddr.log`). Booted normally, and `DDR?` ran without fault.
     - **The DDR clock plan** (LPDDR4X): 100, 200, 300, 451, 547, 681, 768, 1017, 1353, **1555**, 1804 and 2092 MHz (2092 twice, at clock-plan indexes 12 and 13).
-    - **The only level ever entered is 1,555 MHz** (index 10): once at boot, 275 ms recorded (274 ms on run 50), and no change within the second. So DDR has run at 1,555 MHz since early boot, 74 % of its 2,092 MHz top. Nothing in our kernel votes for DDR. (Without the QMP `freqsync` message the current level's time isn't updated, but no other level was ever entered.)
+    - **The only level with an entry is 1,555 MHz** (index 10): once at boot, 275 ms recorded (274 ms on run 50), and no change within the second. Read then as "DDR has run at 1,555 MHz since early boot". Nothing in our kernel votes for DDR.
+    - **Corrected on run 52 (0035 below):** the AOP writes a level's time when DDR *leaves* it, so the 275 ms was only the first moment after boot. With no vote, DDR then sits at **1,353 MHz** (index 9, 65 % of the 2,092 MHz top); that level only showed up once the vote moved DDR away from it.
     - **DDR low-power modes** (types 0 and 2: 0xd0, 0xd3, 0xd4, 0x11, 0x0e–0x10) were entered 0 times. The SoC never puts DDR into a low-power state under our kernel, which fits having no system sleep. That costs battery, not speed.
     - **Bandwidth:**
 
@@ -1316,10 +1317,41 @@ Risks: heat (hence the guard, and watching the phone); a firmware limit on the t
       | 7 (A77) | 9,577 MB/s | 19,391 MB/s | 2,841 MHz |
 
   - **Reading:**
-    - DDR is not starved. At 1,555 MHz the LPDDR4X bus peaks at about 24.9 GB/s, and one A77 already reads 19.4 GB/s.
+    - DDR is not starved. At 1,555 MHz the LPDDR4X bus peaks at about 24.9 GB/s, and one A77 already reads 19.4 GB/s. (Corrected: DDR was at 1,353 MHz, a peak of about 21.6 GB/s, so one A77 came closer to the limit than this said.)
     - The A55s are limited by their own cores (about 4–5 GB/s each, typical for that core).
     - A vote for 2,092 MHz would raise the peak by about a third. It matters only where all eight cores together approach that limit, as during swipes, so the gain is uncertain and probably modest.
     - The vote itself is an RPMh BCM command for `MC0` (and `SH0`) through the path the Wi-Fi `SN12` vote already uses. It is a new kind of hardware write, so the owner's OK comes first.
+- **DDR vote (owner: "Yes, try the vote", 2026-12-09), compat patch 0035** (`tools/patch-kebab-ddr-vote.py`):
+  - **The change:** two fixed `MC0` votes join the RPMh allow-list. Each has its own one-shot slot (`used_mask` bits 24 and 25), so each can be sent once per boot. They use the same gate (`kebab_vrm_write`), SPMI bus lock, encoder and TCS1 path as the Wi-Fi votes. Nothing votes at boot, and `SH0` is not touched.
+  - **Console:** `MC0?` (98) is read-only: the command-DB entry and both vote words. `MC0MAX` (99) asks for 2,092 MHz, `MC0BASE` (100) for 1,555 MHz.
+  - **The vote words:** `MC0` is at RPMh address `0x50000`. Its command-DB aux data gives unit 2,700,000, width 16 and VCD 0. Linux icc-rpmh's formula for the `ebi` node (4-byte bus, peak = MHz × 4,000 kB/s) gives y = 12,397 for 2,092 MHz (`0x6000306d`) and 9,214 for 1,555 MHz (`0x600023fe`), with x = 0 and commit and valid set. The resolver refuses a word that is zero, over 14 bits, or equal to the other.
+  - **Run 52** (kernel 49: `kernel.macho` `4b53898d…`, prelink `6fbdc0a7…`, unmuted `77a2d524…`; `kebab-p52mc0.img` `6883d43a…` with `kernel.macho-srgb.adt`; `logs/p52mc0.log`). Both votes were acknowledged (ISSUED and COMPL), and the phone kept running normally.
+  - **What the AOP statistics show:**
+    - **How they are written:** a level's time is added when DDR leaves it.
+    - **1,353 MHz** appeared only after `MC0MAX`: once, 430.9 s, the whole time from boot (the vote went out 433 s after the reboot).
+    - **2,092 MHz** (index 12) appeared after `MC0BASE`: once, 287.1 s, the time between the two votes (287.2 s).
+    - **The sequence:** DDR boots at 1,555 MHz for 275 ms, then sits at 1,353 MHz with no vote. `MC0MAX` took it to 2,092 MHz and `MC0BASE` to 1,555 MHz, so the vote words map as computed.
+  - **Bandwidth (`DDR?`, MB/s):**
+
+    | DDR | A55 memcpy | A55 read | A77 memcpy | A77 read |
+    |---|---|---|---|---|
+    | 1,353 MHz (no vote) | 3,738 | 5,221 | 9,359 | 18,881 |
+    | 2,092 MHz | 4,392 | 5,357 | 12,634 | 21,301 |
+    | 1,555 MHz | 4,192 | 5,277 | 10,506 | 19,967 |
+
+    A first run at 2,092 MHz gave A77 read 16,344 (memcpy 11,372), which looks like noise.
+  - **The same 15 s home-page swipe three times in one boot (owner), medians of the 2 s windows with full-frame copies:**
+
+    | Test | DDR | Median | Range | A77 clocks while swiping |
+    |---|---|---|---|---|
+    | 1 | 1,353 MHz (no vote) | 15.0/s | 13.7–15.9 | at the top steps (2,419/2,841 MHz) in all but one window |
+    | 2 | 2,092 MHz | 15.4/s | 11.3–17.4 (first window still ramping) | mostly lower: trio 1,478–2,419, prime 844–2,841 |
+    | 3 | 1,555 MHz | 14.8/s | 14.2–15.7 | mixed |
+
+  - **Reading:**
+    - Memory speed doesn't move the swipe frame rate (within ±4 %, which is noise).
+    - At 2,092 MHz the A77s did the same work at lower clocks, so the CPUs stall less on memory. The frame rate still stays near 15/s, so the limit is the CPU renderer's own work per frame, not memory. Copy times stayed at 3–5 ms.
+  - **Kept off by default:** no vote at boot, and a reboot clears the vote. A boot-time vote would keep DDR at its most power-hungry level for no visible gain. The commands stay for later tests (with a touch boost, or a GPU).
 
 ## Phase 9: Battery level (owner: "Battery level first", 2026-12-08)
 

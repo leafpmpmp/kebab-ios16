@@ -34,7 +34,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 |---|---|
 | `PLAN.md` | The route map and the full progress log, phase by phase |
 | `tools/` | Image tools (`kebab-adt.py`, `kebab-payload.py`, `kebab-bootimg.sh`, `kebab-trust-bundle.py`, `kebab-userdata.py`, …), console and capture (`kebab-console.py`, `kebab-capture.py`), offline-Setup helpers, the compat-patch generators (`patch-kebab-*.py`) and the C sources they add (`kebab_wifi_*.c`, `kebab_lx.c`), and the ath11k build (`kebab-mk-ath11k.sh`) |
-| `local-changes/` | The generated patches: `0006`–`0034` for the kernel, plus the UEFI, DarwinBoot and Preboot diffs |
+| `local-changes/` | The generated patches: `0006`–`0035` for the kernel, plus the UEFI, DarwinBoot and Preboot diffs |
 | `build-records/` | One JSON per boot image: kernel arguments, hashes of the kernel, ADT and trust cache |
 | `owner/` | The owner-manifest (the private platform seed next to it is not committed) |
 
@@ -69,7 +69,8 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 | 0031 | SpringBoard may use the CPU scaler (`IOSurfaceAccelerator`) for app snapshots, admitted by its 20H392 executable UUID like backboardd; the transfer log names the pixel formats |
 | 0032 | The CPU scaler scales `w30r` (BGR10_XR, the snapshot format), through the extended-range path |
 | 0033 | UI threads prefer the A77 cores (`/chosen/hios-sched-a77`, console `SCHEDA77`/`SCHEDALL`/`SCHEDOFF`/`SCHED?`); off by default, about 6–9 % more frames while swiping |
-| 0034 | Console `DDR?`, read-only: the AOP's DDR frequency statistics (DDR sits at 1,555 of 2,092 MHz) and a memory bandwidth test on an A55 and an A77 |
+| 0034 | Console `DDR?`, read-only: the AOP's DDR frequency statistics (with no vote DDR sits at 1,353 of 2,092 MHz) and a memory bandwidth test on an A55 and an A77 |
+| 0035 | Console `MC0?` (read-only), `MC0MAX` and `MC0BASE`: one RPMh `MC0` vote each per boot for the DDR clock (2,092 or 1,555 MHz); none at boot. Faster memory didn't change the swipe frame rate |
 
 ## Not in the repository (and why)
 
