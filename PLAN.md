@@ -1284,6 +1284,7 @@ Risks:
   - No touch between the loss and the rejoin, wifid stayed pid 42, no crash. So iOS comes back by itself after a real outage too.
   - Console lines have no times, so the gap isn't measured. One `net: so far` line falls inside it.
   - While the phone is on another network, the log reader blanks that network's name, not the home one. Pull iOS logs only after it's back on the home network.
+  - **Then with the home network's Auto-Join back on** (owner: "it auto joined the Wi-Fi after hotspot is off"): the hotspot let us go again (reason 1, then 3). wifid tried the hotspot once (result 2), then joined the home network (result 1) with no touch in between. wifid still pid 42.
 - **Research brief for outside help:** `research/gemini-wifid-autojoin.md` (the owner hands it to Gemini). It covers what unified auto-join reads, how to force the migration, dasd's conditions, reading iOS's logs offline, and what the record's values mean.
 
 **Milestones:**
