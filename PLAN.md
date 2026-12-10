@@ -2027,7 +2027,7 @@ Sources:
    - Tests: an IB that reads an unmapped address, and an IB that waits forever.
    - Expected: detected and recorded, the GPU stopped cleanly, the rest of the phone unaffected.
 5. **The user client.** Decoder and tunnel tested on the host; registered, but nothing matches it until stage 3. **Done (0059, run 84).**
-6. **The chain at boot without the console.** A kernel thread runs the stage 1 chain (ZAPAUTH still once), so the GPU is ready before backboardd starts. Needed before stage 3.
+6. **The chain at boot without the console.** A kernel thread runs the stage 1 chain (ZAPAUTH still once), so the GPU is ready before backboardd starts. Needed before stage 3. **Done (0060, runs 85–87).**
 7. **Recovery by CP restart,** asked for separately.
 
 **Size:** roughly 3,000–4,000 lines of our own, plus host models.
@@ -2277,6 +2277,55 @@ Sources:
 - Record: capture source 53 (KGF1 for the engine, then KGC1 with every call's result, 2,600 B), `tools/kebab-gpuclient-read.py`. The capture protocol's last source is 53.
 - After GPUCLIENT the GPU is quarantined for this boot; the phone is on run 84 without it.
 - **Next:** step 6, the chain at boot without the console (a kernel thread runs the stage 1 chain, ZAPAUTH still once). Asked for before it runs.
+
+**Step 6 done (2026-12-10, runs 85–87; owner: "Yes, start step 6", with the standing permit to go on when things go as planned): 0060, the GPU chain at boot.**
+- **What it adds:**
+  - **The switch:** `/chosen/hios-gpu-boot` (not 0). Without it nothing runs and the boot is as before.
+  - **The thread:** `kebab_gpu_boot()` is called in bsdinit_task right after Wi-Fi's boot hook, before launchd. It starts the `gpu-boot` kernel thread and returns.
+  - The thread runs the console's stage 1 chain, GPUPOWER to GPUIRQ (21 steps), through the console's own functions, in the console's order, each once. ZAPAUTH still runs once per boot. Each step prints the console's own end line, then `KEBAB GPUBOOT: step N NAME; result= ok= us=`.
+  - **A step passes** only with what a healthy boot shows: result 0; LOWDMA's fixed receipt (result 17, flags 0x419); LOWDMANC's 260 pages; LOWDMARW's phase 8; ZAP*'s worker 0. The first other answer stops the chain. The GPU is then left as that step left it, as on the console.
+  - **The RPMh channel:** a vote that finds the channel taken fails instead of waiting. Its users at boot:
+    - touch votes before bsdinit_task;
+    - Wi-Fi votes on its own `wifi-boot` thread, beside the hook;
+    - the console.
+  - So the thread first waits, at most 30 s, until Wi-Fi says its supply votes are over. That is the new `kebab_wifi_boot_votes`: 0 no Wi-Fi at boot, 1 voting, 2 over. If the wait times out, nothing is touched.
+  - It also touches nothing if a hold wrapper's once-only state is already set (a console run). While it runs, the console refuses the GPU and RPMh commands (41 ids) and captures 17 and 33.
+  - **Console `GPUBOOT`** (read-only) prints the record. It also shows backboardd's spawn time (`p_stats->ps_start`, the boot clock) against the chain's end.
+  - **The record:** capture source 54 (KGB1 schema 2, 688 B), `tools/kebab-gpuboot-read.py`. The capture protocol's last source is 54.
+  - Patch script `tools/patch-kebab-gpu-boot.py`.
+- **Host test** (`t60/host`): the stop logic with fake steps, under AddressSanitizer and UBSan.
+  - All 21 pass with Wi-Fi absent, already done, done after 500 ms and after 29.99 s. A Wi-Fi wait that times out touches nothing.
+  - A console run first touches nothing, and the record names the state.
+  - Each of the 21 steps failing, with a result and without one (EIO), stops the chain exactly there.
+  - The LOWDMA, LOWDMANC and LOWDMARW judgements were checked against run 84's end lines, one field off each way.
+  - The record's layout.
+- **ADT:** `kernel.macho-gpu-boot.adt` (`7b02ae28…`) = run 84's `kernel.macho-srgb-saf-gpu.adt` (`eaae87e5…`) + `hios-gpu-boot` = 1. Nothing else differs. Normal 604-byte arguments.
+- **Run 85** (kernel 85, `kebab-p85gpuboot.img` 14abd568…): the thread refused, reason "a step had already run", and touched nothing. The phone booted normally and Wi-Fi joined.
+  - The cause was my guard. It also read LOWDMA's snapshot, and before LOWDMA runs that snapshot already shows state 3: the boot's fixed receipt counts as complete.
+  - LOWDMA*, ZAP* and PASQUERY keep their own once-only latches, and ZAP* need GMUINIT's. So the guard now reads only the 15 hold states, and the record keeps which one was set.
+- **Run 86** (kernel 86, `kebab-p86gpuboot.img` a18b7ac4…):
+  - All 21 steps passed. The thread started 42.85 s after boot, Wi-Fi's votes were over 50 ms later, and the chain ran from 42.900 s to 43.175 s (274.8 ms).
+  - Every step's end line was identical to run 84's (GPUIRQ's timings aside). ZAPAUTH ran once.
+  - Then on the console:
+    - GPUMAP, GPUFENCE and GPUFAST gave `result=0`.
+    - GPUCLIENT gave `result=0`, its lines as run 84's. Only the leaves' physical addresses (same attribute bits) and the protected word's value differed; that word was unchanged by the attempted write, as before.
+  - backboardd had not been spawned when the chain ended. The report's comparison was wrong (about 61 h): schema 1 compared calendar times, and the calendar clock is set later in boot than the chain ends.
+- **Run 87** (kernel 87, `kebab-p87gpuboot.img` d46c7fe7…, the committed patch; schema 2 uses the boot clock):
+  - All 21 steps passed again. The chain ran from 42.895 s to 43.619 s (724.2 ms).
+    - LOWDMARW (180 ms) and ZAPSTAGE (223 ms) were slower than in run 86 (34 ms and 33 ms): the rest of the boot runs beside the thread.
+  - **backboardd was spawned at 48.175 s, 4.56 s after the chain ended.** The GPU is ready before backboardd starts.
+  - The console chain and GPUCLIENT matched run 86. Only GPUCLIENT's TLB-sync poll counts differed (12,5,16 against 10,5,10).
+  - No panic; Wi-Fi joined (the ASSOCIATE answer at about 72 s).
+- **Facts learned:**
+  - The RPMh channel's only users before launchd are touch (synchronous, before bsdinit_task) and Wi-Fi's supplies on `wifi-boot`. Wi-Fi's are over about 50 ms after the hook.
+  - The calendar clock is not usable for boot timing before launchd; the boot clock is.
+  - Under boot load the chain takes 0.3–0.7 s, and backboardd comes about 4.5 s after it ends.
+- **Still open:**
+  - The console refusal path did not run on the phone (no command came while the thread ran); it is not host-tested either, being kernel code. Its only effect is a printed refusal.
+  - A chain that stops at boot leaves its steps latched, as on the console: no retry until the next boot.
+  - From step 5: the user client's IOKit path waits for stage 3; a lost GPU's client objects stay allocated (step 7); 4 client spaces at most; RBBM's error interrupts are still masked.
+- After GPUCLIENT the GPU is quarantined for this boot; the phone is on run 87 without it.
+- **Next:** step 7 (recovery by CP restart), asked for separately, or stage 3's first piece. Stage 2's other steps are done.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
