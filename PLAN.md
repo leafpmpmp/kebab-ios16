@@ -2393,6 +2393,40 @@ Sources:
   - The kernel log cuts a printf line at about 300 characters: GPUGXOFF's hang line lost its end and ran into the next line. The capture has it all. Keep lines shorter.
 - **Next:** 0063, the power-on half, asked for separately.
 
+**Step 7, second attempt, second half (2026-12-10, run 90; owner: "Yes, start 0063", then "Yes, run it"): 0063, GPUCYCLE. The power-off works again; the power-on stops at the GPU RSC's wake.**
+- **What it adds:**
+  - Console `GPUCYCLE` (122), once per boot, after GPUFAST. It is refused while the boot chain runs, and after GPUGXOFF or GPURECOVER.
+  - It runs 0062's power-off (hang round, SQE halt, GMU interrupt masked, TCS idle, AHB fence, CM3 held, GBIF, core reset, GX collapsed and clamped).
+  - Then the power-on in Linux's order (`a6xx_gmu_resume()`, `a6xx_gmu_fw_start()`, `a6xx_hfi_start()`, OOB GPU_SET, `a6xx_hw_init()`):
+    1. The off state checked: GX off and clamped, the CM3 held, the HFI queues as stage 1 left them.
+    2. The GMU's TCMs reloaded from the GMU backing's image and read back (8,192 words). `GENERAL_7` 1 if it is not.
+    3. The GMU interrupt re-armed by its owner (new `KebabGmuIrqRearm`: masked to armed, owner's token only).
+    4. The GPU RSC woken: `RSCC_CONTROL_REQ` 2, its acknowledge, RSCC `SEQ_BUSY` 0, REQ 0 (stage 1's boot sequence).
+    5. Stage 1's init table, the CM3 released, `CM3_FW_INIT_RESULT` 0x100, `HFI_CTRL_INIT` 1.
+    6. The five HFI messages at sequence 6..10 (version, PERF, BW, CORE_FW_START, DCVS), each acknowledged.
+    7. OOB GPU_SET: GX_GDSCR on, CFG "power-up complete", SPTPRAC on. A clamp still set stops it; SW_COLLAPSE is only recorded (Linux never clears it on power-up).
+    8. The CP state checked, the GBIF halts cleared if set, the SQE image compared; GPUCP's 143-store table with the SP clock toggle; the ring; the SQE started; `CP_ME_INIT` and its fence.
+    9. `CP_SET_SECURE_MODE` 0 and its fence (slot 0x500, apart from GPUFENCE's).
+    10. GPUFENCE's run (10,000 fences); the hang round's abandoned wait must stay dead.
+  - 0062's `RBBM_SW_RESET_CMD` read-back check is dropped (the register reads 0xdeafbead).
+  - Record: capture source 57 (0062's record, a KGF1 for the final run, then KGY1; 8,896 B), `tools/kebab-gpucycle-read.py`. The capture protocol's last source is 57.
+- **Host model:** 28 cases (a phone-like run, each step's failure, the refusals, the allow-lists); 0062's 16 cases pass against the new model. All pass, also under ASan/UBSan and in 8 parallel runs.
+- **Build:** the first kernel build failed on a name clash (GPUCLIENT's `kebab_gpu_client.h` already uses `KGC_` enumerators). The prefix became `KGY`, record tag "KGY1".
+- **Run 90** (kernel `97c88318…`, `kebab-p90cycle.img` `af26823c…`):
+  - The boot chain passed 21/21; GPUMAP, GPUFENCE and GPUFAST gave the same results as in run 89.
+  - **GPUCYCLE: `result=60` (ETIMEDOUT), phase "GMU interrupt", reason RSC, 638 ms; quarantined.**
+    - The power-off was run 89's: the watchdog's verdict after 510.5 ms; GX_GDSCR 0xf8222800 written 0xf8222801, "power-down complete" in 18 us; the clamp set; CFG 0x88400.
+    - The TCMs: 8,192 words written and read back, no mismatch, 11.2 ms. `GENERAL_7` was already 1. The interrupt owner re-armed it (0).
+    - The RSC: REQ 2 written; `RSCC_CONTROL_ACK` stayed 0 for 81 polls, 10 ms. `RSC_STATUS0` read 0x1000000 throughout, as during boot; `SEQ_BUSY` 0, the TCS idle.
+    - Nothing after it ran: the CM3 still held, no HFI, GX still off and clamped. REQ was left at 2.
+  - The phone kept running, with no panic. Since then the console has sent only the capture.
+- **Facts learned:**
+  - Linux v6.12 always puts the GPU RSC to sleep (`a6xx_rpmh_stop()`: REQ 1, `RSC_STATUS0` bit 16, REQ 0) before its next wake: at the end of `a6xx_gmu_rpmh_init()` (probe), in `a6xx_gmu_shutdown()`, and after a failed resume.
+  - `a6xx_gmu_force_off()`, the hung path 0062 follows, skips it. But `a6xx_gmu_stop()` then disables the GMU's clocks and drops the GMU device's power domain (CX).
+  - 0062 keeps CX on, so the RSC stays awake from stage 1's boot-time wake, and a second wake gets no acknowledge.
+  - `RSC_STATUS0` reads 0x1000000 (bit 24) while the RSC is awake: with the GPU running, and after the power-off.
+- **Next:** 0063b, asked for: the RSC put to sleep at the end of the power-off, as Linux's `a6xx_rpmh_stop()`. The new write is `RSCC_CONTROL_REQ` 1 (then 0).
+
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
 Sources: our device tree (`work/wifi-research/kebab-live.dts`), the fork's `docs/BLUETOOTH-*-20261031.md` and kernel tree, and the OnePlus 8 port's `docs/subsystems/power.md` and `bluetooth.md` (fetched read-only; its `HKBattery.cpp`, `instantnoodle_battery.c`, `hk_bt.c` aren't in our checkout).
