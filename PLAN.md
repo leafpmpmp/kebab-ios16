@@ -1901,7 +1901,7 @@ Sources:
 - **Names for the stock sandbox:**
   - The accelerator class is `AGXAccelerator`, a subclass of a class named `IOAcceleratorES`. The user client is `AGXDeviceUserClient`.
   - The sandbox admits only some method selectors, so every call travels through one of them as `{'NTNL', method, payload}`. Turnip finds that selector by probing 0–255 with method 0xffffffff.
-  - houji keeps the stock sandbox verdict. Upstream instead patches the sandbox, which our rules don't allow.
+  - houji keeps the stock sandbox verdict. Upstream instead patches the sandbox, which our rules don't allow. **(Corrected 2026-12-10, stage 3 research: houji runs no Apple sandbox at all. Its own AMFI stand-in, `sweet_amfi.c`, registers a permissive "Sandbox" policy, so houji says nothing about the stock profiles.)**
 - **The ABI is NativeAdreno version 1 plus SubmitBatch.** houji's Turnip refuses any other version. Every call takes fixed-size little-endian records:
 
   | # | Method | Notes |
@@ -2504,6 +2504,129 @@ Sources:
   - At most 4 recoveries per run; nothing limits a client that keeps hanging the GPU across runs.
   - GPUCLIENT's host model has a timing check (`ring_waits` with a slow CP) that failed once under load, with and without 0064's core change; it passes on its own.
 - **Next:** stage 2's steps are all done. Asked for separately: stage 3's first piece.
+
+**Stage 3 plan (2026-12-10; owner: "Yes, plan stage 3"). Research only, no hardware, nothing downloaded.**
+
+The goal: backboardd draws the interface with the GPU through Apple's own plug-in mechanism, with AMFI enforcing, Apple's trust caches unchanged and the sealed System volume untouched. Apps using Metal themselves come in stage 4.
+
+Sources:
+- **On the Mac, read only:**
+  - the 20H392 root and OS cryptex images, and the dylibs already extracted from its shared cache (`work/dsc-20H392`);
+  - the IPSW's kernelcache (the Sandbox kext's built-in profiles);
+  - `UniXNU-fw` (fc0eb17, the tree our DarwinBoot comes from) and upstream `UniXNU` (f383c9f);
+  - `UniXNU-kebab-4k` (4e939b8), which holds a copy of the AdrenoMetal source;
+  - our kernel tree.
+- **On the web** (pages read, nothing cloned): `lonzzi/UniXNU-houji` (99beb10).
+
+**How 20H392 finds and uses a GPU driver (verified in Apple's binaries):**
+- **Metal's discovery** (`MTLRegisterDevices`, once per process):
+  - It matches `IOAcceleratorES` services. It reads only `MetalPluginName` and `MetalPluginClassName`.
+  - It loads `/System/Library/Extensions/<name>.bundle` and takes that class (or the bundle's principal class). The class must subclass `_MTLDevice`.
+  - There is no vendor, entitlement or signature check. A missing bundle means no device.
+  - A loaded class that doesn't conform to `MTLDevice`/`MTLDeviceSPI` hits `MTLReleaseAssertionFailure`, which crashes the process (backboardd included).
+- **backboardd's renderer:**
+  - It tries `CAMetalContextCreate` first, then GLES, then the CPU renderer.
+  - `new_metal_context` has **no vendor or GPU-family gate**. It loads QuartzCore's `default.metallib` (141 AIR functions, no GPU binaries); if that fails, it falls back.
+  - Capability queries (`supportsFamily:`, tile shaders, raster order groups, memoryless targets, `supportsExtendedXR10Formats`…) only switch Apple-only paths on. A device that answers no stays off them.
+  - QuartzCore also calls private device and queue methods (`commitAndWaitUntilSubmitted`, `newTextureWithDescriptor:iosurface:plane:`, `newLinearTextureWithDescriptor:…` and others), which the plug-in must supply.
+  - `default.pipelinelib`'s precompiled pipelines are AGX binaries. With none for our device, Metal compiles at run time.
+- **Frames:**
+  - CA renders into IOSurfaces it creates and swaps them through IOMobileFramebuffer, as the CPU renderer does now.
+  - The framebuffer format is 'BGRA', or 'b3a8' (10-bit) on a wide-colour display. Surface compression is off for chip IDs up to 0x8015 (ours).
+  - `flush` waits only until a command buffer is submitted, not finished, so **the swap must wait for the GPU's writes**.
+- **backboardd's limits:**
+  - It is an ad hoc platform binary. AMFI refuses to map a non-platform file into it, so the plug-in and Turnip must be in a trust cache.
+  - Its sandbox profile filters IOKit user clients by class name; `AGXDeviceUserClient` is on the list.
+  - Whether its rules also filter method selectors is **not yet decoded**.
+- **Other openers:** QuartzCore (`hint_agx_timing`) and RunningBoard match `AGXAccelerator` and open it with type 1, Apple's IOGPU interface. Both cope with a refusal.
+
+**What the community ports do, and what we take:**
+- **The userland:** AdrenoMetal (the Metal plug-in) + metal2vulkan (Metal shaders and calls onto Vulkan) + Turnip (Mesa's Adreno Vulkan driver) in one `NativeAdrenoMetal.bundle`.
+  - **houji's iOS 16 build is the one that fits us:**
+    - metal2vulkan 219f0136 plus a 21-file overlay;
+    - Mesa 85fda3b3 with the Darwin KMD;
+    - `_MTLDevice` accepted at iOS 16's 528 bytes (upstream insists on 17's 536);
+    - its method 17 is the 128-IB SubmitBatch, as in our ABI (upstream's 17 is a priority call);
+    - none of upstream's iPadOS 17 QuartzCore offsets.
+  - **Its state:** "partly usable": a purple tint, garbled text, tearing (frames copied by the CPU without vblank) and heat (CPU 98 °C).
+  - The diagnostic daemon `adrenoprobed` is not needed and is left out.
+- **Trust:**
+  - Upstream adds one unsigned trust module (constraint category 0) with the plug-in's and Turnip's cdhashes, next to Apple's modules byte for byte.
+  - Our DarwinBoot already accepts that: its `ValidTrustCaches` checks only the format (version 2, at most 128 modules, sorted hashes).
+  - Our kernel loads modules 0 and 1 as static trust caches. Later modules load as "engineering" trust caches, which only a DEVELOPMENT/DEBUG kernel accepts. The App cryptex's module 2 evidently loads (its daemons are refused only by their launch constraints), but this must be checked.
+  - houji has no trust caches at all (its AMFI makes everything platform): not for us.
+- **Getting the bundle under `/System/Library/Extensions`:**
+  - Upstream's kernel writes the files into Data (`/private/var/ngpu`) before launchd, then bind-mounts that directory read-only with `MNT_UNION` over `/System/Library/Extensions`, so both layers show. DarwinBoot hands over the files as `kernel.macho.gpuaddon`.
+  - Our kernel has bindfs, nullfs and union mounts configured, and mounts Data itself before launchd (`KEBAB DATA MOUNT`).
+  - houji writes into its (unsealed) root: not for us.
+- **The text fixups** (upstream's patching of signed QuartzCore and RenderBox pages):
+  - Only one GPU case is documented: the same A650 on iPadOS 17 drew stripes with XR10 (10-bit) composition.
+  - houji avoids it without patching Apple code: the device withholds `supportsExtendedXR10Formats`, and preferences turn the deep framebuffer and compression off.
+  - We take houji's way, plus an sRGB display gamut in our device tree if 'b3a8' stripes. **No Apple code is patched in this plan.**
+- **The sandbox:**
+  - Upstream patches it (`NativeSandboxGrantProcess`). Without that, its iPadOS 17 profiles admit none of Turnip's selectors.
+  - houji has none. So whether iOS 16's stock profile admits our tunnel is the plan's first unknown.
+
+**The steps.** Each is a patch or tool, tested on the host where it can be, then a run; each run is asked for.
+0. **Research, no hardware:**
+   - decode backboardd's built-in sandbox rules for `AGXDeviceUserClient` (open, method numbers, properties) and for `/System/Library/Extensions`;
+   - check our kernel's configuration accepts a fourth trust module and that its entries count as platform code;
+   - read what AdrenoMetal does when it declines (no device, no crash), and its "self-test only" mode (upstream's `NativeAdrenoMetal.publish` marker);
+   - check our device tree's display gamut and the framebuffer format CA uses now;
+   - compare houji's ABI records byte for byte with our `kebab_gpu_abi.h`.
+
+   If the sandbox admits no selector the tunnel can use, the plan stops for the owner's decision (below).
+1. **Toolchain and sources (downloads, each asked for with name, source and size):**
+   - Xcode with an iOS SDK. Apple's download needs the owner's Apple ID; the owner installs it.
+   - houji's pinned sources (its repository; metal2vulkan 219f0136; Mesa 85fda3b3).
+   - Rust (the version houji pins) with the `aarch64-apple-ios` target, meson, ninja, Mako, PyYAML, bison 3.8 and glslang.
+
+   The Mac has none of these except Python 3.9 and bison 2.3. Then build `NativeAdrenoMetal.bundle` for `arm64-apple-ios16.0`, ad hoc signed, with no daemon. The build, its cdhashes and hashes are recorded in `build-records/`; the binaries stay in gitignored `work/`.
+2. **The owner trust module** (rule decision 1):
+   - `tools/kebab-trust-bundle.py --owner` appends one module after Apple's unchanged three. It holds exactly the bundle's executable and Turnip's cdhashes, category 0.
+   - A console command checks, read-only, that the kernel holds them as trusted.
+   - No GPU involved.
+3. **The overlay** (rule decision 2):
+   - A maintenance boot stages the bundle on Data.
+   - On each boot, the kernel checks every file (size, SHA-256, owner, mode) and bind-mounts the directory read-only with `MNT_UNION` over `/System/Library/Extensions` before launchd. A file that fails a check means no mount.
+   - The same boot writes the CA preferences houji uses (deep framebuffer and compression off) for `mobile` and `root`.
+   - Test: Apple's bundles and ours both list through the mount. No GPU involved.
+4. **The kernel's accelerator** (our own code; host models as for stage 2):
+   - 0048's `KebabNoAccelerator` gives way to `AGXAccelerator : IOAcceleratorES`.
+     - It publishes `MetalPluginName`/`MetalPluginClassName` only when a device-tree switch is on. Off, it is today's CPU renderer: the kill switch.
+     - It answers open type 0x4147 only and refuses type 1 cleanly.
+   - The user client's IOKit path, first used from userland here: `externalMethod`, write-combined `clientMemoryForType` maps, `clientClose`/`clientDied`.
+   - Recovery switched on for real clients. More than 4 client spaces (backboardd plus every Metal process).
+   - Imported IOSurfaces carry their last fence. The framebuffer's swap waits for it and makes the CPU's view of the surface coherent before its copy: the "swap before the GPU finished" problem, handled in our kernel.
+5. **First light in backboardd** (asked for):
+   - First the plug-in's self-test mode: it loads, opens our client, Turnip initialises and submits, but no device is published, so CA stays on the CPU.
+   - Then published: backboardd renders with Metal.
+   - Watched: the console's client, submission, fault and recovery counts; the screen on the camera.
+   - Expect houji's state at first. A crash loop is ended by the switch.
+6. **Toward usable:**
+   - the tint, garbled text and tearing (formats, the swap's wait, vblank);
+   - shader priming (houji primes 138 metallibs) and its time;
+   - MPS blurs on a non-Apple device;
+   - heat and the GPU's clock (stage 4's DCVS);
+   - which processes open the GPU and whether their profiles let them.
+
+**Decisions for the owner:**
+1. **The owner trust module:** only our own builds of the plug-in executable and Turnip, constraint category 0, after Apple's unchanged modules. This is option B's "narrow owner trust module".
+2. **The overlay:** our kernel bind-mounts a checked, read-only directory from Data over `/System/Library/Extensions`. The sealed volume stays unchanged.
+   - The alternative, a `MetalPluginName` with `../` in it (Metal doesn't sanitise it), needs no mount. But it depends on every client's sandbox reading a Data path, and on an Apple quirk. Not recommended.
+3. **Our code inside Apple's processes:** any Metal plug-in, by design, runs in backboardd and in every process that uses Metal. That is Apple's own loading mechanism, not injection, but it is owner-built code in Apple processes.
+4. **The downloads** in step 1, each asked for with its size. Xcode needs the owner's Apple ID.
+5. **Not in this plan; only if research forces it:**
+   - a sandbox exception for backboardd's GPU calls (if its stock profile admits no usable selector);
+   - QuartzCore text fixups (if the formats can't be avoided).
+
+   Both are over the line by default.
+
+**Size:** our part is roughly 2,000–3,000 lines (kernel accelerator and IOKit path, overlay, trust tooling, host models) plus build scripts. The userland itself is the community's.
+- The feasibility study's 1–2 months to a GPU-drawn interface still stands.
+- The unknowns that could stop it are the sandbox's method rules (step 0) and image faults that houji hasn't fixed without patching.
+
+**Licences:** Mesa is MIT. metal2vulkan is GPL-2.0-or-later or LGPL-3.0-or-later; AdrenoMetal keeps its upstream terms. These are built for this phone only and not distributed. The repo keeps our scripts and patches, not their binaries.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
