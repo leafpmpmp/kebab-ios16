@@ -2029,6 +2029,7 @@ Sources:
 5. **The user client.** Decoder and tunnel tested on the host; registered, but nothing matches it until stage 3. **Done (0059, run 84).**
 6. **The chain at boot without the console.** A kernel thread runs the stage 1 chain (ZAPAUTH still once), so the GPU is ready before backboardd starts. Needed before stage 3. **Done (0060, runs 85–87).**
 7. **Recovery by CP restart,** asked for separately.
+8. **Recovery in the driver.** A watchdog verdict or a fault power-cycles the GPU by itself (step 7's cycle); the guilty client is told and the others carry on. Owner: "Wire recovery in". **Done (0064, run 92).**
 
 **Size:** roughly 3,000–4,000 lines of our own, plus host models.
 
@@ -2457,6 +2458,52 @@ Sources:
   - RBBM's error interrupts are still masked.
   - The cycle runs once per boot; a second cycle in the same boot is untested.
 - **Next:** stage 2's steps are all done. Asked for separately: recovery wired into the driver (a watchdog verdict runs the cycle, clients are told and freed), or stage 3's first piece.
+
+**Step 8, design (2026-12-10; owner: "Wire recovery in"): 0064, recovery in the driver, and console GPURESET.**
+- **Where it runs:** in the user client's core (`KebabNativeA650Client.h`), with the recovery itself in a new `KebabNativeA650Reset.h` after `KebabNativeA650Cycle.h`. It is switched on only by GPURESET; GPUCLIENT keeps step 5's behaviour (any verdict ends the GPU).
+- **When:** the engine's thread stops at a verdict as before (the watchdog's hang, bank 1's fault, or any failed check) and wakes every waiter. The next core call that takes the verdict in (submit, wait, status, open, close, free, map) recovers under the core's lock, then carries on:
+  1. the engine's thread joined and the SPI off;
+  2. bank 1: GFSR must be 0. A fault in CB1's FSR is acknowledged by writing its own bits back (Linux's `arm_smmu_context_fault()`, 0061's rule: before anything else touches the GPU, since the gate refuses while a fault is pending), then FSR must read without fault bits. **A new SMMU store** (CB1 FSR, 0x9058), allow-listed for exactly that;
+  3. the RBBM mask 0, the latch cleared, the GIC polled until nothing is pending or active; bank 1's TTBR0 read;
+  4. 0062's power-off from where the CP stopped (no hang round), the CX side recorded and settled as GPUCYCLE does;
+  5. the fence page read with the SQE halted and GX off: every fence up to it completed and stands; it must lie between the engine's retired and submitted fences, and lost work must belong to an installed client;
+  6. 0063b's power-on, steps 1–13 (to the secure exit; no final run), with the installed client's table left in bank 1: its root entry 2 maps the ring, the SQE and the fence page as the kernel's table does, so the CP's own fetches and writes are the same;
+  7. `CP_APRIV_CNTL` must read 0x6e again and bank 1's TTBR0 must be unchanged; `CP_ME_INIT`'s fence must be the core's next one, so fences stay monotonic; then the engine restarts from the ring word the power-on left and sleeping waiters are woken.
+- **Who is blamed:** the core drains the CP before every table switch, so all work in flight belongs to the client whose table is installed.
+  - Its fences after the one the fence page shows are lost. Its GetStatus `faults` goes up by one (the ABI: "a change means this client's context was lost").
+  - Its context is lost: submissions and maps return `kIOReturnIOError`, and so do waits on its lost fences. Waits on fences that completed still succeed. It can still free its objects and close, and they are freed (they were kept for the boot after a loss in step 5).
+  - Other clients lose nothing: a submission blocked behind the hung work (its table switch drains the CP) waits through the recovery and then runs.
+- **Limits:** at most 4 recoveries per GPURESET run; each costs about 1.1 s (the 500 ms watchdog, 0.6 s off, 22 ms on). A recovery that fails ends the GPU for the boot as before (quarantined).
+- **Console GPURESET (123):** once per boot, after GPUFAST; it excludes GPUGXOFF, GPURECOVER, GPUSPACE, GPUFAULT, GPUHANG, GPUCLIENT and GPUCYCLE. Loopback clients on the console thread, as GPUCLIENT:
+  - B writes a word and waits (the baseline).
+  - A writes a word (A1, waited), then one batch: `CP_WAIT_REG_MEM` on its own word that never matches (A2) and a write behind it (A3).
+  - B submits B2, which needs a table switch, so it waits behind A2. The watchdog's verdict comes; **recovery 1**; B2 runs and B's wait succeeds.
+  - A: A1's wait succeeds, A2's and A3's fail; A's faults 1, B's 0; A's next submission is refused; A3's word was never written. A frees its objects and closes: its table and objects are freed.
+  - C (opened afterwards) copies from an address it has not mapped: bank 1's fault stops the CP. **Recovery 2**, with the FSR cleared. C's faults 1, B's 0.
+  - B then runs 1,000 submissions, each writing its own word, all waited and checked. B and C close; everything is freed and the kernel's table is back.
+  - At the end the engine stops and the interrupt closes; the GPU is left running, not quarantined.
+- **Record:** capture source 58: the engine and client records (KGF1, KGC1) as GPUCLIENT's, then KGZ1 (each recovery's verdict, bank 1's fault registers, the guilty client, the fences lost, the times) and the last recovery's power-off and power-on details (KGX1, KGY1).
+- **Host model:** GPUCLIENT's (a CP behind bank 1 with an ASID-tagged TLB) joined with GPUCYCLE's (the GMU, the RSC, GX power, HFI), so the real core, engine, power-off and power-on run together on real threads. Result: the script passes (recovery 1 lost A's 2 fences, recovery 2 acknowledged FSR TF and lost C's 1, B's 1,000 submissions all right, everything freed); a power-off that never collapses, a power-on whose OOB is never acknowledged, and an FSR that will not clear each end the GPU quarantined; a waiter asleep on a lost fence gets IOError and one on B's fence succeeds. Clean under ASan and UBSan and in 8 parallel runs; GPUCLIENT's own model still passes on the changed core.
+
+**Step 8 done (2026-12-10, run 92; owner: "Yes, run it"): 0064, GPURESET. A hung or faulting GPU is recovered inside the driver: the guilty client is told, the others carry on.**
+- **Build:** kernel 92 (no new warnings; 0059's `KUCZalloc` allocator-wrapper warning as before), `out/kebab-p92reset.img`, the payload's arguments, device tree and trust cache as run 91's (`build-records/payload-p92reset.json`). The boot's GPU chain passed its 21 steps; GPUMAP, GPUFENCE, GPUFAST as before; then GPURESET.
+- **Result: `result=0`, phase done, two recoveries, nothing refused, not quarantined; 1.28 s in all.** Capture source 58 (6,904 B), the console's lines and the record agree.
+  - **Recovery 1 (A's hang):** the watchdog's ETIMEDOUT at 508 ms; A's table installed (ASID 16). Fences submitted 20,013, retired 20,011; the fence page with GX off read 20,011, so A2 and A3 (20,012..20,013) were lost. FSR 0x400 (no fault), nothing written. Mask 0, `RBBM_INT_0_STATUS` 0. Stop 0.4 ms, power-off 101.7 ms (the 100 ms settle), power-on 18.0 ms, 120 ms in all. `CP_ME_INIT`'s fence 20,014, the secure exit's ring end 25, `CP_APRIV_CNTL` 0x6e, TTBR0 unchanged.
+  - **B through it:** B2 (fence 20,015), submitted behind A's hang, waited 626 ms (the watchdog and the recovery) and then ran: its word written, its wait Success, B's faults 0.
+  - **A told:** A1's wait Success and its word intact; A2's and A3's waits IOError; A's faults 1; a new submission and a new object IOError; A3's word never written, even after the CPU released A2's wait word. A freed its two objects and closed.
+  - **Recovery 2 (C's fault):** C opened in A's old slot and copied from 0x20000000, which it has not mapped. The watchdog's check found bank 1's fault (EFAULT, 627 ms after the submission, as in step 4). **The first FSR store:** FSR 0x402 (TF), written 0x2, read back 0x400 (the format bits only); GFSR 0; FAR 0x20000000. Fence 20,017 lost (C2), nothing landed. Stop 0.4 ms, power-off 101.7 ms, power-on 19.4 ms, 122 ms in all; the RSC's sleep and wake, the TCMs (no mismatch), the CM3 (14 polls), the five HFI messages, OOB GPU_SET and the secure exit as in run 91. C's faults 1, B's 0.
+  - **After:** B's 1,000 submissions in 22.5 ms, every word right, last fence 21,018; B and C closed. Spaces 3 opened and freed, objects 8 allocated and freed, none kept; the kernel's table back in bank 1. 1,046 calls, 52 logged, all as expected; 5 refused (A's and C's after their loss). The engine: 21,018 of 21,018 retired, no stray, 326 deliveries; the interrupt closed cleanly.
+  - The phone kept running, with no panic. The GPU is left running, not quarantined. Since then the console has sent only the capture.
+- **Facts learned:**
+  - CB1's FSR is cleared by writing its fault bits back (the first FSR store on this phone); bit 10 (0x400) is the register's format field and stays set.
+  - The power cycle repeats: two in one boot behave as run 91's single one. Without the hang round, the cycle takes about 120 ms, 100 of them the power-off's settle.
+  - The secure exit (`CP_SET_SECURE_MODE` 0) and `CP_ME_INIT` work with a client's table in bank 1.
+- **Still open:**
+  - Recovery is switched on only for GPURESET's run. GPUCLIENT and anything else keep step 5's behaviour (a verdict ends the GPU for the boot); stage 3's client would switch it on.
+  - A fault is found only by the watchdog's check (500 ms), not by an interrupt. RBBM's error interrupts are still masked.
+  - At most 4 recoveries per run; nothing limits a client that keeps hanging the GPU across runs.
+  - GPUCLIENT's host model has a timing check (`ring_waits` with a slow CP) that failed once under load, with and without 0064's core change; it passes on its own.
+- **Next:** stage 2's steps are all done. Asked for separately: stage 3's first piece.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
