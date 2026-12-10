@@ -2327,6 +2327,35 @@ Sources:
 - After GPUCLIENT the GPU is quarantined for this boot; the phone is on run 87 without it.
 - **Next:** step 7 (recovery by CP restart), asked for separately, or stage 3's first piece. Stage 2's other steps are done.
 
+**Step 7, first attempt (2026-12-10, run 88; owner: "Yes, start step 7", then "Yes, run it"): 0061, GPURECOVER. A CP restart without a power cycle is not enough: stopping the SQE does not bring a hung CP to idle.**
+- **What it adds:**
+  - Console `GPURECOVER` (120), once per boot, after GPUFAST and before GPUSPACE, GPUFAULT, GPUHANG and GPUCLIENT. It is refused while the boot chain runs.
+  - Three rounds on GPUFENCE's engine with GPUFAST's gate. Each runs 8 fences (the first behind a call that writes a proof word), then 0058's batch and 0058's verdict. The batch's call hangs (round 1), reads 0x20000000 (round 2) or writes there (round 3).
+  - Recovery uses no reset, power cycle or TrustZone call:
+    1. Stop the driver thread and close the interrupt.
+    2. After a fault, write bank 1's fault bits back to its FSR. Only TF or PF; no global fault, no stall. Then set the RBBM mask to 0 and clear the latch.
+    3. Write `CP_SQE_CNTL` 0 and wait until `RBBM_STATUS` is idle, 10 ms at most.
+    4. Fill the bad call and the whole ring with CP_NOPs, and write the ring registers again with GPUCP's values.
+    5. Set `CP_RB_WPTR` to the CP's read pointer. Put `CP_ME_INIT` (GPUCP's words) and a fence there, write `CP_SQE_CNTL` 1, and wait for the fence.
+  - After round 3, GPUFENCE's 10,000 fences run. Then round 1's wait word gets its value, and the abandoned wait must not come back.
+  - An allow-list checks each register write (register and value).
+  - A recovered GPU stays up. A failure after the GPU was touched quarantines the CP.
+  - Record: capture source 55 (four KGF1 engine records, then KGR1; 8,256 B), `tools/kebab-gpurecover-read.py`. The capture protocol's last source is 55.
+- **Host model:** 13 cases. They cover a phone-like run, a read pointer that runs ahead, a read pointer reset by the stop, a CP that runs on after a fault, a CP that replays, an SQE that only pauses, a CP that never goes idle, an ignored FSR write, a stalled fault, a wait that comes back, and refusals. All pass, also under ASan/UBSan and with 8 copies in parallel. The model found one ordering bug: the bad call was overwritten with CP_NOPs before the SQE stop. That now happens after the stop.
+- **Run 88** (kernel 88, `kebab-p88recover.img` 44bd8504…):
+  - The boot chain passed 21/21, Wi-Fi joined, and there was no panic. GPUMAP, GPUFENCE and GPUFAST gave the same results as in run 87.
+  - The first GPUFENCE never reached the phone, and the phone printed nothing for it. GPUBOOT answered right after, and the resent GPUFENCE ran normally. The console takes a command only when it arrives whole in one USB packet.
+  - **GPURECOVER: `result=60` (ETIMEDOUT), round 1, reason halt.**
+    - Round 1's 8 fences and its proof word were right. The watchdog found the hang after 500.8 ms. At the verdict the fence was 20,017 and the shadow 275 (the CP at the call), and region 4 was untouched.
+    - `RBBM_STATUS` was 0xc00015 at the verdict and 0x800005 after the thread stopped and the interrupt closed. Bits 2 and 23 (CP busy, GPU busy) stayed set. RPTR = WPTR = 307.
+    - `CP_SQE_CNTL` 0 was written and read back as 0, but `RBBM_STATUS` stayed 0x800005 for 10.1 ms (27 polls). So nothing more was written, and the CP was quarantined. Rounds 2 and 3 did not run.
+  - The phone kept running, with no panic.
+- **Facts learned:**
+  - `CP_SQE_CNTL` 0 does not bring a CP that is in `CP_WAIT_REG_MEM` to idle: CP busy stays set. A restart without a reset or power cycle would start the CP again with the old wait still in progress.
+  - Step 4 found that a faulted read also leaves the CP stopped at that point. So a restart without a power cycle does not cover a hang, and probably not a fault either.
+  - A console command can be lost on its way in. The phone ignores a command that does not arrive whole.
+- **Next:** asked for. The options are the plan's fallback (a full GX power cycle with the ZAP "resume" TrustZone call, as Linux's own recovery does) or a cheaper probe first.
+
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
 Sources: our device tree (`work/wifi-research/kebab-live.dts`), the fork's `docs/BLUETOOTH-*-20261031.md` and kernel tree, and the OnePlus 8 port's `docs/subsystems/power.md` and `bluetooth.md` (fetched read-only; its `HKBattery.cpp`, `instantnoodle_battery.c`, `hk_bt.c` aren't in our checkout).
