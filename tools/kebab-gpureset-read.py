@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Decode GPURESET's record, capture source 58 (kebab 0064: KGF1 + KGC1 as GPUCLIENT's, 2,600 B; KGZ1,
-976 B; then the last recovery's power-off, KGX1, 1,152 B, and power-on, KGY1, 2,176 B; 6,904 B in all).
+976 B; then the last recovery's power-off, KGX1, 1,152 B, and power-on, KGY1, 2,176 B; 6,904 B in all.
+kebab 0065, KGZ1 schema 2: 1,040 B, 6,968 B in all).
 
 Stage 2 step 8, recovery in the driver. The user client's core runs with recovery on: the call that
 takes a watchdog's or a fault's verdict in power-cycles the GPU (0062's power-off, 0063b's power-on to
@@ -9,6 +10,13 @@ lost fences and later calls refused); the others carry on. The script: A hangs (
 word only the CPU writes) with A3 behind it; B submits through recovery 1; A is told and closes; C opens
 in A's slot and faults (CP_MEM_TO_MEM from an address it has not mapped): recovery 2 acknowledges CB1's
 FSR; B submits 1,000 times; everyone closes.
+
+Schema 2 (kebab 0065, the code review's fixes) adds, after B's rounds: an allocation past B's lowered pin
+limit, which must be refused; and B3, a job longer than the watchdog's time that keeps moving (four
+CP_WAIT_REG_MEMs the CPU releases 200 ms apart), which copies a word the CPU wrote into an import without
+cleaning it and writes a word into the import that the CPU had read into its cache. It must retire with
+no recovery and both words right. Then the run's counts: the watchdog's CP moves, late deliveries, the
+core's own verdicts, import flushes, pin refusals.
 
 The core's counters and call log are printed as kebab-gpuclient-read.py prints GPUCLIENT's; the last
 power-off and power-on by kebab-gpucycle-read.py (from a temporary record whose GPUCYCLE-only parts,
@@ -22,11 +30,13 @@ import struct
 import sys
 import tempfile
 
-RUN_BYTES, KGC_BYTES, KGZ_BYTES, KGX_BYTES, KGY_BYTES = 1344, 1256, 976, 1152, 2176
+RUN_BYTES, KGC_BYTES, KGX_BYTES, KGY_BYTES = 1344, 1256, 1152, 2176
+KGZ_BYTES = {1: 976, 2: 1040}           # by schema
 KGR_BYTES = 2880
-TOTAL = RUN_BYTES + KGC_BYTES + KGZ_BYTES + KGX_BYTES + KGY_BYTES
-PHASES = ['empty', 'checked', 'running', 'baseline', 'recovery 1', 'A told', 'A closed', 'recovery 2', 'rounds',
-          'closed', 'stopped', 'done']
+PHASES = {1: ['empty', 'checked', 'running', 'baseline', 'recovery 1', 'A told', 'A closed', 'recovery 2',
+              'rounds', 'closed', 'stopped', 'done'],
+          2: ['empty', 'checked', 'running', 'baseline', 'recovery 1', 'A told', 'A closed', 'recovery 2',
+              'rounds', 'B3', 'closed', 'stopped', 'done']}
 REASONS = ['none', 'state', 'access', 'table', 'leaves', 'step', 'words', 'core', 'recoveries', 'stop', 'close',
            'record', 'register']
 EVENT_REASONS = ['none', 'limit', 'stop', 'FSR acknowledge', 'mask', 'state before the power-off', 'power-off',
@@ -36,11 +46,11 @@ GXOFF_REASONS = ['none', 'state', 'map', 'round', 'SQE halt', 'keepalive', 'GMU 
 CYCLE_REASONS = ['none', 'state', 'map', 'down', 'off', 'queues', 'TCM', 'GMU interrupt', 'owner', 'RSC', 'table',
                  'FW init', 'HFI init', 'HFI', 'OOB', 'GX up', 'clamp', 'CP state', 'hw', 'SQE image', 'program',
                  'SQE', 'init', 'secure', 'final', 'dead', 'gate', 'RSC sleep']
-BY = ['none', 'watchdog', 'service']
+BY = ['none', 'watchdog', 'service', 'core']     # core: kebab 0065, a core step's own GPU error
 ERRNO = {0: '0', 2: 'ENOENT', 5: 'EIO', 11: '11 (power)', 12: 'ENOMEM', 13: '13 (foreign)', 14: 'EFAULT',
          16: 'EBUSY', 22: 'EINVAL', 37: 'EALREADY', 45: 'ENOTSUP', 60: 'ETIMEDOUT', 95: '95 (refused)'}
 IORETURN = {0: 'Success', 0xe00002bc: 'Error', 0xe00002ca: 'IOError', 0xe00002d6: 'Timeout',
-            0xe00002d8: 'NotReady', 0xe00002c2: 'BadArgument'}
+            0xe00002d8: 'NotReady', 0xe00002c2: 'BadArgument', 0xe00002bd: 'NoMemory'}
 MARK = 0xa65c0000
 U32 = ('magic schema bytes result phase reason failed_step touched quarantined resets refused calls '
        'a1_wait a2_wait a3_wait a_faults a_late_submit a_late_alloc a1_word a3_word a3_after_release b1_word '
@@ -48,6 +58,9 @@ U32 = ('magic schema bytes result phase reason failed_step touched quarantined r
        'rounds_bad rounds_first_bad rounds_value spaces_freed bos_freed bos_kept installed_end rounds_waits').split()
 FENCES = 'a1 a2 a3 b1 b2 c1 c2 rounds'.split()
 TIMES = 'b2_us c2_us rounds_us elapsed_us'.split()
+LONG32 = ('long_wait long_copy long_dst long_dst_seen long_resets long_moves pin_alloc pin_refused cp_moves '
+          'late_deliveries core_verdicts import_flushes').split()
+LONG_WAITS, LONG_GAP_MS = 4, 200
 EVENT32 = ('verdict by guilty done reason error lost thread_error submitted retired fence shadow init_sequence '
            'zap_end apriv mask_error gfsr fsr_before fsr_written fsr_after down_reason down_error up_reason '
            'up_error').split()
@@ -147,23 +160,29 @@ def core(b):
 
 def main():
     b = open(sys.argv[1], 'rb').read()
-    if len(b) != TOTAL:
-        raise SystemExit(f'expected {TOTAL} bytes, got {len(b)}')
     z0 = RUN_BYTES + KGC_BYTES
-    x0, y0 = z0 + KGZ_BYTES, z0 + KGZ_BYTES + KGX_BYTES
+    if len(b) < z0 + 12:
+        raise SystemExit(f'too short: {len(b)} bytes')
+    schema = struct.unpack_from('<I', b, z0 + 4)[0]
+    if schema not in KGZ_BYTES:
+        raise SystemExit(f'KGZ1 schema {schema}: this reader knows schemas 1 and 2')
+    kgz = KGZ_BYTES[schema]
+    total = RUN_BYTES + KGC_BYTES + kgz + KGX_BYTES + KGY_BYTES
+    if len(b) != total:
+        raise SystemExit(f'expected {total} bytes for KGZ1 schema {schema}, got {len(b)}')
+    x0, y0 = z0 + kgz, z0 + kgz + KGX_BYTES
     for off, magic, size, tag in ((0, 0x3146474b, RUN_BYTES, 'KGF1'), (RUN_BYTES, 0x3143474b, KGC_BYTES, 'KGC1'),
-                                  (z0, 0x315a474b, KGZ_BYTES, 'KGZ1'), (x0, 0x3158474b, KGX_BYTES, 'KGX1'),
+                                  (z0, 0x315a474b, kgz, 'KGZ1'), (x0, 0x3158474b, KGX_BYTES, 'KGX1'),
                                   (y0, 0x3159474b, KGY_BYTES, 'KGY1')):
-        m, schema, n = struct.unpack_from('<3I', b, off)
+        m, s, n = struct.unpack_from('<3I', b, off)
         if m != magic or n != size:
-            raise SystemExit(f'not a {tag} record at {off}: magic={m:#x} schema={schema} bytes={n}')
+            raise SystemExit(f'not a {tag} record at {off}: magic={m:#x} schema={s} bytes={n}')
     z = dict(zip(U32, struct.unpack_from(f'<{len(U32)}I', b, z0)))
     f = dict(zip(FENCES, struct.unpack_from('<8Q', b, z0 + 176)))
     t = dict(zip(TIMES, struct.unpack_from('<4Q', b, z0 + 240)))
-    if z['schema'] != 1:
-        raise SystemExit(f'KGZ1 schema {z["schema"]}: this reader knows schema 1')
 
-    print(f'GPURESET: result={err(z["result"])} phase={name(PHASES, z["phase"])} reason={name(REASONS, z["reason"])} '
+    print(f'GPURESET (KGZ1 schema {schema}): result={err(z["result"])} phase={name(PHASES[schema], z["phase"])} '
+          f'reason={name(REASONS, z["reason"])} '
           f'failed_step={z["failed_step"]} touched={z["touched"]} quarantined={z["quarantined"]} '
           f'recoveries={z["resets"]} refused={z["refused"]} elapsed_ms={t["elapsed_us"] / 1000:.1f}')
     for n in range(min(z['resets'], 4)):
@@ -206,6 +225,20 @@ def main():
     print(f'  C1 fence {f["c1"]}: {word(z["c1_word"], mark(1, 1))}; C2 fence {f["c2"]} (CP_MEM_TO_MEM from '
           f'{UNMAPPED:#x}): wait {ior(z["c2_wait"])} after {t["c2_us"] / 1000:.1f} ms; faults {z["c_faults"]}; landing '
           f'{word(z["c2_land"], 0)}, the write after it {word(z["c2_after"], 0)}')
+    if schema >= 2:
+        g = dict(zip(LONG32, struct.unpack_from(f'<{len(LONG32)}I', b, z0 + 976)))
+        fence_long, long_us = struct.unpack_from('<2Q', b, z0 + 976 + 4 * len(LONG32))
+        print('B\'s pin limit and B3 (kebab 0065):')
+        print(f'  an allocation past the lowered limit: {ior(g["pin_alloc"])}{"" if g["pin_alloc"] == 0xe00002bd else " (expected NoMemory)"}; '
+              f'pin refusals in the run {g["pin_refused"]}')
+        print(f'  B3 fence {fence_long}: {LONG_WAITS} waits the CPU released {LONG_GAP_MS} ms apart; wait '
+              f'{ior(g["long_wait"])} after {long_us / 1000:.1f} ms; recoveries during it {g["long_resets"]}, '
+              f'the watchdog saw the CP move {g["long_moves"]} times')
+        print(f'  the import\'s word as the GPU read it {word(g["long_copy"], mark(3, 6))}; the GPU\'s word in the '
+              f'import as the CPU read it after the wait {word(g["long_dst"], mark(3, 7))}, while B3 ran '
+              f'{word(g["long_dst_seen"], 0)}')
+        print(f'  the run\'s counts: CP moves {g["cp_moves"]}, late deliveries {g["late_deliveries"]}, core verdicts '
+              f'{g["core_verdicts"]}, import flushes {g["import_flushes"]}')
     print(f'end: spaces freed {z["spaces_freed"]}, objects freed {z["bos_freed"]} kept {z["bos_kept"]}, installed '
           f'{SLOT.get(z["installed_end"], z["installed_end"])}; calls {z["calls"]}')
 

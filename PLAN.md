@@ -2627,6 +2627,26 @@ Sources:
 
 **Licences:** Mesa is MIT. metal2vulkan is GPL-2.0-or-later or LGPL-3.0-or-later; AdrenoMetal keeps its upstream terms. These are built for this phone only and not distributed. The repo keeps our scripts and patches, not their binaries.
 
+**Code review of the driver (2026-12-10; owner: "Let's take a break and do a full code review", then "Yes, fix them"): 0065, kernel 93 built, not yet run on the phone.**
+
+The review covered 0049–0064 (the kernel's GPU driver as it stands after stage 2). It found 5 bugs to fix before stage 3 lets real clients in, and 3 smaller points.
+- **Fixed in 0065** (`tools/patch-kebab-gpu-review.py`, `local-changes/0065-kebab-gpu-review.patch`):
+  1. **Imports had no CPU cache maintenance.** The caller maps an import (an IOSurface, any caller memory) cacheable; the GPU's map is not. The core now cleans and invalidates an import's pages before every submission of its space, and those mapped writable again when a wait of the space returns and when the import is freed.
+  2. **The watchdog called any long job a hang.** It now reads the CP's position as Linux's `a6xx_progress()` does (CP_IB1/IB2 base and remaining size, the ROQ's counts, CP_RB_RPTR) at half the time and at the end. A move stretches the window by half the time, at most three times per retirement (Linux's `DRM_MSM_HANGCHECK_PROGRESS_RETRIES`). A job that stands still is still a hang at 500 ms. These are register reads only.
+  3. **A missed interrupt was a verdict** (and, with recovery on, a power cycle that blamed the installed client). Where the core asks for it (GPURESET, and stage 3's client later), a fence found on the fence page at two idle ticks running is served as a delivery and counted. GPUFENCE, GPUFAST and GPUCLIENT keep the strict rule.
+  4. **With recovery on, a failure that was not an engine verdict still lost the GPU.** A drain now waits as long as fences keep retiring and gives up only after 2 s without one. Any GPU error of a core step (the drain, the CP not idle for a switch, TTBR0, a TLB sync, a gate) becomes the verdict (`by` CORE, 3) and is recovered from. A switch that failed part-way leaves `kvg_space_ttbr0` and the installed space as bank 1 reads them, and the next submission switches again (this also settles the review's point about `kvg_space_ttbr0` being set before the switch was checked).
+  5. **A client could pin all memory.** A space may now pin a quarter of `max_mem`, all spaces together half; past that, kIOReturnNoMemory.
+- **Not changed (the smaller points):** at most 4 recoveries per run and nothing across runs (stage 3's client policy decides that); fences compared as 32-bit values (wraps after 4 billion submissions).
+- **GPURESET grows (KGZ1 schema 2, 6,968 B; `tools/kebab-gpureset-read.py` reads schemas 1 and 2):** after B's 1,000 rounds, B's pin limit is lowered and a 32 KiB allocation must be refused; then B3, a job longer than the watchdog's time that keeps moving: four `CP_WAIT_REG_MEM`s, each behind 2,046 words of `CP_NOP`, that the CPU releases 200 ms apart. B3 first copies a word the CPU wrote into an import without cleaning it, and last writes a word into the import that the CPU had read into its cache while B3 ran. It must retire with no recovery, the CP's moves counted and both words right. The console adds a `long` line with B3 and the run's counts. The new GPU accesses beyond 0064's are the CP register reads above.
+- **Host models:**
+  - GPURESET's model, with a CPU cache model for imports and the CP's position registers: as on the phone; the ROQ's count jittering while A2 stands (the verdict comes later, still by the watchdog); B1's interrupt dropped (one late delivery, the run passes); the core never flushing (B3's words wrong, step 11 fails); a TLB sync stuck near the end (the core's own verdict, recovery 3, everything freed); the pin limits; the drain's 2 s rule. All pass on their own; 9 of 10 runs in parallel under load passed (the one failure is under "Still open").
+  - GPUCLIENT's model against the fixed headers: all passed, 4 times in parallel.
+- **Build:** kernel 93 (no errors; no new warnings in the changed code), `out/kebab-p93review.img`; the payload's arguments, device tree and trust cache as run 92's (`build-records/payload-p93review.json`).
+- **Still open:**
+  - GPURESET's "waiter" check (a helper thread racing the run) failed once in 10 parallel runs under load; it passed in the other 9 and on its own. It waits on a model counter, not on the driver.
+  - Both models' sanitizer builds report leaks, the same before and after 0065: objects the core keeps on purpose once the GPU is lost.
+- **Next:** run 93, GPURESET on the phone (asked for).
+
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
 Sources: our device tree (`work/wifi-research/kebab-live.dts`), the fork's `docs/BLUETOOTH-*-20261031.md` and kernel tree, and the OnePlus 8 port's `docs/subsystems/power.md` and `bluetooth.md` (fetched read-only; its `HKBattery.cpp`, `instantnoodle_battery.c`, `hk_bt.c` aren't in our checkout).
