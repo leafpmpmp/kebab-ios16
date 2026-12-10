@@ -2356,6 +2356,43 @@ Sources:
   - A console command can be lost on its way in. The phone ignores a command that does not arrive whole.
 - **Next:** asked for. The options are the plan's fallback (a full GX power cycle with the ZAP "resume" TrustZone call, as Linux's own recovery does) or a cheaper probe first.
 
+**Step 7, second attempt, first half (2026-12-10, run 89; owner: "Full power cycle", then "Yes, run it"): 0062, GPUGXOFF. GX is switched off on a hung GPU as Linux does it, and it works.**
+- **Why in two halves:** the power-off comes first. The power-on half (0063: GMU cold boot, HFI, CP init, and the secure exit with `CP_SET_SECURE_MODE` 0) is designed from the state run 89 recorded.
+- **What it adds:**
+  - Console `GPUGXOFF` (121), once per boot, after GPUFAST and before GPURECOVER, GPUSPACE, GPUFAULT, GPUHANG and GPUCLIENT. It is refused while the boot chain runs, and after GPURECOVER.
+  - It hangs the CP with 0061's round 1 (8 fences, then a call stuck in `CP_WAIT_REG_MEM`, found by the 500 ms watchdog; the thread stopped, the interrupt closed).
+  - Then the power-off Linux runs for a hung A650 (`a6xx_recover()`, `a6xx_gmu_force_off()`, the GX GDSC's disable):
+    1. `CP_SQE_CNTL` 3.
+    2. The GMU's keepalive cleared if set, and the GMU interrupt masked through its owner (SPI 336/337 off, its bits masked at the GMU).
+    3. The RSCC's four TCS awaited idle (10, 10, 10, 1 ms; waited, never refused).
+    4. The AHB fence opened (`AHB_FENCE_STATUS_CLR` 7, `AO_AHB_FENCE_CTRL` 0), then `CM3_SYSRESET` 1.
+    5. `RBBM_GBIF_HALT` 1, `GBIF_HALT` 1 then 2, each acknowledged, then `GBIF_HALT` 0.
+    6. `RBBM_SW_RESET_CMD` 1, held 100 us.
+    7. From the CPU (GPU CC, newly mapped): GX_GDSCR SW_COLLAPSE, CFG_GDSCR "power-down complete" within 1.5 ms, then the GX clamp (`GX_DOMAIN_MISC` bit 0).
+  - CX stays on. Unlike Linux, a missing acknowledge or a GDSC that does not collapse stops it.
+  - Every GX access is gated on GX_GDSCR and SPTPRAC; every store is on an allow-list. The RSCC is mapped read-only.
+  - Nothing powers GX up again in that boot: once the GPU was touched it is quarantined, ECANCELED when all went to plan.
+  - Record: capture source 56 (the hang round's KGF1, KGR1 with round 1, then KGX1; 5,376 B), `tools/kebab-gpugxoff-read.py`. The capture protocol's last source is 56.
+- **Host model:** 17 cases: a phone-like run (the exact store sequence), keepalive set, TCS never idle, each of the three GBIF acknowledges never coming, a GDSC that never collapses, the interrupt owner refusing, the GX clock reading off after the CM3 reset, a clamp already set, a GMU watchdog bite, and five refusals before any store. No case touches GX after its collapse was asked. All pass, also under ASan/UBSan and with 8 copies in parallel.
+- **Run 89** (kernel 89, `kebab-p89gxoff.img` c910234e…):
+  - The boot chain passed 21/21, Wi-Fi joined, and there was no panic. GPUMAP, GPUFENCE and GPUFAST gave the same results as in run 88.
+  - **GPUGXOFF: `result=0`, phase done, 615 ms** (the hang round 514 ms of it).
+    - The hang was run 88's: the watchdog's verdict after 508.3 ms, fence 20,017, shadow 275, `RBBM_STATUS` 0x800005 after the stop.
+    - `CP_SQE_CNTL` read back 3. The keepalive was already 0. The interrupt owner's mask answered 0. The TCS were idle at the first poll. The AHB fence control was 0. `CM3_SYSRESET` read back 1.
+    - The GBIF acknowledges came at the first poll (see below). The reset was held 244 us.
+    - GX_GDSCR 0xf8222800 was written 0xf8222801; "power-down complete" came after 2 polls, 28 us. The clamp read back set.
+    - After: GX_GDSCR 0x222801 (power-on bit clear), CFG 0x88400, `GX_DOMAIN_MISC` 0x3c0001, SPTPRAC 0xc0 (GX headswitch and clock off). CX_GDSCR stayed 0xf8222800. The same 100 ms later. No AO interrupt.
+    - `CX_BUSY` went from 0x70800004 (hung) to 0x30000000.
+  - The phone kept running, with no panic. Since then the console has sent only the capture.
+- **Facts learned:**
+  - The CPU can collapse GX's GDSC with the GMU's CM3 held in reset; it takes about 28 us.
+  - `RBBM_SW_RESET_CMD` is not readable: it reads 0xdeafbead before and after the write. 0062's check that its bit 0 reads back set passed only because 0xdeafbead has bit 0 set. Linux reads it only to order the write; 0063 drops the check.
+  - `GBIF_HALT_ACK` already read 0x1 on the hung GPU before any halt request, and 0x3 once the CM3 was held. So its acknowledges came at the first poll and do not show the halts were processed (Linux's polls have the same limit). `RBBM_GBIF_HALT_ACK` did go from 0 to 1 after its request.
+  - The RBBM software reset clears the CP: `CP_SQE_CNTL`, `CP_RB_RPTR` and `CP_RB_WPTR` read 0 and `RBBM_STATUS` 0x1 (idle) while it is held.
+  - `RPMH_POWER_STATE` and the RSCC control acknowledge read 0 throughout.
+  - The kernel log cuts a printf line at about 300 characters: GPUGXOFF's hang line lost its end and ran into the next line. The capture has it all. Keep lines shorter.
+- **Next:** 0063, the power-on half, asked for separately.
+
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
 Sources: our device tree (`work/wifi-research/kebab-live.dts`), the fork's `docs/BLUETOOTH-*-20261031.md` and kernel tree, and the OnePlus 8 port's `docs/subsystems/power.md` and `bluetooth.md` (fetched read-only; its `HKBattery.cpp`, `instantnoodle_battery.c`, `hk_bt.c` aren't in our checkout).
