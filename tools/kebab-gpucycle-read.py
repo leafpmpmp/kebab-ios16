@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Decode GPUCYCLE's record, capture source 57 (kebab 0063: 0062's power-off record, KGF1 + KGR1 + KGX1,
-5,376 B; then GPUFENCE's KGF1 for the run after the power-on, 1,344 B; then KGY1 schema 1, 2,176 B;
-8,896 B in all).
+5,376 B; then GPUFENCE's KGF1 for the run after the power-on, 1,344 B; then KGY1, 2,176 B; 8,896 B in
+all). KGY1 schema 1 is run 90's; schema 2 (0063b, run 91 on) adds the RSC's sleep at the end of the
+power-off (Linux's a6xx_rpmh_stop()) in words that were unused in schema 1.
 
 Stage 2 step 7, second attempt, second half: a full GPU power cycle. 0062's power-off runs again on a
 hung CP (GX off, clamped, the CM3 held); then the GMU cold boot (TCM reload and check, the GMU
@@ -25,7 +26,7 @@ PHASES = ['empty', 'checked', 'down', 'off', 'TCM', 'GMU interrupt', 'RSC', 'FW'
           'hw table', 'SQE', 'CP_ME_INIT', 'secure exit', 'final', 'dead wait', 'done']
 REASONS = ['none', 'state', 'map', 'down', 'off', 'queues', 'TCM', 'GMU interrupt', 'owner', 'RSC', 'table',
            'FW init', 'HFI init', 'HFI', 'OOB', 'GX up', 'clamp', 'CP state', 'hw', 'SQE image', 'program', 'SQE',
-           'init', 'secure', 'final', 'dead', 'gate']
+           'init', 'secure', 'final', 'dead', 'gate', 'RSC sleep']
 ERRNO = {0: '0', 5: 'EIO', 11: '11 (power)', 12: 'ENOMEM', 13: '13 (foreign)', 14: 'EFAULT', 16: 'EBUSY',
          22: 'EINVAL', 45: 'ENOTSUP', 60: 'ETIMEDOUT', 89: 'ECANCELED', 95: '95 (refused)', 110: 'ETIMEDOUT'}
 U32 = ('magic schema bytes result phase reason error touched quarantined gx_refused gx_reads gx_writes '
@@ -40,7 +41,7 @@ RING = ('rb_cntl sqe_base rptr_programmed rptr_again wptr_programmed sqe_started
         'init_polls zap_at zap_end zap_value zap_slot_before zap_slot zap_polls final_error').split()
 TAIL = 'dead_polls dead_after dead_wait_word stray end_fence end_wptr reserved'.split()
 U64 = ('epoch elapsed_us down_us off_us tcm_us rscc_us fw_init_us hfi_init_us oob_us hw_us init_us zap_us '
-       'up_us final_us gic_delivered reserved64').split()
+       'up_us final_us gic_delivered sleep_us').split()
 MESSAGE = ('header size response_header response_request response_error response_word3 cmd_before cmd_after '
            'response_before response_after polls acked').split()
 MESSAGE_NAMES = ['version', 'PERF table', 'BW table', 'CORE_FW_START', 'DCVS table']
@@ -48,6 +49,7 @@ RAW = ('RBBM_STATUS RBBM_STATUS3 RBBM_INT_0_STATUS RBBM_INT_0_MASK CP_SQE_CNTL C
        'CP_INTERRUPT_STATUS CP_PROTECT_STATUS SQE_INSTR_BASE_LO SQE_INSTR_BASE_HI CP_APRIV_CNTL CP_RB_CNTL '
        'RB_BASE_LO RB_BASE_HI RB_RPTR_ADDR_LO RB_RPTR_ADDR_HI GBIF_HALT RBBM_GBIF_HALT TSB_CNTL '
        'TSB_TRUSTED_SIZE').split()
+SLEEP = 'status_before req_before status_asleep polls ack req_after status_after status_awake'.split()
 CX_FIELDS = ('gx_gdscr gx_cfg gx_misc cx_gdscr cx_hw_ctrl sptprac rpmh_state cm3_reset keepalive hfi_status '
              'g2h_info g2h_mask ao_status ao_mask cx_busy cx_busy2 fence_ctrl fence_range1 fence_status '
              'rscc_req rscc_ack rsc_status0 seq_busy valid tcs0 tcs1 tcs2 tcs3 error reads').split()
@@ -96,10 +98,10 @@ def main():
         raise SystemExit(f'expected {DOWN_BYTES + FENCE_BYTES + KGY_BYTES} bytes, got {len(b)}')
     y0 = DOWN_BYTES + FENCE_BYTES
     d = dict(zip(U32, struct.unpack_from(f'<{len(U32)}I', b, y0)))
-    if d['magic'] != 0x3159474b or d['schema'] != 1 or d['bytes'] != KGY_BYTES:
-        raise SystemExit(f'not a KGY1 schema 1 record: magic={d["magic"]:#x} schema={d["schema"]} bytes={d["bytes"]}')
+    if d['magic'] != 0x3159474b or d['schema'] not in (1, 2) or d['bytes'] != KGY_BYTES:
+        raise SystemExit(f'not a KGY1 schema 1 or 2 record: magic={d["magic"]:#x} schema={d["schema"]} bytes={d["bytes"]}')
     raw_before = struct.unpack_from('<22I', b, y0 + 4 * 68)
-    raw_after = struct.unpack_from('<22I', b, y0 + 4 * 90)
+    sleep = dict(zip(SLEEP, struct.unpack_from('<8I', b, y0 + 4 * 90)))
     d.update(zip(RING, struct.unpack_from(f'<{len(RING)}I', b, y0 + 4 * 112)))
     init = struct.unpack_from('<16I', b, y0 + 4 * 128)
     zap = struct.unpack_from('<9I', b, y0 + 4 * 144)
@@ -122,12 +124,17 @@ def main():
     print(f'  1. HFI queues before: read {d["q_read0"]},{d["q_read1"]},{d["q_read2"]} write {d["q_write0"]},'
           f'{d["q_write1"]},{d["q_write2"]}; debug read index written {d["debug_read_written"]}; table checked '
           f'{d["table_checked"]}')
+    if d['schema'] >= 2:
+        print(f'     RSC sleep: RSC_STATUS0 {sleep["status_before"]:#x}, REQ {sleep["req_before"]:#x} before; REQ 1, '
+              f'RSC_STATUS0 {sleep["status_asleep"]:#x} after {sleep["polls"]} polls, ACK {sleep["ack"]:#x}; REQ 0, '
+              f'read back {sleep["req_after"]:#x}, RSC_STATUS0 {sleep["status_after"]:#x}; {t["sleep_us"]} us')
     print(f'  2. TCM: {d["tcm_written"]} words written, {d["tcm_checked"]} checked, {d["tcm_mismatches"]} mismatches'
           + (f' (first at word {d["tcm_first_bad"]}, read {d["tcm_bad_value"]:#x})' if d['tcm_mismatches'] else '')
           + f'; crc {d["tcm_crc"]:#x}; GENERAL_7 {d["general7_before"]:#x} -> {d["general7_after"]:#x}')
     print(f'  3. GMU interrupt re-arm: {err(d["irq_result"])}; owner check {err(d["owner_error"])}')
     print(f'  4. RSC: ack {d["rscc_ack_before"]:#x} -> {d["rscc_ack"]:#x} after {d["rscc_polls"]} polls; SEQ_BUSY '
-          f'{d["seq_busy"]:#x} after {d["seq_polls"]} polls; request after {d["rscc_req_after"]:#x}')
+          f'{d["seq_busy"]:#x} after {d["seq_polls"]} polls; request after {d["rscc_req_after"]:#x}'
+          + (f'; RSC_STATUS0 after {sleep["status_awake"]:#x}' if d['schema'] >= 2 else ''))
     print(f'  5. init table, FW_INIT zeroed {d["fw_init_zero"]}; PWR_CFG {d["pwr_cfg_before"]:#x} -> '
           f'{d["pwr_cfg_after"]:#x}; CM3 after {d["cm3_after"]:#x}; CM3_FW_INIT_RESULT {d["fw_init_result"]:#x} after '
           f'{d["fw_init_polls"]} polls')
@@ -149,8 +156,6 @@ def main():
     print(f'  9. CP state: GBIF_HALT {d["gbif_before"]:#x}, RBBM_GBIF_HALT {d["rbbm_gbif_before"]:#x}, cleared '
           f'{d["gbif_cleared"]:#x}; SQE image matches {d["sqe_image_ok"]}')
     print('     ' + ' '.join(f'{n}={v:#x}' for n, v in zip(RAW, raw_before)))
-    if any(raw_after):
-        print('     after: ' + ' '.join(f'{n}={v:#x}' for n, v in zip(RAW, raw_after)))
     print(f' 10. hw table: {d["hw_writes"]} of 143 stores; SP clock {d["spt_before"]:#x} -> {d["spt_after"]:#x}; '
           f'RBBM_CLOCK_CNTL {d["clock_cntl_after"]:#x}')
     print(f' 11. ring: RB_CNTL {d["rb_cntl"]:#x}, SQE base {d["sqe_base"]:#x}, RPTR {d["rptr_programmed"]} again '

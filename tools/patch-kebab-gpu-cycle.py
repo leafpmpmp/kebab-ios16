@@ -41,6 +41,9 @@ NEW_FILES = {
  * a6xx_hw_init()):
  *   - the GMU's TCMs loaded and checked again (stage 1's 8,192 words), the GMU interrupt re-armed by
  *     its owner (as stage 1 armed it, with the CM3 held);
+ *   - the RSC put to sleep at the end of the power-off, as Linux's a6xx_rpmh_stop() (RSCC_CONTROL_REQ 1,
+ *     RSC_STATUS0 bit 16, REQ 0): Linux's hung path skips it but then drops the GMU's CX domain, which
+ *     resets the RSC; ours keeps CX on (run 90: without it the wake was never acknowledged);
  *   - the RSC woken (RSCC_CONTROL_REQ 2, its acknowledge, SEQ_BUSY 0, REQ 0), stage 1's init table,
  *     the CM3 released, CM3_FW_INIT_RESULT 0x100, HFI_CTRL_INIT 1 and its status;
  *   - stage 1's five HFI messages (FW_VERSION, PERF_TABLE, BW_TABLE, CORE_FW_START, GX_BW_PERF_VOTE),
@@ -68,7 +71,7 @@ NEW_FILES = {
 #include <kern/kebab_gpu_gxoff.h>
 
 #define KEBAB_GPU_CYCLE_MAGIC     0x3159474bu   /* "KGY1" */
-#define KEBAB_GPU_CYCLE_SCHEMA    1u
+#define KEBAB_GPU_CYCLE_SCHEMA    2u            /* 2: the RSC's sleep (kebab 0063b, run 91) */
 #define KEBAB_GPU_CYCLE_TCM_US    500000u       /* the TCM load and its check (stage 1's) */
 #define KEBAB_GPU_CYCLE_GMU_US    10000u        /* each GMU wait: RSC, FW init, HFI init (stage 1's, Linux's) */
 #define KEBAB_GPU_CYCLE_HFI_US    5000u         /* each HFI acknowledge (stage 1's) */
@@ -85,7 +88,7 @@ NEW_FILES = {
 enum {
 	KGY_EMPTY = 0, KGY_CHECKED = 1,     /* the CP as GPUFAST left it, GX on, the CM3 running */
 	KGY_DOWN = 2,                       /* 0062's power-off done: GX off, clamped, the CM3 held */
-	KGY_OFF = 3,                        /* the state after it checked: GX off, nothing pending, the queues */
+	KGY_OFF = 3,                        /* the state after it checked (GX off, nothing pending, the queues), the RSC asleep */
 	KGY_TCM = 4,                        /* the TCMs loaded and checked */
 	KGY_IRQ = 5,                        /* the GMU interrupt re-armed by its owner */
 	KGY_RSC = 6,                        /* the RSC woken */
@@ -107,7 +110,7 @@ enum {
 	KGYR_TCM = 6, KGYR_IRQ = 7, KGYR_OWNER = 8, KGYR_RSC = 9, KGYR_TABLE = 10, KGYR_FW_INIT = 11,
 	KGYR_HFI_INIT = 12, KGYR_HFI = 13, KGYR_OOB = 14, KGYR_GX_UP = 15, KGYR_CLAMP = 16, KGYR_CP_STATE = 17,
 	KGYR_HW = 18, KGYR_SQE_IMAGE = 19, KGYR_PROGRAM = 20, KGYR_SQE = 21, KGYR_INIT = 22, KGYR_SECURE = 23,
-	KGYR_FINAL = 24, KGYR_DEAD = 25, KGYR_GATE = 26
+	KGYR_FINAL = 24, KGYR_DEAD = 25, KGYR_GATE = 26, KGYR_RSC_SLEEP = 27
 };
 /* the CX side snapshots */
 enum { KGY_CX_OFF = 0, KGY_CX_FW = 1, KGY_CX_HFI = 2, KGY_CX_UP = 3, KGY_CX_CP = 4, KGY_CX_END = 5 };
@@ -145,7 +148,12 @@ struct kebab_gpu_cycle_detail {
 	/* GPUCP's register table */
 	uint32_t gbif_before, rbbm_gbif_before, gbif_cleared, hw_writes;
 	uint32_t spt_before, spt_after, clock_cntl_after, sqe_image_ok;
-	uint32_t raw_before[22], raw_after[22];
+	uint32_t raw_before[22];
+	/* the RSC put to sleep at the end of the power-off (schema 2; 1 had 22 unused words here), and
+	 * RSC_STATUS0 after its wake */
+	uint32_t rsc_status_before, sleep_req_before, rsc_status_asleep, sleep_polls;
+	uint32_t sleep_ack, sleep_req_after, rsc_status_after, rsc_status_awake;
+	uint32_t sleep_reserved[14];
 	/* the ring */
 	uint32_t rb_cntl, sqe_base, rptr_programmed, rptr_again;
 	uint32_t wptr_programmed, sqe_started, init_sequence, init_end;
@@ -157,7 +165,7 @@ struct kebab_gpu_cycle_detail {
 	uint64_t epoch, elapsed_us, down_us, off_us;
 	uint64_t tcm_us, rscc_us, fw_init_us, hfi_init_us;
 	uint64_t oob_us, hw_us, init_us, zap_us;
-	uint64_t up_us, final_us, gic_delivered, reserved64;
+	uint64_t up_us, final_us, gic_delivered, sleep_us;
 	struct kebab_gpu_cycle_message message[KEBAB_GPU_CYCLE_MESSAGES];
 	struct kebab_gpu_gxoff_cx cx[KEBAB_GPU_CYCLE_CX];       /* off, fw, hfi, up, cp, end */
 	struct kebab_gpu_irq_sample sample[5];                  /* programmed, started, init, secure, end */
@@ -207,7 +215,10 @@ int kebab_a650_gpu_cycle_snapshot(struct kebab_gpu_cycle_observation *out);
  *   1. the state after the power-off: GX off and clamped, the CX side on, the CM3 held, nothing pending
  *      at the GMU, the RSC's acknowledge clear; the HFI queue table as stage 1 wrote it, queues 0 and 1
  *      empty (their read and write indices equal), queue 2's read index set to its write index if not
- *      (KGSL's rule; the CPU owns that index);
+ *      (KGSL's rule; the CPU owns that index); then the RSC put to sleep as Linux's a6xx_rpmh_stop()
+ *      (RSCC_CONTROL_REQ 1, RSC_STATUS0 bit 16 within 10 ms, REQ 0 whatever the wait gave). 0062 follows
+ *      a6xx_gmu_force_off(), which leaves the RSC awake, but Linux's a6xx_gmu_stop() then drops the
+ *      GMU's CX domain; ours stays on, and run 90's wake was never acknowledged without this sleep;
  *   2. the GMU's TCMs written again from the image the GMU backing holds (stage 1's 8,192 words, a
  *      barrier every 64), then read back and compared; the CM3 held throughout;
  *   3. GENERAL_7 1 (register retention) if it is not; the GMU interrupt re-armed by its owner, as stage
@@ -252,6 +263,7 @@ enum : uint32_t {
     KGY_G2H_CLR = 0x14644u, KGY_H2G_SET = 0x14650u, KGY_GENERAL_7 = 0x14730u,
     /* bits, values */
     KGY_UP_COMPLETE = 1u << 16, KGY_OOB_SET = 1u << 30, KGY_OOB_ACK = 1u << 31, KGY_RPMH_VOTES = 0xf11u,
+    KGY_RSC_ASLEEP = 1u << 16,      /* RSC_STATUS0: the sleep done (Linux's a6xx_rpmh_stop()) */
     KGY_HFI_VERSION = 0x20010008u, KGY_TCM_WORDS = 8192u, KGY_STEP_US = 100u,
     KGY_INIT_AT = 0, KGY_INIT_END = KEBAB_GPU_RECOVER_INIT_WORDS,
     KGY_ZAP_AT = KGY_INIT_END, KGY_ZAP_END = KGY_INIT_END + KEBAB_GPU_CYCLE_ZAP_WORDS,
@@ -318,7 +330,7 @@ KGYGmuStoreAllowed(uint32_t off, uint32_t value, uint32_t before)
             return true;
         }
     }
-    return (off == KGY_GENERAL_7 && value == 1) || (off == KGX_RSCC_REQ && (value == 2 || !value)) ||
+    return (off == KGY_GENERAL_7 && value == 1) || (off == KGX_RSCC_REQ && value <= 2) ||
         (off == KGY_PWR_CFG && value == (before | KGY_RPMH_VOTES)) || (off == KGY_CP_RESP && !value) ||
         (off == KGX_CM3_SYSRESET && !value) || (off == KGY_HFI_CTRL && value == 1) ||
         (off == KGY_H2G_SET && (value == 1 || value == KGY_OOB_SET)) ||
@@ -924,8 +936,47 @@ KGYSend(kebab_gpu_cycle_detail *d, unsigned which)
     return 0;
 }
 
+/* The RSC put to sleep, as Linux's a6xx_rpmh_stop(): no request pending, RSCC_CONTROL_REQ 1,
+ * RSC_STATUS0 bit 16, then REQ 0 whatever the wait gave (Linux's order) */
+static int
+KGYSleep(kebab_gpu_cycle_detail *d)
+{
+    const uint64_t begin = KGYNow();
+    uint64_t us = 0;
+    int error = KGYCxRead(d, KGX_RSCC, KGX_RSC_STATUS0, &d->rsc_status_before);
+    if (!error) {
+        error = KGYCxRead(d, KGX_GMU, KGX_RSCC_REQ, &d->sleep_req_before);
+    }
+    if (!error && d->sleep_req_before) {
+        error = EIO;
+    }
+    if (!error) {
+        error = KGYGmuStore(d, KGX_RSCC_REQ, 1);
+        if (!error) {
+            error = KGYPoll(d, KGX_RSCC, KGX_RSC_STATUS0, KGY_RSC_ASLEEP, KGY_RSC_ASLEEP, KEBAB_GPU_CYCLE_GMU_US,
+                &d->rsc_status_asleep, &d->sleep_polls, &us);
+            if (!error) {
+                error = KGYCxRead(d, KGX_GMU, KGX_RSCC_ACK, &d->sleep_ack);     /* recorded only */
+            }
+            const int stored = KGYGmuStore(d, KGX_RSCC_REQ, 0);
+            error = error ? error : stored;
+        }
+    }
+    if (!error) {
+        error = KGYCxRead(d, KGX_GMU, KGX_RSCC_REQ, &d->sleep_req_after);
+    }
+    if (!error) {
+        error = KGYCxRead(d, KGX_RSCC, KGX_RSC_STATUS0, &d->rsc_status_after);
+    }
+    if (!error && d->sleep_req_after) {
+        error = EIO;
+    }
+    d->sleep_us = KGYUs(begin);
+    return error;
+}
+
 /* 1. After the power-off: GX off and clamped, CX on, the CM3 held, nothing pending, the RSC's
- * acknowledge clear; the queue table, queues 0 and 1 empty, queue 2 caught up */
+ * acknowledge clear; the queue table, queues 0 and 1 empty, queue 2 caught up; the RSC put to sleep */
 static int
 KGYOff(kebab_gpu_cycle_detail *d, uint64_t begin)
 {
@@ -953,6 +1004,10 @@ KGYOff(kebab_gpu_cycle_detail *d, uint64_t begin)
     }
     if (error) {
         return KGYFail(d, KGYR_QUEUES, error);
+    }
+    error = KGYSleep(d);
+    if (error) {
+        return KGYFail(d, KGYR_RSC_SLEEP, error);
     }
     d->phase = KGY_OFF;
     return 0;
@@ -1092,6 +1147,9 @@ KGYFirmware(kebab_gpu_cycle_detail *d, uint64_t begin)
     }
     if (!error) {
         error = KGYCxRead(d, KGX_GMU, KGX_RSCC_REQ, &d->rscc_req_after);
+    }
+    if (!error) {
+        error = KGYCxRead(d, KGX_RSCC, KGX_RSC_STATUS0, &d->rsc_status_awake);
     }
     if (error) {
         return KGYFail(d, KGYR_RSC, error);
@@ -2093,6 +2151,9 @@ kebab_a650_gpu_cycle_hold_prepare(void)
             x->gdscr_written, x->gdsc_cfg, (unsigned long long)x->gdsc_us, x->misc_before, x->misc_readback,
             x->reset_readback, x->ack_last[0], x->ack_last[1], x->ack_last[2], x->tcs_timeouts,
             (unsigned long long)d->down_us);
+        printf("KEBAB GPUCYCLE: sleep; status=%#x,%#x,%#x req=%#x,%#x ack=%#x polls=%u us=%llu awake=%#x\\n",
+            d->rsc_status_before, d->rsc_status_asleep, d->rsc_status_after, d->sleep_req_before, d->sleep_req_after,
+            d->sleep_ack, d->sleep_polls, (unsigned long long)d->sleep_us, d->rsc_status_awake);
         printf("KEBAB GPUCYCLE: off; q=%u,%u %u,%u %u,%u debug_written=%u tables=%u tcm=%u,%u bad=%u first=%u,%#x "
             "crc=%#x tcm_us=%llu general7=%#x,%#x irq=%u owner=%u\\n", d->q_read[0], d->q_write[0], d->q_read[1],
             d->q_write[1], d->q_read[2], d->q_write[2], d->debug_read_written, d->table_checked, d->tcm_written,
