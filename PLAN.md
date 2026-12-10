@@ -2645,7 +2645,22 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
 - **Still open:**
   - GPURESET's "waiter" check (a helper thread racing the run) failed once in 10 parallel runs under load; it passed in the other 9 and on its own. It waits on a model counter, not on the driver.
   - Both models' sanitizer builds report leaks, the same before and after 0065: objects the core keeps on purpose once the GPU is lost.
-- **Next:** run 93, GPURESET on the phone (asked for).
+- **Next:** run 93, below.
+
+**Runs 93 and 94 (2026-12-10; owner: "Yes, run 93", "Yes, run 94"): GPURESET with 0065 hangs, at a GPU register read that never returns. Not fixed yet.**
+- **Run 93** (kernel 93, `out/kebab-p93review.img`): the boot's GPU chain passed its 21 steps; GPUMAP, GPUFENCE and GPUFAST as before. GPURESET, sent at once (iOS was still starting), printed nothing for 3.5 hours. GPURESET prints only at its end, and the console's one thread both reads commands and runs them, so FASTBOOT was not read either. The owner reached fastboot with the buttons; run 92's kernel went back on boot_b.
+- **0065b** (`tools/patch-kebab-gpu-trace.py`, `local-changes/0065b-kebab-gpu-trace.patch`): GPURESET prints `KEBAB GPURESET: trace; ...` lines as it goes (each logged core call, each part, each recovery's phases, the watchdog's looks at the CP and its verdicts, a core error, B3's submission and releases). Only during GPURESET; no other change.
+- **Run 94** (kernel 94 = 0065 + 0065b, `out/kebab-p94trace.img`, `build-records/payload-p94trace.json`), GPURESET again right after the boot:
+  - Recovery 1 (A's hang: the watchdog's two looks at the CP read the same, verdict at 500 ms), recovery 2 (C's fault), B's 1,000 rounds and the refused allocation past the lowered pin limit all as designed. B3 was submitted (8,230 dwords) and moving: IB1's remaining count 4,114, then 2,059, one move counted.
+  - At 756 ms into B3, the watchdog's third look printed "cp read" but never "cp read done": a GPU register read on the driver thread (under `kgf_lock`) never returned. At the same moment the console thread stopped in the middle of printing a line; it was about to release B3's last wait, which takes no lock, so its CPU was most likely stuck as well (perhaps in the GPU interrupt's register read).
+  - The rest of iOS kept starting. The owner's buttons again; run 92's kernel back on boot_b, its boot chain passed.
+- **Facts learned:**
+  - A GPU register read can stall a CPU for good, with no bus error and no panic.
+  - The same reads, in the same CP state (waiting in `CP_WAIT_REG_MEM`), worked at 254 and 500 ms of the same job; something made the GPU's registers unreachable between 500 and 756 ms.
+  - `GMU_PWR_COL_KEEPALIVE` was already 0 before run 92's recoveries, so it is not what changed.
+  - A console command that never returns leaves the phone unreachable until the buttons.
+- **Still open:** why the register path stopped. Both hangs came while iOS was starting; run 92's GPURESET ran later (after backboardd had started) and passed.
+- **Next (each asked for):** kernel 94 with GPURESET once iOS has settled. If it passes, something during start-up cuts the GPU's register path (which stage 3 meets, since backboardd starts with the GPU in use); if it hangs in the same place, 0065 itself (its reads or B3). Also worth doing: run 92's kernel with GPURESET right after the boot (is it older than 0065?), and running console commands on a thread of their own so FASTBOOT always gets through.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
