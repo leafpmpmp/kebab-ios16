@@ -2425,7 +2425,38 @@ Sources:
   - `a6xx_gmu_force_off()`, the hung path 0062 follows, skips it. But `a6xx_gmu_stop()` then disables the GMU's clocks and drops the GMU device's power domain (CX).
   - 0062 keeps CX on, so the RSC stays awake from stage 1's boot-time wake, and a second wake gets no acknowledge.
   - `RSC_STATUS0` reads 0x1000000 (bit 24) while the RSC is awake: with the GPU running, and after the power-off.
-- **Next:** 0063b, asked for: the RSC put to sleep at the end of the power-off, as Linux's `a6xx_rpmh_stop()`. The new write is `RSCC_CONTROL_REQ` 1 (then 0).
+- **Next:** 0063b, asked for (owner: "Yes, build and run"): the RSC put to sleep at the end of the power-off, as Linux's `a6xx_rpmh_stop()`. The new write is `RSCC_CONTROL_REQ` 1 (then 0).
+
+**Step 7, second attempt, done (2026-12-10, run 91; owner: "Yes, build and run"): 0063b, GPUCYCLE with the RSC's sleep. A hung GPU is power-cycled and runs again: the full power cycle works.**
+- **What changes (0063's patch and generator revised in place; run 90's version is in commit `d3029cd`):**
+  - At the end of the off check, the RSC is put to sleep as Linux's `a6xx_rpmh_stop()`: no request may be pending; `RSCC_CONTROL_REQ` 1; `RSC_STATUS0` bit 16 awaited (10 ms); `RSCC_ACK` recorded; REQ 0 whatever the wait gave; REQ read back 0. A sleep that never comes stops it (reason "RSC sleep", 27), quarantined, before the TCMs.
+  - After the wake, `RSC_STATUS0` is recorded too. The allow-list takes `RSCC_CONTROL_REQ` 0, 1 or 2.
+  - KGY1 schema 2: the sleep's words take 0063's 22 unused words (`raw_after`), and its time `reserved64`; the size is unchanged (2,176 B). A console line `KEBAB GPUCYCLE: sleep`. The reader decodes both schemas.
+- **Host model:** the RSC is now awake after boot, sleeps on REQ 1 (bit 16 after two reads) and acknowledges a wake only from sleep, as run 90 showed. Three new cases (the sleep never coming, a request already pending, an RSC already asleep); 31 in all, plus 0062's 16. All pass, also under ASan/UBSan and in 8 parallel runs.
+- **Run 91** (kernel `72c2f44f…`, `kebab-p91cycle.img` `2e3606dd…`):
+  - The boot chain passed 21/21; GPUMAP, GPUFENCE and GPUFAST gave the same results as in run 90.
+  - **GPUCYCLE: `result=0`, phase done, not quarantined, 870 ms** (the power-off 613 ms with the hang's detection 508 ms; the power-on 21.8 ms; the final run 233 ms).
+    - The power-off was run 89's and 90's: GX_GDSCR 0xf8222800 written 0xf8222801, "power-down complete" in 31 us, the clamp set.
+    - **The RSC's sleep:** `RSC_STATUS0` 0x1000000, then 0x1010006 at the second poll (128 us), `RSCC_ACK` 0x1; REQ 0 read back 0; the status stayed 0x1010006.
+    - The TCMs: 8,192 words written and read back, no mismatch, 8.5 ms. The interrupt owner re-armed it.
+    - **The RSC's wake:** `RSCC_ACK` 0x3 at the second poll, `SEQ_BUSY` 0, REQ 0; `RSC_STATUS0` back to 0x1000000.
+    - The CM3 released: `CM3_FW_INIT_RESULT` 0x100 after 16 polls (1.9 ms); `HFI_CTRL_STATUS` 1.
+    - The five HFI messages (sequence 6..10) each answered for its own header with no error, 140–147 us each; the version 0x20010008.
+    - OOB GPU_SET acknowledged at the second poll. GX up: GX_GDSCR 0xf8222800 (**the GMU cleared SW_COLLAPSE**), CFG 0x70400 ("power-up complete"), SPTPRAC 0. **The GMU had already removed the clamp** (`GX_DOMAIN_MISC` 0x3c0000) once the HFI messages were answered, before OOB GPU_SET.
+    - The CP state as at stage 1's GPUCP (RBBM idle, SQE stopped, ring pointers 0, no fault, GBIF not halted); the SQE image unchanged. GPUCP's 143 stores; `RBBM_CLOCK_CNTL` 0x8aa8aa82; the SQE started.
+    - `CP_ME_INIT`'s fence 20,022 at the first check; `CP_SET_SECURE_MODE` 0's fence in its slot at the first check.
+    - The final run: 10,000 fences (20,023..30,022) all retired, 2,215 deliveries, no stray, the thread stopped cleanly. Latency 58.5 us per fence (GPUFAST's: 53); throughput about 70,000 fences/s.
+    - The hang round's abandoned wait stayed dead once its word was written (110 polls).
+  - The phone kept running, with no panic. The GPU is left running, not quarantined. Since then the console has sent only the capture.
+- **Facts learned:**
+  - With CX kept on, the GPU RSC must be put to sleep (Linux's `a6xx_rpmh_stop()`) before it can be woken again. Asleep, `RSC_STATUS0` reads 0x1010006; awake, 0x1000000. `RSCC_ACK` reads 0x1 while the sleep is requested and 0x3 once the wake is.
+  - The GMU firmware, booted again from the CPU, removes the GX clamp and clears GX_GDSCR's SW_COLLAPSE itself: the CPU never has to undo its power-off on the way up.
+  - A hung A650 can be brought back without a reboot: 0062's power-off, then the cold boot of the GMU and CP, in about 22 ms after the 613 ms power-off.
+- **Still open:**
+  - GPUCYCLE is a console proof. The driver does not yet run it by itself on a watchdog verdict, and a lost GPU's client objects are not freed (step 5's note).
+  - RBBM's error interrupts are still masked.
+  - The cycle runs once per boot; a second cycle in the same boot is untested.
+- **Next:** stage 2's steps are all done. Asked for separately: recovery wired into the driver (a watchdog verdict runs the cycle, clients are told and freed), or stage 3's first piece.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
