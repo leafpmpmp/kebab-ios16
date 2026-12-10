@@ -2577,11 +2577,10 @@ Sources:
 
    If the sandbox admits no selector the tunnel can use, the plan stops for the owner's decision (below).
 1. **Toolchain and sources (downloads, each asked for with name, source and size):**
-   - Xcode with an iOS SDK. Apple's download needs the owner's Apple ID; the owner installs it.
-   - houji's pinned sources (its repository; metal2vulkan 219f0136; Mesa 85fda3b3).
-   - Rust (the version houji pins) with the `aarch64-apple-ios` target, meson, ninja, Mako, PyYAML, bison 3.8 and glslang.
+   - **Already on the Mac:** Xcode 27.2 (27B52) at `/Applications/Xcode.app` with the iOS 27.2 SDK, the Xcode houji builds with. `xcode-select` points at the Command Line Tools, so builds set `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` rather than changing the system setting. Homebrew's ninja 1.13.2, LLVM 23 (`llvm-as`) and Python 3.15 are there too.
+   - **To download:** houji's pinned sources (its repository; metal2vulkan 219f0136; Mesa 85fda3b3); Rust (the version houji pins) with the `aarch64-apple-ios` target; meson; Mako and PyYAML; bison 3.8 (the system's is 2.3); glslang.
 
-   The Mac has none of these except Python 3.9 and bison 2.3. Then build `NativeAdrenoMetal.bundle` for `arm64-apple-ios16.0`, ad hoc signed, with no daemon. The build, its cdhashes and hashes are recorded in `build-records/`; the binaries stay in gitignored `work/`.
+   Then build `NativeAdrenoMetal.bundle` for `arm64-apple-ios16.0`, ad hoc signed, with no daemon. The build, its cdhashes and hashes are recorded in `build-records/`; the binaries stay in gitignored `work/`.
 2. **The owner trust module** (rule decision 1):
    - `tools/kebab-trust-bundle.py --owner` appends one module after Apple's unchanged three. It holds exactly the bundle's executable and Turnip's cdhashes, category 0.
    - A console command checks, read-only, that the kernel holds them as trusted.
@@ -2615,7 +2614,7 @@ Sources:
 2. **The overlay:** our kernel bind-mounts a checked, read-only directory from Data over `/System/Library/Extensions`. The sealed volume stays unchanged.
    - The alternative, a `MetalPluginName` with `../` in it (Metal doesn't sanitise it), needs no mount. But it depends on every client's sandbox reading a Data path, and on an Apple quirk. Not recommended.
 3. **Our code inside Apple's processes:** any Metal plug-in, by design, runs in backboardd and in every process that uses Metal. That is Apple's own loading mechanism, not injection, but it is owner-built code in Apple processes.
-4. **The downloads** in step 1, each asked for with its size. Xcode needs the owner's Apple ID.
+4. **The downloads** in step 1, each asked for with its size. Xcode and the iOS SDK are already installed.
 5. **Not in this plan; only if research forces it:**
    - a sandbox exception for backboardd's GPU calls (if its stock profile admits no usable selector);
    - QuartzCore text fixups (if the formats can't be avoided).
