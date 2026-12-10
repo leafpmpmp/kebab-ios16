@@ -1,0 +1,964 @@
+--- a/bsd/dev/kebab_usb.c
++++ b/bsd/dev/kebab_usb.c
+@@ -21,6 +21,7 @@
+ #include <kern/clock.h>
+ #include <kern/debug.h>
+ #include <kern/thread.h>
++#include <kern/sched_prim.h>    /* kebab 0066 */
+ #include <machine/machine_routines.h>
+ #include <os/atomic_private.h>
+ #include <pexpert/pexpert.h>
+@@ -2173,7 +2174,7 @@
+  * and the step it hits keeps that failure for the boot.
+  */
+ static boolean_t
+-ud_gpu_boot_refused(uint32_t command)
++ud_gpu_owner_command(uint32_t command)
+ {
+ 	switch (command) {
+ 	case UD_GPU_POWER_PREPARE: case UD_GPU_CC_PREPARE: case UD_GMU_ROOT_PREPARE: case UD_GPU_BUS_PREPARE:
+@@ -2188,12 +2189,54 @@
+ 	case UD_GPU_GXOFF:                                       /* kebab 0062 */
+ 	case UD_GPU_CYCLE:                                       /* kebab 0063 */
+ 	case UD_GPU_RESET:                                       /* kebab 0064 */
+-		return kebab_gpu_boot_refuse() != 0;
++		return TRUE;
+ 	default:
+ 		return FALSE;
+ 	}
+ }
+ 
++static boolean_t
++ud_gpu_boot_refused(uint32_t command)
++{
++	return ud_gpu_owner_command(command) && kebab_gpu_boot_refuse() != 0;
++}
++
++/*
++ * kebab 0066: the native GPU driver's commands (GPUIRQ to GPURESET, kebab 0053-0064) run on a thread
++ * of their own, so the console thread goes on reading commands while one runs (runs 93 and 94: a
++ * GPURESET that never ended held the console thread, FASTBOOT was never read, and the phone needed
++ * its buttons). Until it ends, another command that takes the GPU's owners or sends an RPMh vote is
++ * refused, and a capture waits; everything else, FASTBOOT and REBOOT included, runs as before.
++ */
++static struct {
++	uint32_t command;       /* the GPU command running, or about to; 0 for none */
++	uint32_t started;       /* its thread runs */
++	uint64_t since;
++} ud_gpu;
++
++extern void kebab_gpu_where_check(void);
++
++static boolean_t
++ud_gpu_native_command(uint32_t command)
++{
++	switch (command) {
++	case UD_GPU_IRQ: case UD_GPU_MAP: case UD_GPU_FENCE: case UD_GPU_FAST: case UD_GPU_SPACE: case UD_GPU_FAULT:
++	case UD_GPU_HANG: case UD_GPU_CLIENT: case UD_GPU_BOOT: case UD_GPU_RECOVER: case UD_GPU_GXOFF: case UD_GPU_CYCLE:
++	case UD_GPU_RESET:
++		return TRUE;
++	default:
++		return FALSE;
++	}
++}
++
++static unsigned long long
++ud_gpu_ms(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - ud_gpu.since, &ns);
++	return (unsigned long long)(ns / 1000000);
++}
++
+ /*
+  * Console command dispatcher.
+  *
+@@ -2821,6 +2864,65 @@
+ 		if (ud.ep[ep].ending && ++ud.ep[ep].end_polls >= 1000) ud_fault(1);
+ }
+ 
++/* kebab 0066: the GPU command thread; the timeout covers a wakeup between the load and the wait */
++static void
++ud_gpu_worker(void *arg __unused, wait_result_t wr __unused)
++{
++	for (;;) {
++		const uint32_t command = __atomic_load_n(&ud_gpu.command, __ATOMIC_ACQUIRE);
++		if (command == 0) {
++			assert_wait_timeout((event_t)&ud_gpu.command, THREAD_UNINT, 100, NSEC_PER_MSEC);
++			(void)thread_block(THREAD_CONTINUE_NULL);
++			continue;
++		}
++		ud_run_reboot_command(command, FALSE);
++		__atomic_store_n(&ud_gpu.command, 0u, __ATOMIC_RELEASE);
++	}
++}
++
++static void
++ud_gpu_start(void)
++{
++	thread_t thread = THREAD_NULL;
++	if (ud_gpu.started) {
++		return;
++	}
++	if (kernel_thread_start((thread_continue_t)ud_gpu_worker, NULL, &thread) != KERN_SUCCESS) {
++		printf("KEBAB CONSOLE: no GPU command thread; GPU commands run on the console thread\n");
++		return;
++	}
++	thread_deallocate(thread);
++	ud_gpu.started = 1;
++}
++
++/* kebab 0066: one console command, from the console thread */
++static void
++ud_console_command(uint32_t command)
++{
++	const uint32_t running = __atomic_load_n(&ud_gpu.command, __ATOMIC_ACQUIRE);
++	if (ud_gpu.started && ud_gpu_native_command(command)) {
++		if (running) {
++			printf("KEBAB CONSOLE: command %u refused: GPU command %u has run %llu ms\n", command, running,
++			    ud_gpu_ms());
++			return;
++		}
++		ud_gpu.since = mach_absolute_time();
++		__atomic_store_n(&ud_gpu.command, command, __ATOMIC_RELEASE);
++		thread_wakeup((event_t)&ud_gpu.command);
++		return;
++	}
++	if (running && ud_gpu_owner_command(command)) {
++		printf("KEBAB CONSOLE: command %u refused: GPU command %u has run %llu ms\n", command, running,
++		    ud_gpu_ms());
++		return;
++	}
++	if (running && (command == UD_REBOOT_FASTBOOT || command == UD_REBOOT_FASTBOOT2 ||
++	    command == UD_REBOOT_PLAIN)) {
++		printf("KEBAB CONSOLE: reset asked for while GPU command %u has run %llu ms\n", running, ud_gpu_ms());
++	}
++	ud_run_reboot_command(command, FALSE);
++}
++
+ static void
+ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+@@ -2838,7 +2940,7 @@
+ 			ud.want_panic = false;
+ 			command = ud.reboot_command;
+             ud.reboot_command = 0;
+-            if(ud.cap_pending && !ud.cap_wire_len) {
++            if(ud.cap_pending && !ud.cap_wire_len && !__atomic_load_n(&ud_gpu.command,__ATOMIC_ACQUIRE)) {  /* kebab 0066 */
+                 cap_length=ud.cap_command_len;
+                 memcpy(cap_line,ud.cap_command,cap_length);ud.cap_pending=false;
+             }
+@@ -2849,7 +2951,7 @@
+ 			kebab_spmi_test_panic_lock();
+ 			panic("kebab usb console test");
+ 		}
+-		if (command != 0) ud_run_reboot_command(command, FALSE);
++		if (command != 0) ud_console_command(command);    /* kebab 0066 */
+         uint64_t ns;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+         if(!ud.connected || !ud.configured || ud.failed || ud.dead || kebab_usb_kdp_enabled()) {
+             kc_cancel(&ud_capture,&ud_capture_ops);
+@@ -2891,6 +2993,7 @@
+ 		ud.inst_stream = kebab_install_active();
+ 		kebab_vol_poll();
+ 		ud.vol_stream = kebab_vol_active();
++		kebab_gpu_where_check();        /* kebab 0066 */
+ 		ud_sleep_ms(1);
+ 	}
+ }
+@@ -3315,6 +3418,7 @@
+ 	printf("KEBAB USB: step 7 done\n");
+ 
+ 	if (ud.failed) return;
++	ud_gpu_start();                 /* kebab 0066: before the console thread reads a command */
+ 	ud.running = true;
+ 	if (kernel_thread_start((thread_continue_t)ud_thread, NULL, &thread) != KERN_SUCCESS) {
+ 		ud.running = false;
+--- a/iokit/Kernel/arm/KebabGpuFirstAttachNative.cpp
++++ b/iokit/Kernel/arm/KebabGpuFirstAttachNative.cpp
+@@ -87,6 +87,7 @@
+ /* No USB/userclient/startup hook, active PAS call, firmware execution or DMA
+  * success entry. The compiled production binding above remains CLOSED. */
+ 
++#include "KebabNativeA650Where.h"       /* kebab 0066 */
+ #include "KebabNativeA650GpuVm.h"
+ 
+ #include "KebabNativeA650GpuOob.h"
+@@ -106,6 +107,87 @@
+ #include "KebabNativeA650Cycle.h"        /* kebab 0063 */
+ #include "KebabNativeA650Reset.h"        /* kebab 0064 */
+ 
++/* kebab 0066: the report of a GPU register access that never ends (KebabNativeA650Where.h), from the
++ * console thread every millisecond. Memory only, and four GCC registers the driver already reads
++ * (the GPU's block reset and three clock branches) through a read-only map of GCC's page 0x171000:
++ * outside the GPU, and no register of the GPU's own. */
++enum { KGW_STALL_MS = 400 };
++static const char *const kgw_site_names[KGW_SITES] = {"nothing", "GPU register read", "SMMU read", "GMU/CX read",
++    "GPU clock controller read", "RSCC read", "GCC read", "wait for kgf_lock", "cache flush", "barrier"};
++static const char *const kgw_slot_names[KGW_SLOTS] = {"driver thread", "command thread", "interrupt"};
++static uint32_t kgw_told_count[KGW_SLOTS], kgw_told_level[KGW_SLOTS];
++static IOMemoryDescriptor *kgw_gcc_memory;
++static IOMemoryMap *kgw_gcc_map;
++
++static unsigned long long
++KGWMs(uint64_t from, uint64_t to)
++{
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds(to > from ? to - from : 0, &ns);
++    return (unsigned long long)(ns / NSEC_PER_MSEC);
++}
++
++static const char *
++KGWSiteName(uint32_t site)
++{
++    return site < KGW_SITES ? kgw_site_names[site] : "?";
++}
++
++static void
++KGWReport(unsigned stuck, uint32_t site, uint64_t now)
++{
++    const KGWSlot *s = &kgw_slot[stuck];
++    const uint32_t holder = __atomic_load_n(&kgw_holder, __ATOMIC_RELAXED);
++    printf("KEBAB GPUSTALL: the %s's %s at %#x (word %#x) on CPU %u has not ended after %llu ms; kgf_lock is held "
++        "by %s\n", kgw_slot_names[stuck], KGWSiteName(site), s->arg, s->arg / 4, s->cpu, KGWMs(s->since, now),
++        holder && holder <= KGW_SLOTS ? kgw_slot_names[holder - 1] : "nobody");
++    for (unsigned i = 0; i < KGW_SLOTS; ++i) {
++        const KGWSlot *o = &kgw_slot[i];
++        const uint32_t now_site = __atomic_load_n(&o->site, __ATOMIC_ACQUIRE);
++        printf("KEBAB GPUSTALL: %s: accesses=%u now=%s,%#x cpu=%u for_ms=%llu; before=%s,%#x ended_ms_ago=%llu\n",
++            kgw_slot_names[i], o->count, KGWSiteName(now_site), now_site ? o->arg : 0, now_site ? o->cpu : 0,
++            now_site ? KGWMs(o->since, now) : 0ull, KGWSiteName(o->last_site), o->last_arg,
++            o->left ? KGWMs(o->left, now) : 0ull);
++    }
++    if (!kgw_gcc_map) {
++        kgw_gcc_memory = IOMemoryDescriptor::withPhysicalAddress(0x171000, 0x1000, kIODirectionIn);
++        if (kgw_gcc_memory) {
++            kgw_gcc_map = kgw_gcc_memory->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
++        }
++    }
++    if (kgw_gcc_map && kgw_gcc_map->getLength() == 0x1000 && kgw_gcc_map->getVirtualAddress()) {
++        const uintptr_t g = kgw_gcc_map->getVirtualAddress();
++        printf("KEBAB GPUSTALL: GCC 0x71000=%#x 0x71004=%#x 0x7100c=%#x 0x71154=%#x\n",
++            *(volatile const uint32_t *)(g + 0x000), *(volatile const uint32_t *)(g + 0x004),
++            *(volatile const uint32_t *)(g + 0x00c), *(volatile const uint32_t *)(g + 0x154));
++    } else {
++        printf("KEBAB GPUSTALL: GCC not mapped\n");
++    }
++}
++
++extern "C" void kebab_gpu_where_check(void);
++extern "C" void
++kebab_gpu_where_check(void)
++{
++    const uint64_t now = mach_absolute_time();
++    for (unsigned i = 0; i < KGW_SLOTS; ++i) {
++        const KGWSlot *s = &kgw_slot[i];
++        const uint32_t site = __atomic_load_n(&s->site, __ATOMIC_ACQUIRE);
++        if (site == KGW_NONE) {
++            continue;
++        }
++        const unsigned long long ms = KGWMs(s->since, now);
++        const uint32_t level = ms >= 60000 ? 3 : ms >= 5000 ? 2 : ms >= KGW_STALL_MS ? 1 : 0;
++        const uint32_t count = __atomic_load_n(&s->count, __ATOMIC_RELAXED);
++        if (!level || (count == kgw_told_count[i] && level <= kgw_told_level[i])) {
++            continue;
++        }
++        kgw_told_count[i] = count;
++        kgw_told_level[i] = level;
++        KGWReport(i, site, now);
++    }
++}
++
+ /* BEGIN OWNED_LOW_DMA_NC */
+ #include <kern/kebab_low_dma.h>
+ #ifndef KLNC_HOST
+--- a/iokit/Kernel/arm/KebabNativeA650Client.h
++++ b/iokit/Kernel/arm/KebabNativeA650Client.h
+@@ -231,7 +231,9 @@
+         while (i + n < b->pages && b->pa[i + n] == b->pa[i] + (uint64_t)n * KUC_PAGE) {
+             ++n;
+         }
++        KGWEnter(KGW_FLUSH, n * KUC_PAGE);     /* kebab 0066: recorded */
+         flush_dcache((vm_offset_t)b->pa[i], n * KUC_PAGE, TRUE);
++        KGWLeave();
+         i += n;
+     }
+     KCPNativeBarrier(&kcp_native);
+@@ -401,9 +403,9 @@
+     int error = KUCDrainSeq(last);
+     kebab_gpu_irq_sample idle = {};
+     for (uint32_t n = 0; !error; ++n) {
+-        IOLockLock(kgf_lock);
++        KGFLock();
+         error = KGQSample(&idle);
+-        IOLockUnlock(kgf_lock);
++        KGFUnlock();
+         ++d->idle_polls;
+         if (!error && KGQFaulted(&idle, KEBAB_GPU_IRQ_TS_BIT)) {
+             error = EIO;
+@@ -426,7 +428,7 @@
+     const uint64_t mask = KG_PTE_PA | 0xffff000000000000ULL;
+     uint64_t back = 0;
+     bool wrote = false;
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     error = KCPNativeGate(&kcp_native);
+     if (!error) {
+         kuc_unsure = 1;
+@@ -453,7 +455,7 @@
+         kvg_space_ttbr0 = s ? ttbr0 : 0;        /* the new table is in after all */
+         kuc_installed = s;
+     }
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     if (!error) {
+         kuc_unsure = 0;
+         ++d->switches;
+@@ -594,14 +596,14 @@
+ static int
+ KUCTlbSpaces(uint32_t slots, uint32_t *polls)
+ {
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     int error = KCPFastGate();
+     for (uint32_t slot = 0; !error && slot < KEBAB_GPU_CLIENT_SPACES; ++slot) {
+         if (slots & (1u << slot)) {
+             error = KUCTlb(kuc_space[slot].asid, polls);
+         }
+     }
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     return error;
+ }
+ 
+@@ -1755,7 +1757,7 @@
+ {
+     auto *r = &o->run;
+     kebab_spi_disable(KEBAB_GPU_IRQ_INTID, true);
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     int error = kgf_mask_set ? KGQWrite(KCP_RBBM_INT_0_MASK, 0) : 0;
+     if (!error) {
+         error = KGQWrite(KGQ_RBBM_INT_CLEAR_CMD, KEBAB_GPU_IRQ_TS_BIT);
+@@ -1763,7 +1765,7 @@
+     if (!error) {
+         error = KGQSample(&r->final);
+     }
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     o->detail.mask_error = (uint32_t)error;
+     r->mask_restored = !error && r->final.irq_mask == 0;
+     int gic = KGQGic(&r->final_gic);
+--- a/iokit/Kernel/arm/KebabNativeA650Cp.h
++++ b/iokit/Kernel/arm/KebabNativeA650Cp.h
+@@ -37,8 +37,9 @@
+ {
+  if(oob!=&kho_native.owner || !kho_native.base || !kvg_native.clock[3])return 95;
+  uintptr_t g=kho_native.base,c=kvg_native.clock[3];
+- uint32_t sp=*(volatile const uint32_t*)(g+0x14340),ao=*(volatile const uint32_t*)(g+0x24c14);
+- uint32_t info=*(volatile const uint32_t*)(g+0x14648),cfg=*(volatile const uint32_t*)(c+0x1010),cx=*(volatile const uint32_t*)(c+0x106c);
++ /* kebab 0066: each read recorded (KebabNativeA650Where.h) */
++ uint32_t sp=KGWRead32(KGW_GMU,g,0x14340),ao=KGWRead32(KGW_GMU,g,0x24c14);
++ uint32_t info=KGWRead32(KGW_GMU,g,0x14648),cfg=KGWRead32(KGW_CC,c,0x1010),cx=KGWRead32(KGW_CC,c,0x106c);
+  if((sp&0x40u) || ((sp&0x80u)&&phase!=KCP_HW_INIT) || (ao&0x29u) || info || !(cfg&0x10000u) || !(cx&0x80000000u))return 11;
+  return 0;
+ }
+@@ -59,15 +60,17 @@
+    KCP_RBBM_SECVID_TSB_TRUSTED_SIZE,KCP_RBBM_SECVID_TSB_TRUSTED_BASE,KCP_RBBM_SECVID_TSB_TRUSTED_BASE+1};
+   for(unsigned i=0;i<sizeof words/sizeof words[0];i++)if(off==words[i]*4)base=n->base;
+  }
+- if(!base)return 22;*out=*(volatile const uint32_t*)(base+off);return 0;
++ if(!base)return 22;*out=KGWRead32(base==kho_native.base?KGW_GMU:KGW_GPU,base,off);return 0;
+ }
+ static void KCPNativeBarrier(void*)
+ {
++ KGWEnter(KGW_BARRIER,0);
+ #if defined(__aarch64__)
+  __asm__ volatile("dsb sy":::"memory");
+ #else
+  OSMemoryBarrier();
+ #endif
++ KGWLeave();
+ }
+ /* This sequence is independently bounded in the adapter as well as the core:
+  * exactly148 stores, including two distinct WPTR values, never WPTR0/retry. */
+--- a/iokit/Kernel/arm/KebabNativeA650Cycle.h
++++ b/iokit/Kernel/arm/KebabNativeA650Cycle.h
+@@ -1385,13 +1385,13 @@
+         ring[KGY_ZAP_AT + i] = d->zap[i];
+     }
+     KGFClean(kvg_engine.backing.region[0].cpu, KGR_RING_BYTES);
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     int error = KGYCpWrite(d, KCP_CP_RB_WPTR, d->zap_end);
+     uint32_t ahb = 0;
+     if (!error) {
+         error = KGRAhbFence(&ahb);
+     }
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     if (!error && (ahb & 1u)) {
+         error = 5;
+     }
+@@ -1535,9 +1535,9 @@
+         error = KGYHw(d);
+     }
+     if (!error) {
+-        IOLockLock(kgf_lock);
++        KGFLock();
+         error = KGYStart(d);
+-        IOLockUnlock(kgf_lock);
++        KGFUnlock();
+     }
+     if (!error) {
+         error = KGYInit(d);
+--- a/iokit/Kernel/arm/KebabNativeA650Fast.h
++++ b/iokit/Kernel/arm/KebabNativeA650Fast.h
+@@ -33,8 +33,8 @@
+         return 95;
+     }
+     const uintptr_t clock = kvg_native.clock[3];
+-    const uint32_t cfg = *(volatile const uint32_t *)(clock + 0x1010);
+-    const uint32_t cx = *(volatile const uint32_t *)(clock + 0x106c);
++    const uint32_t cfg = KGWRead32(KGW_CC, clock, 0x1010);     /* kebab 0066: recorded */
++    const uint32_t cx = KGWRead32(KGW_CC, clock, 0x106c);
+     if (!(cfg & 0x10000u) || !(cx & 0x80000000u)) {
+         return 11;
+     }
+@@ -87,7 +87,7 @@
+ {
+     auto *p = &o->profile;
+     int error = 0;
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     for (unsigned round = 0; round < KEBAB_GPU_FAST_ROUNDS && !error; ++round) {
+         for (unsigned part = 0; part < KGS_PARTS && !error; ++part) {
+             const uint64_t begin = mach_absolute_time();
+@@ -102,7 +102,7 @@
+             ++p->rounds;
+         }
+     }
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     if (error) {
+         return KGFFail(&o->run, KGFR_PROFILE, error);
+     }
+--- a/iokit/Kernel/arm/KebabNativeA650Fault.h
++++ b/iokit/Kernel/arm/KebabNativeA650Fault.h
+@@ -209,9 +209,9 @@
+ {
+     auto *d = &o->detail;
+     d->fault = kgf_fault;
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     d->sample_error = (uint32_t)KGQSample(&d->sampled);
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     KGEWords(d);
+ }
+ 
+@@ -224,7 +224,7 @@
+     auto *r = &o->run;
+     auto *d = &o->detail;
+     kebab_spi_disable(KEBAB_GPU_IRQ_INTID, true);
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     int error = kgf_mask_set ? KGQWrite(KCP_RBBM_INT_0_MASK, 0) : 0;
+     if (!error) {
+         error = KGQWrite(KGQ_RBBM_INT_CLEAR_CMD, KEBAB_GPU_IRQ_TS_BIT);
+@@ -232,7 +232,7 @@
+     if (!error) {
+         error = KGQSample(&r->final);
+     }
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     d->mask_error = (uint32_t)error;
+     r->mask_restored = !error && r->final.irq_mask == 0;
+     int gic = KGQGic(&r->final_gic);
+@@ -286,9 +286,9 @@
+     const auto &s = d->drained;
+     int error = 0;
+     for (uint32_t n = 0; n < KGE_IDLE_SAMPLES; ++n) {
+-        IOLockLock(kgf_lock);
++        KGFLock();
+         error = KGQSample(&d->drained);
+-        IOLockUnlock(kgf_lock);
++        KGFUnlock();
+         ++d->drain_polls;
+         if (error || (!(s.status & ~1u) && s.rptr == d->batch_end)) {
+             break;
+@@ -296,12 +296,12 @@
+         IODelay(10);
+     }
+     if (!error) {
+-        IOLockLock(kgf_lock);
++        KGFLock();
+         error = KGQWrite(KGQ_RBBM_INT_CLEAR_CMD, KEBAB_GPU_IRQ_TS_BIT);
+         if (!error) {
+             error = KGQSample(&r->final);
+         }
+-        IOLockUnlock(kgf_lock);
++        KGFUnlock();
+     }
+     if (error) {
+         return KGEFail(d, KGER_DRAIN, error);
+--- a/iokit/Kernel/arm/KebabNativeA650Fence.h
++++ b/iokit/Kernel/arm/KebabNativeA650Fence.h
+@@ -57,6 +57,22 @@
+ static uint32_t kgf_once;
+ static int kgf_result = EAGAIN;
+ static IOLock *kgf_lock;                /* one GPU access at a time: the gate, the registers, the ring */
++#include "KebabNativeA650Where.h"       /* kebab 0066 */
++/* kebab 0066: kgf_lock taken and given back with its wait and its holder recorded */
++static inline void
++KGFLock(void)
++{
++    KGWEnter(KGW_LOCK, 0);
++    IOLockLock(kgf_lock);
++    KGWLeave();
++    KGWHold(1);
++}
++static inline void
++KGFUnlock(void)
++{
++    KGWHold(0);
++    IOLockUnlock(kgf_lock);
++}
+ static uint32_t kgf_stop, kgf_done, kgf_error, kgf_mask_set, kgf_thread_running, kgf_wrap_kept;
+ static uint32_t kgf_submitted;          /* the last sequence on the ring */
+ static uint32_t kgf_retired;            /* the last sequence retired; the submitter's wait event */
+@@ -244,9 +260,9 @@
+ static int
+ KGFSample(kebab_gpu_fence_observation *r, kebab_gpu_irq_sample *s, uint32_t mask)
+ {
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     const int error = KGQSample(s);
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     if (error) {
+         return KGFFail(r, KGFR_ACCESS, error);
+     }
+@@ -264,7 +280,7 @@
+ KGFService(kebab_gpu_fence_observation *r, uint64_t handler, uint64_t woke)
+ {
+     kgf_late = 0;                       /* kebab 0065: on the driver thread, as KGFIdle() */
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     const uint64_t begin = mach_absolute_time();
+     uint32_t reason = KGFR_ACCESS;
+     int error = KGFGate(r);
+@@ -307,7 +323,7 @@
+         kebab_spi_enable(KEBAB_GPU_IRQ_INTID);
+     }
+     KGFStat(&r->stats[KGF_STAT_SERVICE], KGFNs(begin, mach_absolute_time()));
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     thread_wakeup((event_t)&kgf_retired);
+     return error ? KGFFail(r, reason, error) : 0;
+ }
+@@ -363,12 +379,12 @@
+     KGFCp cp = {};
+     KGFTrace("cp read; stalled_ms=%llu have=%u moves=%u\n", (unsigned long long)(stalled / NSEC_PER_MSEC), kgf_cp_have,
+         kgf_cp_retries);
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     const int gate = KCPFastGate();
+     if (!gate) {
+         KGFCpRead(&cp);
+     }
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     KGFTrace("cp read done; gate=%d ib1=%#x,%#x,%u ib2=%#x,%#x,%u rptr=%u\n", gate, cp.ib1_hi, cp.ib1_lo, cp.ib1_rem,
+         cp.ib2_hi, cp.ib2_lo, cp.ib2_rem, cp.rptr);
+     if (!gate && !kgf_cp_have) {
+@@ -393,9 +409,9 @@
+     if (fence != retired) {
+         return kgf_late_ok ? 0 : KGFFail(r, KGFR_LOST, EIO);
+     }
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     const int why = KGFClassify();
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     kgf_verdict_by = KGE_BY_WATCHDOG;
+     if (why == EFAULT) {
+         return KGFFail(r, KGFR_FAULTED, EFAULT);
+@@ -408,6 +424,7 @@
+ KGFThread(void *argument, wait_result_t)
+ {
+     auto *r = (kebab_gpu_fence_observation *)argument;
++    KGWSetDriver(current_thread());     /* kebab 0066: its accesses in the driver's slot */
+     __atomic_store_n(&r->thread_started, 1, __ATOMIC_RELEASE);
+     int error = 0;
+     while (!error && !__atomic_load_n(&kgf_stop, __ATOMIC_ACQUIRE)) {
+@@ -435,6 +452,7 @@
+         __atomic_store_n(&kgf_error, (uint32_t)error, __ATOMIC_RELEASE);
+         thread_wakeup((event_t)&kgf_retired);
+     }
++    KGWSetDriver(THREAD_NULL);          /* kebab 0066 */
+     __atomic_store_n(&r->thread_stopped, 1, __ATOMIC_RELEASE);
+     __atomic_store_n(&kgf_done, 1, __ATOMIC_RELEASE);
+     thread_wakeup((event_t)&kgf_done);
+@@ -481,7 +499,7 @@
+         return failed;
+     }
+     auto *ring = (volatile uint32_t *)kvg_engine.backing.region[0].cpu;
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     const uint64_t begin = mach_absolute_time();
+     uint32_t reason = KGFR_ACCESS;
+     int error = KGFGate(r);
+@@ -517,7 +535,7 @@
+         }
+     }
+     KGFStat(&r->stats[KGF_STAT_SUBMIT], KGFNs(begin, mach_absolute_time()));
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     return error ? KGFFail(r, reason, error) : 0;
+ }
+ 
+@@ -537,7 +555,7 @@
+ {
+     kebab_gpu_irq_sample settled = {};
+     kebab_gpu_irq_gic line = {};
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     int error = KGQWrite(KGQ_RBBM_INT_CLEAR_CMD, KEBAB_GPU_IRQ_TS_BIT);
+     if (!error) {
+         error = KGQWrite(KCP_RBBM_INT_0_MASK, KEBAB_GPU_IRQ_TS_BIT);
+@@ -556,7 +574,7 @@
+         }
+         IODelay(1);
+     }
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     if (error) {
+         return KGFFail(r, KGFR_ACCESS, error);
+     }
+@@ -692,7 +710,7 @@
+ KGFRestore(kebab_gpu_fence_observation *r)
+ {
+     kebab_spi_disable(KEBAB_GPU_IRQ_INTID, true);
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     int error = kgf_mask_set ? KGQWrite(KCP_RBBM_INT_0_MASK, 0) : 0;
+     if (!error) {
+         error = KGQWrite(KGQ_RBBM_INT_CLEAR_CMD, KEBAB_GPU_IRQ_TS_BIT);
+@@ -700,7 +718,7 @@
+     if (!error) {
+         error = KGQSample(&r->final);
+     }
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     /* The GIC needs no gate: read even if the GPU refused, until a pending level drops (bounded) */
+     int gic = KGQGic(&r->final_gic);
+     for (r->restore_polls = 0; !gic && (r->final_gic.pending || r->final_gic.active) &&
+--- a/iokit/Kernel/arm/KebabNativeA650GpuVm.h
++++ b/iokit/Kernel/arm/KebabNativeA650GpuVm.h
+@@ -42,16 +42,18 @@
+   if(!KebabGmuRootAllowed(region,off)&&off!=0x7100c&&off!=0x71154)return 22;
+   if(off<0x1000){i=1;base=0;}else if(off>=0x52000&&off<0x53000){i=2;base=0x52000;}else {i=0;base=0x70000;}
+  }else return 22;
+- if(!n || !n->clock[i])return 95;*out=*(volatile const uint32_t*)(n->clock[i]+off-base);return 0;
++ if(!n || !n->clock[i])return 95;*out=KGWRead32(i==3?KGW_CC:KGW_GCC,n->clock[i]-base,off);return 0;   /* kebab 0066: recorded */
+ }
+ static int KVGNativeClockBarrier(void*)
+ {
+  if(KFNativeWorker(NULL))return 95;
++ KGWEnter(KGW_BARRIER,1);
+ #if defined(__aarch64__)
+  __asm__ volatile("dsb sy":::"memory");
+ #else
+  OSMemoryBarrier();
+ #endif
++ KGWLeave();
+  return 0;
+ }
+ static uint64_t KVGNativeNow(void*)
+@@ -100,9 +102,9 @@
+ static void KVGNativeUnmap(void*cookie)
+ {auto*n=(KVGNative*)cookie;n->base=0;if(n->mapping){n->mapping->release();n->mapping=NULL;}if(n->registers){n->registers->release();n->registers=NULL;}}
+ static int KVGNativeRead32(void*cookie,uint32_t off,uint32_t*out)
+-{auto*n=(KVGNative*)cookie;if(!out||!n->base||!KVGReadAllowed(off,0)||kebab_a650_gpu_vm_ready_locked(&n->owner))return KG_CLOSED;*out=*(volatile const uint32_t*)(n->base+off);return 0;}
++{auto*n=(KVGNative*)cookie;if(!out||!n->base||!KVGReadAllowed(off,0)||kebab_a650_gpu_vm_ready_locked(&n->owner))return KG_CLOSED;*out=KGWRead32(KGW_SMMU,n->base,off);return 0;}
+ static int KVGNativeRead64(void*cookie,uint32_t off,uint64_t*out)
+-{auto*n=(KVGNative*)cookie;if(!out||!n->base||!KVGReadAllowed(off,1)||kebab_a650_gpu_vm_ready_locked(&n->owner))return KG_CLOSED;*out=*(volatile const uint64_t*)(n->base+off);return 0;}
++{auto*n=(KVGNative*)cookie;if(!out||!n->base||!KVGReadAllowed(off,1)||kebab_a650_gpu_vm_ready_locked(&n->owner))return KG_CLOSED;*out=KGWRead64(KGW_SMMU,n->base,off);return 0;}
+ static int KVGNativeWrite32(void*cookie,uint32_t off,uint32_t value)
+ {
+  auto*n=(KVGNative*)cookie;if(!KebabA650GpuVmNativeQualified || !n->base || !n->owner.published || !KVGWriteAllowed(off,0) || kebab_a650_gpu_vm_ready_locked(&n->owner))return KG_CLOSED;
+--- a/iokit/Kernel/arm/KebabNativeA650GxOff.h
++++ b/iokit/Kernel/arm/KebabNativeA650GxOff.h
+@@ -159,7 +159,7 @@
+     if (!kcp_native.base || word >= 0x10000u) {
+         return 95;
+     }
+-    *out = *(volatile const uint32_t *)(kcp_native.base + word * 4);
++    *out = KGWRead32(KGW_GPU, kcp_native.base, word * 4);      /* kebab 0066: recorded */
+     return 0;
+ }
+ 
+@@ -183,7 +183,7 @@
+     if (!base || off >= limit || (off & 3u)) {
+         return 95;
+     }
+-    *out = *(volatile const uint32_t *)(base + off);
++    *out = KGWRead32(space == KGX_GMU ? KGW_GMU : space == KGX_CC ? KGW_CC : KGW_RSCC, base, off);   /* kebab 0066 */
+     return 0;
+ }
+ 
+--- a/iokit/Kernel/arm/KebabNativeA650Map.h
++++ b/iokit/Kernel/arm/KebabNativeA650Map.h
+@@ -122,7 +122,9 @@
+ static void
+ KGMClean(uintptr_t cpu, uint32_t bytes)
+ {
++    KGWEnter(KGW_FLUSH, bytes);         /* kebab 0066: recorded */
+     flush_dcache((vm_offset_t)cpu, bytes, 0);
++    KGWLeave();
+     KCPNativeBarrier(&kcp_native);
+ }
+ #endif /* !KGM_HOST */
+--- a/iokit/Kernel/arm/KebabNativeA650Recover.h
++++ b/iokit/Kernel/arm/KebabNativeA650Recover.h
+@@ -162,9 +162,9 @@
+ static int
+ KGRSample(kebab_gpu_irq_sample *s)
+ {
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     const int error = KGQSample(s);
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     return error;
+ }
+ 
+@@ -356,7 +356,7 @@
+ static int
+ KGRMask(kebab_gpu_recover_round *x, kebab_gpu_fence_observation *r, kebab_gpu_irq_sample *s)
+ {
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     int error = KGQWrite(KCP_RBBM_INT_0_MASK, 0);
+     if (!error) {
+         error = KGQWrite(KGQ_RBBM_INT_CLEAR_CMD, KEBAB_GPU_IRQ_TS_BIT);
+@@ -364,7 +364,7 @@
+     if (!error) {
+         error = KGQSample(s);
+     }
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     int gic = KGQGic(&r->final_gic);
+     for (x->close_polls = 0; !gic && (r->final_gic.pending || r->final_gic.active) && x->close_polls < KGQ_POLLS;
+         ++x->close_polls) {
+@@ -420,7 +420,7 @@
+ {
+     int error = 0;
+     if (x->kind != KGR_KIND_HANG) {
+-        IOLockLock(kgf_lock);
++        KGFLock();
+         error = KHO_VM_R32(&kvg_native.owner, 0x48, &x->gfsr_before);
+         if (!error) {
+             error = KHO_VM_R32(&kvg_native.owner, 0x9058, &x->fsr_before);
+@@ -439,7 +439,7 @@
+         if (!error) {
+             error = KHO_VM_R32(&kvg_native.owner, 0x48, &x->gfsr_after);
+         }
+-        IOLockUnlock(kgf_lock);
++        KGFUnlock();
+         x->ack_error = (uint32_t)error;
+         if (!error && (KFContextFaultBits(x->fsr_after) || x->gfsr_after)) {
+             error = EIO;
+@@ -693,9 +693,9 @@
+     }
+     if (!error) {
+         const uint64_t begin = mach_absolute_time();
+-        IOLockLock(kgf_lock);
++        KGFLock();
+         error = KGRRestartLocked(d, x, k);
+-        IOLockUnlock(kgf_lock);
++        KGFUnlock();
+         if (!error) {
+             error = KGRAwaitInit(d, x);
+         }
+--- a/iokit/Kernel/arm/KebabNativeA650Render.h
++++ b/iokit/Kernel/arm/KebabNativeA650Render.h
+@@ -4,6 +4,7 @@
+ 
+ #include "KebabA650RenderNative.h"
+ #include <kern/KebabA650RenderBinding.h>
++#include "KebabNativeA650Where.h"       /* kebab 0066 */
+ 
+ static KebabA650RenderObservation *kar_observation;
+ static uint32_t kar_once;
+@@ -13,7 +14,7 @@
+ static uint32_t
+ KARReadGpu(uint32_t word)
+ {
+-    return *(volatile const uint32_t *)(kcp_native.base + word * 4);
++    return KGWRead32(KGW_GPU, kcp_native.base, word * 4);      /* kebab 0066: recorded */
+ }
+ 
+ static void
+--- a/iokit/Kernel/arm/KebabNativeA650Reset.h
++++ b/iokit/Kernel/arm/KebabNativeA650Reset.h
+@@ -68,7 +68,7 @@
+ static int
+ KGZAck(kebab_gpu_reset_event *e)
+ {
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     int error = KHO_VM_R32(&kvg_native.owner, 0x48, &e->gfsr);
+     if (!error) {
+         error = KHO_VM_R32(&kvg_native.owner, 0x9058, &e->fsr_before);
+@@ -87,7 +87,7 @@
+             error = EIO;
+         }
+     }
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     return error ? KGZEvent(e, KGZE_ACK, error) : 0;
+ }
+ 
+@@ -96,7 +96,7 @@
+ static int
+ KGZMask(kebab_gpu_reset_event *e, kebab_gpu_fence_observation *r)
+ {
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     int error = KGQWrite(KCP_RBBM_INT_0_MASK, 0);
+     if (!error) {
+         error = KGQWrite(KGQ_RBBM_INT_CLEAR_CMD, KEBAB_GPU_IRQ_TS_BIT);
+@@ -104,7 +104,7 @@
+     if (!error) {
+         error = KGQSample(&r->final);
+     }
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     kebab_gpu_irq_gic g = {};
+     int gic = KGQGic(&g);
+     for (uint32_t polls = 0; !gic && (g.pending || g.active) && polls < KGQ_POLLS; ++polls) {
+@@ -130,13 +130,13 @@
+ KGZCheckUp(kebab_gpu_reset_event *e)
+ {
+     uint64_t live = 0;
+-    IOLockLock(kgf_lock);
++    KGFLock();
+     int error = KCPNativeGate(&kcp_native);
+     if (!error) {
+         e->apriv = KARReadGpu(KCP_CP_APRIV_CNTL);
+         error = KVGNativeRead64(&kvg_native, 0x9020, &live);
+     }
+-    IOLockUnlock(kgf_lock);
++    KGFUnlock();
+     const uint64_t want = kvg_space_ttbr0 ? kvg_space_ttbr0 : kuc_kernel_ttbr0;
+     if (!error && (e->apriv != 0x6e || ((live ^ want) & (KG_PTE_PA | 0xffff000000000000ULL)) ||
+         ((live ^ e->ttbr0) & (KG_PTE_PA | 0xffff000000000000ULL)))) {
+@@ -198,9 +198,9 @@
+         error = KGZMask(e, r);
+     }
+     if (!error) {
+-        IOLockLock(kgf_lock);
++        KGFLock();
+         error = KVGNativeRead64(&kvg_native, 0x9020, &live);
+-        IOLockUnlock(kgf_lock);
++        KGFUnlock();
+         e->ttbr0 = live;
+         if (error) {
+             KGZEvent(e, KGZE_CHECK, error);
+--- a/iokit/Kernel/arm/KebabNativeA650Where.h
++++ b/iokit/Kernel/arm/KebabNativeA650Where.h
+@@ -0,0 +1,93 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef KEBAB_NATIVE_A650_WHERE_H
++#define KEBAB_NATIVE_A650_WHERE_H
++/*
++ * kebab 0066: where the GPU driver's threads are in their accesses to the GPU's registers, for a
++ * report when one never ends. Runs 93 and 94: GPURESET, sent while iOS was starting, hung at the
++ * watchdog's look at the CP's position (taking kgf_lock, the cheap gate's reads or the CP's
++ * registers: the trace could not tell which).
++ *
++ * Each read of the GPU's registers (the GPU, its SMMU, the GMU and CX block, the GPU's clock
++ * controller, the RSCC), each read of GCC by the driver, each wait for kgf_lock and each cache flush
++ * and barrier records, before it starts, its site, its offset, its CPU and the time, and clears the
++ * site when it ends. Three slots: the driver thread (KGFThread), the other threads (the console's
++ * GPU commands, the boot chain) and interrupt context. Memory only; kgf_lock's holder too.
++ * kebab_gpu_where_check() (KebabGpuFirstAttachNative.cpp), on the console thread, reports an access
++ * that has not ended. Nothing on the host.
++ */
++enum : uint32_t {
++    KGW_NONE, KGW_GPU, KGW_SMMU, KGW_GMU, KGW_CC, KGW_RSCC, KGW_GCC, KGW_LOCK, KGW_FLUSH, KGW_BARRIER,
++    KGW_SITES
++};
++enum : unsigned { KGW_DRIVER, KGW_COMMAND, KGW_INTERRUPT, KGW_SLOTS };
++
++#if defined(KERNEL) && !defined(KGF_HOST)
++#include <kern/cpu_number.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <mach/mach_time.h>
++
++struct KGWSlot {
++    uint32_t site, arg, cpu, count;     /* the access under way (KGW_NONE: none); accesses begun */
++    uint64_t since;                     /* when it began */
++    uint32_t last_site, last_arg;       /* the access before it, and when that ended */
++    uint64_t left;
++};
++static KGWSlot kgw_slot[KGW_SLOTS];
++static thread_t kgw_driver;             /* KGFThread, while it runs */
++static uint32_t kgw_holder;             /* kgf_lock's holder: its slot + 1, 0 for none */
++
++static inline unsigned
++KGWSlotOf(void)
++{
++    if (ml_at_interrupt_context()) {
++        return KGW_INTERRUPT;
++    }
++    return current_thread() == __atomic_load_n(&kgw_driver, __ATOMIC_RELAXED) ? KGW_DRIVER : KGW_COMMAND;
++}
++static inline void
++KGWEnter(uint32_t site, uint32_t arg)
++{
++    KGWSlot *s = &kgw_slot[KGWSlotOf()];
++    s->arg = arg;
++    s->cpu = (uint32_t)cpu_number();
++    s->since = mach_absolute_time();
++    __atomic_store_n(&s->count, s->count + 1, __ATOMIC_RELAXED);
++    __atomic_store_n(&s->site, site, __ATOMIC_RELEASE);
++}
++static inline void
++KGWLeave(void)
++{
++    KGWSlot *s = &kgw_slot[KGWSlotOf()];
++    s->last_site = s->site;
++    s->last_arg = s->arg;
++    s->left = mach_absolute_time();
++    __atomic_store_n(&s->site, (uint32_t)KGW_NONE, __ATOMIC_RELEASE);
++}
++#define KGWHold(on) __atomic_store_n(&kgw_holder, (on) ? KGWSlotOf() + 1 : 0u, __ATOMIC_RELAXED)
++#define KGWSetDriver(thread) __atomic_store_n(&kgw_driver, (thread), __ATOMIC_RELAXED)
++#else
++#define KGWEnter(site, arg) do { } while (0)
++#define KGWLeave() do { } while (0)
++#define KGWHold(on) do { } while (0)
++#define KGWSetDriver(thread) do { } while (0)
++#endif
++
++/* One register read at base + off, recorded with its offset */
++static inline uint32_t
++KGWRead32(uint32_t site, uintptr_t base, uint32_t off)
++{
++    KGWEnter(site, off);
++    const uint32_t v = *(volatile const uint32_t *)(base + off);
++    KGWLeave();
++    return v;
++}
++static inline uint64_t
++KGWRead64(uint32_t site, uintptr_t base, uint32_t off)
++{
++    KGWEnter(site, off);
++    const uint64_t v = *(volatile const uint64_t *)(base + off);
++    KGWLeave();
++    return v;
++}
++#endif
