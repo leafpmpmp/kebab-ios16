@@ -2892,6 +2892,36 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - Step 2: the trust tool's `--owner` module with the two cdhashes above, plus a check that it loaded.
   - Step 3: the overlay patch, and a maintenance boot to stage the bundle on Data. It is a new kind of hardware write, so it is asked for first.
 
+**Stage 3 step 2: the owner trust module and its load check (2026-12-11; owner: "Yes, start step 2").** Built on the Mac; nothing on the phone yet.
+- **The module** (`tools/kebab-trust-bundle.py --owner MACHO...`):
+  - The tool computes each file's cdhash from its single CodeDirectory (thin arm64, SHA-256, ad hoc) and checks it against what codesign reports.
+  - One version-2 module follows Apple's three. It holds 2 entries: the plug-in `8154aa74…` and Turnip `e148c441…`.
+  - Each entry has hash type 2, flags 0 and constraint category 0, the form 219 of Apple's own entries take.
+  - Its UUID (`57e41fc9…`) is derived from its entries and checked against the other modules' UUIDs.
+  - The tool refuses a cdhash that Apple's modules already hold, or one given twice. Checked: a non-Mach-O file, a fat Mach-O, and the same file twice are all refused, with nothing written.
+  - The result, `work/payload/kernel.macho-app-owner1.trustcache`: 68,588 B, `8ea79ace…`. Its modules hold 2,760 + 61 + 30 + 2 entries, at offsets 20 / 66,284 / 67,772 / 68,516. It passes the ValidTrustCaches port.
+  - Without `--owner`, the tool still writes today's bundle byte for byte (`2d97b2a4…`).
+  - Record: `build-records/trust-bundle-owner1.json`.
+- **0071, the load check** (`tools/patch-kebab-trust-report.py`, `local-changes/0071-kebab-trust-report.patch`).
+  - The loader now records what it did with each of the first 8 external modules: the type it loaded it as, and loaded, skipped or failed (with the TCReturn).
+  - Console `TRUST?` (127, read-only, no GPU) prints AMFI's trust cache interface version, the runtime's settings and each module's record.
+  - For each loaded module it then asks the runtime about the first and last cdhash, through `query_trust_cache()` as code signing does. It asks once with the static query (which includes engineering trust caches) and once with the query of all types.
+  - Each answer names the module that answered, its type, and the entry's hash type, flags and category. An all-zero cdhash, which no module holds, is the control.
+  - **Host test:** the code compiled against a fake runtime that searches the real four-module bundle (static modules first, then engineering). Five cases: all loaded; module 3 failing; engineering not allowed; no runtime; none attempted. All print as intended (Apple's entries found in their own modules, the control absent), clean under ASan and UBSan.
+  - **Build:** kernel 101 = kernel 100 + 0071 (unmuted `a85ccce8…`). No warning on a 0071 line. A missing prototype and a `%u` given an `int` were found in the first builds and fixed. The two files' compiles interleave in the log, so the last build changed only `kern_trustcache.c`, giving a clean list.
+- **Run 103's image:** `out/kebab-p101trust2.img` (`629d5cfa…`).
+  - Run 102's arguments, ADT (switch 2) and UEFI, with kernel 101 and the four-module bundle. Its payload differs from run 102's only in the kernel and the trust cache.
+  - The boot image tool first rebuilt run 102's image byte for byte from its payload.
+  - Record: `build-records/payload-p101trust2.json`.
+- **Run 103 (to be asked for):** flash, a fresh boot, then `TRUST?`.
+  - It passes if:
+    - 4 modules are recorded, with module 3 loaded as engineering with 2 entries;
+    - both owner cdhashes are answered by module 3 (engineering, hash 2, flags 0, category 0) with both queries;
+    - the control is absent;
+    - the boot is otherwise as in run 102.
+  - If module 3 failed, its TCReturn says why.
+  - It cannot show whether AMFI treats the entries as platform code when they run; that is step 5.
+
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
 Sources: our device tree (`work/wifi-research/kebab-live.dts`), the fork's `docs/BLUETOOTH-*-20261031.md` and kernel tree, and the OnePlus 8 port's `docs/subsystems/power.md` and `bluetooth.md` (fetched read-only; its `HKBattery.cpp`, `instantnoodle_battery.c`, `hk_bt.c` aren't in our checkout).
