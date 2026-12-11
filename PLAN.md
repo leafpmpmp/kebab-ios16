@@ -2978,6 +2978,19 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **104a, the staging boot (a new kind of write: our own files to Preboot).** Flash the staging image. Expect the three `KEBAB GPU OVERLAY STAGE:` lines ending in `PASS (7 names listed)`, then the deliberate panic. If boot_b is not where the reader expects, or anything fails a check, the boot panics with `kebab APFS probe failed: N` and nothing is written.
   - **104b, the normal boot.** Flash the normal image. Expect `KEBAB GPU OVERLAY: generation 1, … mounted`. Console `OVERLAY?` and `ACCEL?` only; no GPU command. The GPU chain and GPUSERVE run at boot as in run 103; switch 1 publishes no plug-in names, so nothing loads the plug-in.
   - **Then step 5** (switch 2, the plug-in's self-test in backboardd), a GPU step, asked for separately.
+- **Run 104a** (owner: "Yes, run 104a and 104b"; `out/kebab-p102stage1.img`, 88,793,088 B flashed to boot_b; `logs/p104a.log`, 13:04): **passed.**
+  - Preboot mounted read-write, and the earlier proof re-read passed. Then the cryptex mount directories (PASS).
+  - LU4 answered TEST UNIT READY first time. The only unit attention was start-up's usual one on LUN 0.
+  - boot_b read as 100,663,296 bytes (as the record says), with the boot image header seen. The compressed SHA-256 matched, and so did the archive against the manifest and every file's SHA-256.
+  - `WRITTEN (0) under /private/preboot/.hios-gpu-1: directories 3 made, 0 there; files 5 written (42222611 bytes)`. The every-boot check of what was written: `PASS (7 names listed)`.
+  - Durable flush filesystem=0 UFS=0, then the deliberate panic: `KEBAB GPU OVERLAY: staged on Preboot, durable; no userland started (kebab 0072)`.
+- **Run 104b** (`out/kebab-p102overlay1.img`, switch 1; `logs/p104b.log`, 13:08): **passed.**
+  - Just before launchd: `KEBAB GPU OVERLAY: generation 1, 7 entries, 42222611 bytes of files: mounted; check 728882 us, mount 2972 us; 7 names listed`.
+  - **`OVERLAY?`:** the same report as the host test. `/System/Library/Extensions` is bindfs with flags 0x39 (read-only, nosuid, nodev, union), at the mount's root. All 7 entries are served by the overlay with their modes and sizes. Apple's `AGXMetalA11.bundle/Info.plist` still comes from the System volume.
+  - **`ACCEL?`:** switch 1, `AGXAccelerator`, no plug-in names, no opens. With no names published, nothing tried to load the plug-in.
+  - The rest of the boot is as run 103's: the chain passed its 21 steps (717 ms), then GPUSERVE returned 0 (`ms=1674`). The Wi-Fi hardware came up with the same lines as run 103. No panic.
+  - **Cost:** the check reads and hashes 42 MB before launchd, which took 0.73 s on the phone. It reads with `IO_NOCACHE`, so the plug-in's later loads read the files again. Worth revisiting only if the start-up time matters.
+- **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
