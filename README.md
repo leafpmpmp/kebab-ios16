@@ -33,7 +33,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 | Path | What |
 |---|---|
 | `PLAN.md` | The route map and the full progress log, phase by phase |
-| `tools/` | Image tools (`kebab-adt.py`, `kebab-payload.py`, `kebab-bootimg.sh`, `kebab-trust-bundle.py`, `kebab-gpu-overlay.py`, `kebab-boot-tail.py`, `kebab-userdata.py`, …), console and capture (`kebab-console.py`, `kebab-capture.py`), offline-Setup helpers, the compat-patch generators (`patch-kebab-*.py`) and the C sources they add (`kebab_wifi_*.c`, `kebab_lx.c`), and the ath11k build (`kebab-mk-ath11k.sh`) |
+| `tools/` | Image tools (`kebab-adt.py`, `kebab-payload.py`, `kebab-bootimg.sh`, `kebab-trust-bundle.py`, `kebab-gpu-overlay.py`, `kebab-boot-tail.py`, `kebab-userdata.py`, …), console and capture (`kebab-console.py`, `kebab-capture.py`), offline-Setup helpers, the compat-patch generators (`patch-kebab-*.py`) and the C sources they add (`kebab_wifi_*.c`, `kebab_lx.c`), the ath11k build (`kebab-mk-ath11k.sh`), and host tests (`host-tests/gpu-overlay/`: the overlay's staging and mount against a stand-in VFS) |
 | `local-changes/` | The generated patches: `0006`–`0082` for the kernel, `lx-*` for the Wi-Fi runtime (applied by `kebab-mk-ath11k.sh`), `hj-*` for houji's GPU userland (Turnip and the Metal plug-in, built by `kebab-build-turnip.py` and houji's `build-metal.py`), plus the UEFI, DarwinBoot and Preboot diffs |
 | `build-records/` | One JSON per boot image: kernel arguments, hashes of the kernel, ADT and trust cache. `stage3-userland-*.json`: the GPU userland builds' hashes and cdhashes |
 | `owner/` | The owner-manifest (the private platform seed next to it is not committed) |
