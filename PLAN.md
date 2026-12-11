@@ -3392,6 +3392,27 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **A speed lead, whatever the black was:** every command buffer that uses a shadow copies it in whole, since host pages carry no log of their writes. 2.74 G texels in about two minutes is some 20 M texels (about 80 MB) a second of copying for textures that could be read in place if the rows lay at a pitch Turnip takes.
   - **Why is it normal now?** hj-0003 changes no path a texture takes, and the warnings and shadows are as in run 117. The one behaviour it adds: every 6 s the status thread calls `Device::work_counts()`, which first lowers what open render encoders logged (`DeferredEncoders::lower_all`: drains each slot on the calling thread, then settles the commits). Either that unsticks work the cover sheet waits for, or the black does not happen on every boot.
   - **Next, to be asked:** run 119 = run 117's image (generation 3, the plug-in without hj-0003; generation 3 is still on Preboot), the owner pulls the sheet; then run 120 = run 118b's image again, the same. Black then normal says it is the plug-in change; anything else says the black comes and goes. No build either way.
+- **Runs 119 and 120: the black comes and goes between boots** (owner: "Yes, run 119 and 120"). No build; each image flashed to boot_b as before.
+  - **Run 119** (run 117's image `out/kebab-p113g3.img`, generation 3, the plug-in without hj-0003; `logs/p119.log`): the owner: **"Black"**. Generation 3 mounted, 21 steps passed, backboardd (57) made its device. After the pulls (160 s): 270 commits, 20,284 submissions all retired, no fault, no recovery, no panic; 123 warnings, the last the layout refusal; 64 read-only imports, none refused.
+  - **Run 120** (run 118b's image again, `out/kebab-p113g4.img`; `logs/p120.log`): the owner: **"Black"**. The same image that was normal in 118b. Generation 4 mounted, the same boot; no fault, no recovery, no panic.
+  - **So hj-0003 is not the fix**: of the boots with the GPU path, 118b alone was normal. The black depends on something that differs from boot to boot.
+  - **118b (normal) against 120 (black), the same image, after the pulls:**
+
+    | | 118b normal | 120 black |
+    |---|---|---|
+    | commits | 245 | 145 |
+    | textures in place (pitched) | 60 (10) | 59 (10) |
+    | shadows | 93 | 102 |
+    | shadow causes: pitch / render target / placement | 74 / 8 / 6 | 85 / 8 / 4 |
+    | shadow copies; texels in; back | 8,546; 2.74 G; 21,924,000 | 6,055; 1.94 G; 21,924,000 |
+    | linear `A8Unorm` / `RGBA8Unorm` / `RGBA16Float` / `BGRA8Unorm` / `RG8Unorm`; surfaces `BGRA8Unorm` | 78 / 30 / 15 / 11 / 5; 8 | 85 / 30 / 16 / 11 / 5; 8 |
+    | warnings past the six slots | 95 | 106 |
+    | pipelines made; longest | 77; 1.30 s | 78; 1.52 s |
+    | read-only imports (file-backed copied, pinned) | 53 (36, 17) | 53 (36, 17) |
+
+    The texture paths, formats, causes and imports are alike, the copies back to the caller's memory equal to the texel. **These counts do not tell a black boot from a normal one.**
+  - **A lead that does vary with timing: draws metal2vulkan records as nothing.** Under its default `PipelineWaitPolicy::Bounded` a draw whose pipeline is still being made 4.5 s after its command buffer's commit records as nothing (`render/pending.rs`), as does one whose making failed; counted (`WorkCounts::draws_dropped_still_making`, `draws_dropped_unmade`) and announced as a warning (`draw-dropped-still-making`). A draw whose own pipeline is not made yet may also draw with its key's general form meanwhile (`residual_form_draws`), and a later color group skips a draw that writes none of its colors (`color_group_draws_skipped`). Pipelines here take up to 1.5 s each, 1.9 to 6.4 s in all, on the device's pool. hj-0003 reads none of these counts, and its warning slots were full before any pull, so a `draw-dropped-still-making` warning would only have counted in `wk+`.
+  - **Next, to be asked:** hj-0004, the same kind of diagnostic build (no GPU command): the dropped-draw, general-form, skipped-draw and pool-busy counts in a row; the warning slots keep only warnings after backboardd's first commit (the one-time device notices are counted apart), so each pull's warning kinds are named. Overlay generation 5, owner module 4. Then the owner pulls the sheet on a black boot.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
