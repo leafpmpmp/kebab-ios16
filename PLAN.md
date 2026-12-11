@@ -2908,7 +2908,7 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - For each loaded module it then asks the runtime about the first and last cdhash, through `query_trust_cache()` as code signing does. It asks once with the static query (which includes engineering trust caches) and once with the query of all types.
   - Each answer names the module that answered, its type, and the entry's hash type, flags and category. An all-zero cdhash, which no module holds, is the control.
   - **Host test:** the code compiled against a fake runtime that searches the real four-module bundle (static modules first, then engineering). Five cases: all loaded; module 3 failing; engineering not allowed; no runtime; none attempted. All print as intended (Apple's entries found in their own modules, the control absent), clean under ASan and UBSan.
-  - **Build:** kernel 101 = kernel 100 + 0071 (unmuted `a85ccce8…`). No warning on a 0071 line. A missing prototype and a `%u` given an `int` were found in the first builds and fixed. The two files' compiles interleave in the log, so the last build changed only `kern_trustcache.c`, giving a clean list.
+  - **Build:** kernel 101 = kernel 100 + 0071 (unmuted `a85ccce8…`). **(Found after run 104b: it was linked without the Wi-Fi driver, `ath11k.o`; see "Wi-Fi lost in runs 103–104b" below.)** No warning on a 0071 line. A missing prototype and a `%u` given an `int` were found in the first builds and fixed. The two files' compiles interleave in the log, so the last build changed only `kern_trustcache.c`, giving a clean list.
 - **Run 103's image:** `out/kebab-p101trust2.img` (`629d5cfa…`).
   - Run 102's arguments, ADT (switch 2) and UEFI, with kernel 101 and the four-module bundle. Its payload differs from run 102's only in the kernel and the trust cache.
   - The boot image tool first rebuilt run 102's image byte for byte from its payload.
@@ -2926,6 +2926,7 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - `ACCEL?`: the same first report as run 102. backboardd and runningboardd made type-1 opens, both refused. The core is serving, 20009 of 20009 fences retired, no recoveries. The swap hook ran twice, on the fast path.
     - No panic, no lost console output.
     - The chain took 702 ms (run 102: 289 ms), with the extra time in LOWDMARW, ZAPSTAGE, ZAPAUTH and GPURENDER. This is not new: across runs 86–103 the chain took either about 250–290 ms or about 700–730 ms, and most of runs 87–100 took the slow one.
+  - **Missed at the time:** Wi-Fi did not start. The log says `THE DRIVER IS NOT BUILT IN` and has no join; kernel 101 was built without `ath11k.o`.
   - **Not shown:** whether AMFI treats the entries as platform code when the files run. That is step 5, once step 3 has put them under `/System/Library/Extensions`.
   - **Next:** step 3, the overlay. Its maintenance boot stages the bundle on Data, a new kind of hardware write, so it is asked for first.
 
@@ -2964,7 +2965,7 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Every boot:** refused with Preboot read-write; mounted; `OVERLAY?`; the target busy (already mounted); the mount failing; a mount without `MNT_UNION` (unmounted); the same with the unmount failing (the panic).
   - **Ten changes on Preboot, each refused at its own step, nothing mounted:** a changed byte (SHA-256), an extra name in a subdirectory and in the root (listing), a missing file (listing), a file's mode and a directory's (mode), another owner (owner), a second link (links), a symbolic link (lookup) and a file in place of a directory (type). Then mounted again once undone. Staging over a file with other bytes is refused; another generation finds nothing; a refused manifest mounts nothing.
   - No allocation and no vnode is left held after any case.
-- **Build:** kernel 102 = kernel 101 + 0072 (unmuted `0a3d11a7…`, `out/prelink-run102-unmuted.bin`; prelink checks passed).
+- **Build:** kernel 102 = kernel 101 + 0072 (unmuted `0a3d11a7…`, `out/prelink-run102-unmuted.bin`; prelink checks passed). Like kernel 101, it was linked without the Wi-Fi driver.
   - The five changed files compile in parallel and their warnings interleave, so they were compiled again one at a time (`logs/kernel-102w.log`).
   - No warning on any line 0072 adds to the four existing files, and none in the format header. In the new file, only the classes every kebab file gets from XNU's allocation macros, plus `-Wallocator-wrappers` on the zlib allocator, which is the same function as `app_zalloc()` in `kebab_app_cryptex.c`.
   - That second build did not reproduce the kernel byte for byte (`4fbd0e4f…` against `b2d547b0…`), so the images use the first build's, unmuted before it ran.
@@ -2988,8 +2989,17 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - Just before launchd: `KEBAB GPU OVERLAY: generation 1, 7 entries, 42222611 bytes of files: mounted; check 728882 us, mount 2972 us; 7 names listed`.
   - **`OVERLAY?`:** the same report as the host test. `/System/Library/Extensions` is bindfs with flags 0x39 (read-only, nosuid, nodev, union), at the mount's root. All 7 entries are served by the overlay with their modes and sizes. Apple's `AGXMetalA11.bundle/Info.plist` still comes from the System volume.
   - **`ACCEL?`:** switch 1, `AGXAccelerator`, no plug-in names, no opens. With no names published, nothing tried to load the plug-in.
-  - The rest of the boot is as run 103's: the chain passed its 21 steps (717 ms), then GPUSERVE returned 0 (`ms=1674`). The Wi-Fi hardware came up with the same lines as run 103. No panic.
+  - The rest of the boot is as run 103's: the chain passed its 21 steps (717 ms), then GPUSERVE returned 0 (`ms=1674`). No panic.
+  - **Wi-Fi did not work, as in run 103** (owner: the toggle is on, no network is listed, and tapping it flips it straight back on). The Wi-Fi hardware lines are there, but so is `THE DRIVER IS NOT BUILT IN`.
   - **Cost:** the check reads and hashes 42 MB before launchd, which took 0.73 s on the phone. It reads with `IO_NOCACHE`, so the plug-in's later loads read the files again. Worth revisiting only if the start-up time matters.
+- **Wi-Fi lost in runs 103–104b (found 2026-12-11 after run 104b; owner: "Wi-Fi is broken, indeed").**
+  - **What the owner saw:** the toggle is on, no network is listed, and tapping it flips it straight back on.
+  - **Not the overlay.** Runs 100–102 each show a join (the `ASSOCIATE_RESULT` answer) and about 350 scan lines. Runs 103 and 104b show no join, 2 scan lines and 10 fewer `KEBAB WIFI` lines. Both say `THE DRIVER IS NOT BUILT IN: this kernel was linked without ath11k.o`.
+  - **Cause: my build commands.** The Wi-Fi driver is linked only through `XNU_EXTRA_LD_ARCHIVES` (line 938 above). Kernels 90–100 were built as `XNU_EXTRA_LD_ARCHIVES=$HOME/kebab/work/ath11k/out/ath11k.o bash rebuild.sh N`; kernels 101 and 102 were built without the variable. Kernel 100 has 805 `ath11k_` symbols; kernel 102 has none.
+  - **Guard:** the Mac's `~/kebab/rebuild.sh` (not in the repo; the old copy is `work/rebuild.sh.before-k103`) now defaults `XNU_EXTRA_LD_ARCHIVES` to that object and refuses to start if a named link input is missing. After the link it fails the build (`BUILD_EXIT=2`) if `kernel.macho` has fewer than 100 `ath11k_` symbols, and otherwise logs `ATH11K_SYMBOLS=N`.
+  - **Kernel 103** = kernel 102 relinked with the driver (`kebab_lx.c` touched to force the relink, as line 1155 says). Only `kebab_lx.o` recompiled; it has 805 `ath11k_` symbols; prelink checks passed; unmuted `d6920f03…` (`out/prelink-run103-unmuted.bin`).
+  - **Image:** `out/kebab-p103overlay1.img` (`19165488…`), run 104b's image with kernel 103. Its boot config is identical; the payload differs only in the kernel. Record: `build-records/payload-p103overlay1.json`. The overlay on Preboot stays as staged; no new staging boot is needed.
+  - **Next: run 105**, this image: expect Wi-Fi to join as in run 102, with the overlay mounted as in run 104b.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
