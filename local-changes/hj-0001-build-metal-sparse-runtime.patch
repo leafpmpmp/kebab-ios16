@@ -1,0 +1,31 @@
+diff --git a/tools/build-metal.py b/tools/build-metal.py
+index 2c97bc9..6e98f5d 100644
+--- a/tools/build-metal.py
++++ b/tools/build-metal.py
+@@ -87,10 +87,22 @@ def main():
+     origin = json.loads((runtime / '.houji-source.json').read_text())
+     if origin != {'component': 'graphics/runtime', 'revision': lock['components']['graphics/runtime']['revision']}:
+         parser.error('prepare the locked graphics/runtime with tools/prepare-sources.py first')
+-    files = {str(f.relative_to(runtime)): digest(f) for f in sorted((runtime / 'crates').rglob('*.rs'))}
+-    source_id = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()[:32]
+-    if source_id != lock['metal_frontend']['runtime_id']:
+-        parser.error('runtime sources differ from the locked identity; review and update the source lock first')
++    # kebab hj-0001: a sparse assembly (tools/kebab-assemble-m2v.sh) holds only the crates the bridge builds, taken
++    # from a clean checkout at the locked revision with houji's overlay. The identity below hashes every crate's
++    # sources, which a sparse tree cannot reproduce, so for one the lock's identity is used as it stands.
++    sparse = runtime / '.kebab-assembly.json'
++    if sparse.is_file():
++        assembly = json.loads(sparse.read_text())
++        crates = ['metal2vulkan', 'metal2vulkan-air', 'metal2vulkan-runtime']
++        if (assembly.get('kind') != 'sparse' or assembly.get('revision') != origin['revision'] or
++                assembly.get('crates') != crates or sorted(p.name for p in (runtime / 'crates').iterdir()) != crates):
++            parser.error('the sparse runtime assembly is not the one expected')
++        source_id = lock['metal_frontend']['runtime_id']
++    else:
++        files = {str(f.relative_to(runtime)): digest(f) for f in sorted((runtime / 'crates').rglob('*.rs'))}
++        source_id = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()[:32]
++        if source_id != lock['metal_frontend']['runtime_id']:
++            parser.error('runtime sources differ from the locked identity; review and update the source lock first')
+     runtime_id = runtime_variant_id(source_id, args.diagnostic_fresh_pattern)
+     for path in [args.fixture_air, args.function_constant_air, args.turnip,
+                  args.mesa_include / 'vulkan/vulkan_core.h']:

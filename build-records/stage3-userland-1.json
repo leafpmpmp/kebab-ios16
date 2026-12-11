@@ -1,0 +1,99 @@
+{
+  "what": "stage 3 step 1: Turnip and the NativeAdrenoMetal plug-in, built on the Mac from houji 99beb10 with kebab hj-0001 and hj-0002",
+  "built": "2026-12-11",
+  "phone_accessed": false,
+  "installed": false,
+  "sources": {
+    "houji": {
+      "revision": "99beb109d66d24d3a1780901cb8958ec3fb24b06",
+      "sources.lock.json": "750b0532179e0d4fe417557cff894354757e86a8ff513266036546519360fe3c",
+      "graphics/turnip/patches/local.patch": "fee2537cfe2296a4b0eb5285ac83e31caa80d486d457984834a3eafdb00a5a5a"
+    },
+    "mesa": {
+      "revision": "85fda3b36405bcaea8bffc64aa4f2651dc90770d",
+      "assembled_by": "houji tools/prepare-sources.py graphics/turnip"
+    },
+    "metal2vulkan": {
+      "revision": "219f01365dc4c8eb346816c405b5b17403793764",
+      "runtime_id": "83081656983587ed3113929fc7bd27d7",
+      "assembled_by": "tools/kebab-assemble-m2v.sh (sparse: root files and crates metal2vulkan, -air, -runtime)"
+    },
+    "air_fixtures": {
+      "runtime_examples.ll": "186eea4a11433b2c5be5fd4e540199ef647b631d2280be07ea56937761de6679",
+      "function_constant_interface.ll": "5b11a08f3a82f7b6d2eba8a4b7721635ff7ebb5eb602957c8ebf57992321d13b"
+    }
+  },
+  "kebab_changes": {
+    "hj-0001": "local-changes/hj-0001-build-metal-sparse-runtime.patch: build-metal.py accepts the sparse runtime assembly",
+    "hj-0002": "local-changes/hj-0002-plugin-selftest-backboardd.patch: upstream self-test mode put back; NativeAdrenoMetal.clients = backboardd"
+  },
+  "tools": {
+    "xcode_sdk": "27.2 24B8118",
+    "clang": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+    "rustc": "1.98.0 (88d9e12ae 2026-08-18)",
+    "meson": "1.12.1",
+    "bison": "3.8.2",
+    "glslang": "16.6.0",
+    "llvm_as": "Homebrew LLVM 23.1.6",
+    "target": "arm64-apple-ios16.0"
+  },
+  "turnip": {
+    "bytes": 17275984,
+    "sha256": "5e61ecb080237e27f70ced46f6be291bd9d160473f477d114bfa9fe6f6d4931b",
+    "cdhash": "e148c441389d09d859af2cab45982c1959d0c0c3",
+    "source_id": "02c6ea15a58a65b95205ad999ed207ffe2208ea857905041d7c25fc6089576dd",
+    "abi_sha256": "0a37fb621488b410e2f1206a161e5d537313c2eed7e27bd9c46817c09d81bc13",
+    "install_name": "/usr/lib/libvulkan_freedreno.dylib",
+    "identifier": "org.blu-sharky.turnip",
+    "meson_options": "kebab-build-turnip.py OPTIONS (houji archive/scripts/build-adreno-turnip-ios16.py)"
+  },
+  "air": {
+    "runtime_examples.air": "bb2b1e4063ec680176fca55fde0462556eeffd75edf43c00b80e5acd1276e28a",
+    "function_constant_interface.air": "409ea20220782795c2fc0b77e95b35499eebb2176933e244c519faa86a9fcac1"
+  },
+  "plugin_houji_unchanged": {
+    "NativeAdrenoMetal": {
+      "bytes": 24892976,
+      "sha256": "1b1b4242bafd9b9bba2f5b67f079d4f467de99ad5d8904ecfbc3901fad3cd251",
+      "cdhash": "3cdc14f9afdc6e1cd42e84270f676c3018738ceb"
+    },
+    "clients": 13,
+    "note": "reference build only, not to be installed"
+  },
+  "bundle": {
+    "path": "work/build/metal-kebab/NativeAdrenoMetal.bundle (on the Mac; not in the repository)",
+    "identifier": "org.blu-sharky.NativeAdrenoMetal",
+    "principal_class": "NativeAdrenoMetalDevice",
+    "minimum_os": "16.0",
+    "NativeAdrenoMetal": {
+      "bytes": 24943952,
+      "sha256": "41a8564665c21991bfe9ebbe658548a5084fab7191c659884777dfedfa6dea18",
+      "cdhash": "8154aa745d4a9c275c68cdad68d2e75cab41e465"
+    },
+    "libvulkan_freedreno.dylib": {
+      "bytes": 17275984,
+      "sha256": "5e61ecb080237e27f70ced46f6be291bd9d160473f477d114bfa9fe6f6d4931b",
+      "cdhash": "e148c441389d09d859af2cab45982c1959d0c0c3"
+    },
+    "Info.plist": "52c9659d7d1da9a46aaed8030634cf466d87e89f0a405eeb9bd8925906b4beae",
+    "_CodeSignature/CodeResources": "8af61fc7b9cf4d88d04b7008a4fd3325060f55926edce05ee8f83b9603099e51",
+    "runtime_archive_sha256": "459921c97cc5cc7a16fcb9b7fc355a148facaeb5848432c3f85c2c26b8839460",
+    "NativeAdrenoMetal.clients": {
+      "processes": [
+        "backboardd"
+      ],
+      "sha256": "e21ed31c8482c3fdff78a4d75aa57102e2c6082c87e932f6e05efe006187809b",
+      "beside_the_bundle": true
+    },
+    "turnip_policy": {
+      "render_mode": "sysmem",
+      "default_debug_flags": "sysmem,nocb",
+      "explicit_environment_preserved": true,
+      "hardware_qualified": false
+    }
+  },
+  "owner_trust_module_cdhashes": [
+    "8154aa745d4a9c275c68cdad68d2e75cab41e465",
+    "e148c441389d09d859af2cab45982c1959d0c0c3"
+  ]
+}

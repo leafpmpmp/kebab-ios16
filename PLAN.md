@@ -2847,6 +2847,50 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   7. Homebrew (no auto-update, no other upgrades, no analytics): bison 3.8.2 (keg-only, not linked), glslang 16.6.0 (not 16.7.0: the local formula cache was not updated; Mesa needs ≥ 12.2), spirv-tools and spirv-headers 1.4.363.0, 21 MB installed. The dry run showed nothing else.
 
   Logs in `~/kebab/work/fetch-logs/`. Next in step 1: Turnip cross-built for iOS with houji's patch (meson with `--wrap-mode=nodownload`, so nothing more is fetched without asking), then the bridge and the plug-in (`build-metal.py`), with upstream's self-test mode put back and the process list cut to backboardd. Also the QuartzCore `MTLDevice` selector check.
+- **Built 2026-12-11 (owner: "Yes, start the build"), on the Mac only.** Nothing downloaded: meson with `--wrap-mode=nodownload` and pkg-config off, cargo with `CARGO_NET_OFFLINE`. Nothing on the phone. Record: `build-records/stage3-userland-1.json`.
+  1. **Mesa:** houji's `prepare-sources.py graphics/turnip` (its patch and overlay) into `~/kebab/work/build/turnip-src`. The Mesa checkout is unchanged.
+  2. **Turnip:** `tools/kebab-build-turnip.py`.
+     - It uses the cross file and meson options of houji's archived `build-adreno-turnip-ios16.py`: `-Dfreedreno-kmds=darwin`, `-Dplatforms=macos`, a release build.
+     - The ABI header is houji's `graphics/include/NativeAdrenoABI.h`, the one matched to ours field by field.
+     - Its identity is taken from the assembly's record, houji's patch and overlay and the ABI's hash, not from a Git diff.
+     - The build took 687 steps with 3 warnings (`-undefined dynamic_lookup` is deprecated on iOS; a duplicate `-lz`).
+     - The result: `libvulkan_freedreno.dylib`, 17,275,984 bytes, iOS 16.0 minimum, `vk_icdGetInstanceProcAddr` exported. Ad-hoc signed with 4 KiB pages; cdhash `e148c441…`.
+  3. **AIR:** the two `.ll` fixtures, assembled with llvm-as 23.1.6 (8,384 and 12,768 bytes).
+  4. **houji's plug-in, unchanged, built first as a reference** (not to be installed). The Rust bridge took 53 s; its 34 crates came from the cache.
+     - It needed one change to build at all, **hj-0001**. houji's `build-metal.py` hashes every metal2vulkan crate against the lock's identity, and a sparse tree cannot reproduce that.
+     - For our sparse assembly it takes the lock's identity as it stands. The assembly is marked by `.kebab-assembly.json`, must hold exactly the three crates, and must name the lock's revision.
+     - The pin is held instead by `tools/kebab-assemble-m2v.sh`, which copies only from a clean checkout whose HEAD is the pin.
+  5. **Ours, with hj-0002: the self-test mode.** Upstream UniXNU's 30 lines (from UniXNU 87c178a) go back in front of houji's start.
+     - Without the file `NativeAdrenoMetal.publish` beside the bundle, the plug-in tests once per process, on its own thread, then returns nil:
+       - the user test: open 0x4147, the selector probe, Query, DeviceInfo, two allocations and maps, three `CP_MEM_WRITE` packets (opcode 0x3d, valid on the A650), a submit and a fence wait, uncached and then write-combined;
+       - Turnip's smoke test;
+       - the bridge's self-test and frontend checks.
+     - houji's A740 replay is not compiled in, since its `TurnipReplay.h` is absent.
+     - `NativeAdrenoMetal.clients` lists only backboardd.
+     - Nothing in the plug-in runs at load time (no constructors).
+     - The bridge phase ends by trying houji's scanout service (open type 0x4148). Our accelerator refuses it, giving one "P0" line.
+     - The plug-in is 24,943,952 bytes, cdhash `8154aa74…`. The bundle carries Turnip unchanged.
+- **Checks on the Mac, against 20H392:**
+  - **Imports** (`tools/kebab-check-imports.py`). It reads the dylibs extracted from the shared cache and follows re-exports.
+    - All of the plug-in's 444 two-level imports exist, and all of Turnip's 256.
+    - Turnip also has 5,571 flat-namespace lookups (from houji's `-undefined dynamic_lookup`). All are weak: Mesa's dispatch-table slots that Turnip doesn't implement, which bind to NULL.
+  - **Device selectors** (`tools/kebab-check-device-selectors.py`, which reads the shared cache itself).
+    - `_MTLDevice` is 528 bytes, which the frontend accepts (it wants 528 or 536; otherwise it returns no device).
+    - Metal's `MTLDevice` and `MTLDeviceSPI` protocols declare 512 selectors. QuartzCore references 49 of them, and **all 49 are answered**:
+      - 20 by houji's `NBDeviceMethods`;
+      - 18 by the bridge's answers;
+      - 11 by `_MTLDevice` and `NSObject` themselves. Among them is `newRenderPipelineStateWithTileDescriptor:options:reflection:error:`, used only when `supportsTileShaders` is yes; the runtime documents that answer as no on every device.
+    - Core Image references 49, all answered. MPSImage references 7, all answered.
+    - **MPSCore references 3 that nothing answers:** `heapBufferSizeAndAlignWithLength:options:`, `heapTextureSizeAndAlignWithDescriptor:` and `newBufferWithIOSurface:`.
+      - This matters only once a device is published (step 5b).
+      - Before then, find out whether MPSCore sends them to the device, and whether it asks `respondsToSelector:` first.
+    - The check over-reports, since a selector a protocol names may be sent to other objects. It does not see selectors that no protocol declares.
+- **Where things are:**
+  - On the Mac, in `~/kebab/work/build/`: `turnip-src`, `turnip-out`, `air`, `metal-houji`, `metal-kebab`, and `houji`. `houji` is a git worktree at 99beb10 with hj-0001 and hj-0002 applied.
+  - The repository keeps the patches, the tools and the record, but no binaries.
+- **Next:**
+  - Step 2: the trust tool's `--owner` module with the two cdhashes above, plus a check that it loaded.
+  - Step 3: the overlay patch, and a maintenance boot to stage the bundle on Data. It is a new kind of hardware write, so it is asked for first.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 

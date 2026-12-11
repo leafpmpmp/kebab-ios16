@@ -34,8 +34,8 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 |---|---|
 | `PLAN.md` | The route map and the full progress log, phase by phase |
 | `tools/` | Image tools (`kebab-adt.py`, `kebab-payload.py`, `kebab-bootimg.sh`, `kebab-trust-bundle.py`, `kebab-userdata.py`, …), console and capture (`kebab-console.py`, `kebab-capture.py`), offline-Setup helpers, the compat-patch generators (`patch-kebab-*.py`) and the C sources they add (`kebab_wifi_*.c`, `kebab_lx.c`), and the ath11k build (`kebab-mk-ath11k.sh`) |
-| `local-changes/` | The generated patches: `0006`–`0065` for the kernel, `lx-*` for the Wi-Fi runtime (applied by `kebab-mk-ath11k.sh`), plus the UEFI, DarwinBoot and Preboot diffs |
-| `build-records/` | One JSON per boot image: kernel arguments, hashes of the kernel, ADT and trust cache |
+| `local-changes/` | The generated patches: `0006`–`0065` for the kernel, `lx-*` for the Wi-Fi runtime (applied by `kebab-mk-ath11k.sh`), `hj-*` for houji's GPU userland (Turnip and the Metal plug-in, built by `kebab-build-turnip.py` and houji's `build-metal.py`), plus the UEFI, DarwinBoot and Preboot diffs |
+| `build-records/` | One JSON per boot image: kernel arguments, hashes of the kernel, ADT and trust cache. `stage3-userland-*.json`: the GPU userland builds' hashes and cdhashes |
 | `owner/` | The owner-manifest (the private platform seed next to it is not committed) |
 
 ### Kernel compat patches
@@ -110,6 +110,8 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 | lx-0001 | Wi-Fi runtime: a join the access point drops before it completes fails (and is tried once more), and a lost network's association is taken down in the firmware at once |
 | lx-0002 | Wi-Fi runtime: a 5 GHz access point is preferred (10 dB) when heard at −70 dBm or better; one that dropped a join is passed over for a minute; a join left unanswered after "come back later" is started over once |
 | lx-0003 | Wi-Fi runtime: a drop during the handshake after SAE has proved the passphrase is retried on another access point instead of reported as a wrong passphrase; the 5 GHz preference is 20 dB at −75 dBm or better |
+| hj-0001 | houji's `build-metal.py` (stage 3 step 1): a sparse metal2vulkan assembly (`.kebab-assembly.json`: the lock's revision, exactly the three crates the bridge builds) takes the lock's runtime identity as it stands, since the per-crate hash needs the whole tree |
+| hj-0002 | houji's Metal plug-in (stage 3 step 1): upstream UniXNU's self-test mode put back (without `NativeAdrenoMetal.publish` beside the bundle: the user test, Turnip's smoke test and the bridge's self-test once per process on their own thread, then no device); `NativeAdrenoMetal.clients` lists backboardd only |
 
 ## Not in the repository (and why)
 
