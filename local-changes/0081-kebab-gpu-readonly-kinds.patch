@@ -1,0 +1,237 @@
+--- a/iokit/Kernel/arm/KebabNativeA650Client.h
++++ b/iokit/Kernel/arm/KebabNativeA650Client.h
+@@ -118,6 +118,7 @@
+                                          * view known to show what the GPU wrote up to this fence */
+     uint32_t read_only;                 /* kebab 0079: an import its task may only read, every map of it
+                                          * read-only. kebab 0080: a copy of the core's own, made at the import */
++    uint64_t ro_born;                   /* kebab 0081: when that copy was made (mach time) */
+ };
+ struct KUCSpace {
+     uint32_t used, slot, asid, closing, chunks, pages_used, bos, lost;  /* kebab 0064: lost, its context */
+@@ -171,8 +172,99 @@
+  * longest import of one */
+ static uint32_t kuc_import_ro_failed, kuc_import_ro_us_max;
+ static uint64_t kuc_import_ro_kib;
++/* kebab 0081: what backs the read-only imports (run 115: 165 copied, the cover sheet still black). A kind: the
++ * region holding the object's first byte in its task's map: its user tag, whether a pager outside the VM backs it
++ * (a file), its share mode, its protection and the most it may ever have, how deep in submaps. Per kind: imports,
++ * KiB, 4 KiB pages, those all zeros, copies all zeros, and imports of an address and size among the last
++ * KUC_RO_RECENT read-only imports. The copy's phases timed apart; a copy's life from its import to its free.
++ * Changed under kuc_lock; ACCEL? reads them without it (counts only) */
++struct KUCRoKind {
++    uint32_t tag, file, share, prot, maxprot, depth;
++};
++struct KUCRoKindCount {
++    KUCRoKind kind;
++    uint32_t imports, pages, zero_pages, blank, again;
++    uint64_t kib;
++};
++enum { KUC_RO_KINDS = 8, KUC_RO_RECENT = 32 };
++static KUCRoKindCount kuc_ro_kind[KUC_RO_KINDS];
++static uint32_t kuc_ro_kinds, kuc_ro_other, kuc_ro_unknown, kuc_ro_spans, kuc_ro_again, kuc_ro_blank;
++static uint32_t kuc_ro_alloc_us_max, kuc_ro_prep_us_max, kuc_ro_copy_us_max, kuc_ro_freed, kuc_ro_life_ms_max;
++static uint64_t kuc_ro_life_ms_sum;
++static uint64_t kuc_ro_recent[KUC_RO_RECENT][2];
++static uint32_t kuc_ro_recent_next;
+ static uint32_t kuc_dirty;              /* kebab 0070: imports with written != seen; changed under kuc_lock */
+ 
++/* kebab 0081: the longest of a phase */
++static void
++KUCRoMax(uint32_t *max, uint64_t from, uint64_t to)
++{
++    const uint64_t us = KGFNs(from, to) / NSEC_PER_USEC;
++    if (us > *max) {
++        *max = us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
++    }
++}
++/* kebab 0081: a read-only import just copied: its copy's zero pages, whether its address and size are among the
++ * last read-only imports, its kind (null: the region query failed) */
++static void
++KUCRoNote(KUCBo *b, const KUCRoKind *k, uint32_t spans, uint64_t address)
++{
++    const uint32_t pages = (uint32_t)(b->bytes / KUC_PAGE);
++    uint32_t zero = 0, again = 0;
++    for (uint32_t p = 0; p < pages; ++p) {
++        const uint64_t *w = (const uint64_t *)(b->cpu + (uintptr_t)p * KUC_PAGE);
++        uint64_t any = 0;
++        for (uint32_t i = 0; i < KUC_PAGE / 8; ++i) {
++            any |= w[i];
++        }
++        zero += any ? 0 : 1;
++    }
++    for (uint32_t i = 0; i < KUC_RO_RECENT; ++i) {
++        again |= kuc_ro_recent[i][0] == address && kuc_ro_recent[i][1] == b->bytes ? 1 : 0;
++    }
++    kuc_ro_recent[kuc_ro_recent_next][0] = address;
++    kuc_ro_recent[kuc_ro_recent_next][1] = b->bytes;
++    kuc_ro_recent_next = (kuc_ro_recent_next + 1) % KUC_RO_RECENT;
++    const uint32_t blank = zero == pages ? 1 : 0;
++    kuc_ro_again += again;
++    kuc_ro_spans += spans;
++    kuc_ro_blank += blank;
++    b->ro_born = mach_absolute_time();
++    if (!k) {
++        ++kuc_ro_unknown;
++        return;
++    }
++    KUCRoKindCount *c = nullptr;
++    for (uint32_t i = 0; i < kuc_ro_kinds && !c; ++i) {
++        c = !memcmp(&kuc_ro_kind[i].kind, k, sizeof(*k)) ? &kuc_ro_kind[i] : nullptr;
++    }
++    if (!c && kuc_ro_kinds < KUC_RO_KINDS) {
++        c = &kuc_ro_kind[kuc_ro_kinds++];
++        c->kind = *k;
++    }
++    if (!c) {
++        ++kuc_ro_other;
++        return;
++    }
++    ++c->imports;
++    c->pages += pages;
++    c->zero_pages += zero;
++    c->blank += blank;
++    c->again += again;
++    c->kib += b->bytes >> 10;
++}
++/* kebab 0081: a read-only import's copy freed: its life */
++static void
++KUCRoFreed(const KUCBo *b)
++{
++    const uint64_t ms = KGFNs(b->ro_born, mach_absolute_time()) / NSEC_PER_MSEC;
++    ++kuc_ro_freed;
++    kuc_ro_life_ms_sum += ms;
++    if (ms > kuc_ro_life_ms_max) {
++        kuc_ro_life_ms_max = ms > UINT32_MAX ? UINT32_MAX : (uint32_t)ms;
++    }
++}
++
+ static int KUCMemAlloc(KUCBo *, uint32_t contiguous, uint64_t align);
+ static int KUCMemImport(KUCBo *, void *task, uint64_t address);
+ static void KUCMemFree(KUCBo *);
+@@ -186,6 +278,10 @@
+ #ifndef KGF_HOST
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <mach/vm_param.h>
++#include <mach/vm_region.h>             /* kebab 0081 */
++extern "C" kern_return_t mach_vm_region_recurse(vm_map_t, mach_vm_address_t *, mach_vm_size_t *, uint32_t *,
++    vm_region_recurse_info_t, mach_msg_type_number_t *);
++extern "C" vm_map_t get_task_map(task_t);
+ extern "C" task_t kernel_task;
+ #define KUC_LOOPBACK_TASK ((void *)kernel_task)
+ /* Whole 16 KiB pages; one physical span if asked. kebab 0080: its bytes not yet set */
+@@ -239,16 +335,24 @@
+ {
+     const uint64_t begin = mach_absolute_time();
+     int error = KUCMemWire(b, 0, KUC_CPU_PAGE);     /* before the task's pages are held */
++    const uint64_t wired = mach_absolute_time();    /* kebab 0081: the phases apart */
++    uint64_t prepared = wired, copied = wired;
+     if (!error) {
+-        if (from->prepare(kIODirectionOut) != kIOReturnSuccess) {
++        const IOReturn rc = from->prepare(kIODirectionOut);
++        prepared = copied = mach_absolute_time();
++        if (rc != kIOReturnSuccess) {
+             error = EFAULT;
+         } else {
+             if (from->readBytes(offset, (void *)b->cpu, (IOByteCount)b->bytes) != (IOByteCount)b->bytes) {
+                 error = EFAULT;
+             }
+             from->complete(kIODirectionOut);
++            copied = mach_absolute_time();
+         }
+     }
++    KUCRoMax(&kuc_ro_alloc_us_max, begin, wired);
++    KUCRoMax(&kuc_ro_prep_us_max, wired, prepared);
++    KUCRoMax(&kuc_ro_copy_us_max, prepared, copied);
+     if (error) {
+         ++kuc_import_ro_failed;
+         return error;
+@@ -264,6 +368,29 @@
+     }
+     return 0;
+ }
++/* kebab 0081: the region holding `address` in the task's map, by the short query (no page walk). False if none
++ * holds it; *spans if the object runs past its end */
++static bool
++KUCRoRegion(void *task, uint64_t address, uint64_t bytes, KUCRoKind *k, uint32_t *spans)
++{
++    mach_vm_address_t at = address;
++    mach_vm_size_t size = 0;
++    uint32_t depth = 4;
++    vm_region_submap_short_info_data_64_t info = {};
++    mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
++    if (mach_vm_region_recurse(get_task_map((task_t)task), &at, &size, &depth, (vm_region_recurse_info_t)&info,
++        &count) != KERN_SUCCESS || at > address || address - at >= size) {
++        return false;
++    }
++    k->tag = info.user_tag;
++    k->file = info.external_pager;
++    k->share = info.share_mode;
++    k->prot = (uint32_t)info.protection;
++    k->maxprot = (uint32_t)info.max_protection;
++    k->depth = depth;
++    *spans = address + bytes - at > size ? 1 : 0;
++    return true;
++}
+ /* The caller's whole 16 KiB pages pinned; only the 4 KiB pages asked for are the object's */
+ static int
+ KUCMemImport(KUCBo *b, void *task, uint64_t address)
+@@ -283,8 +410,14 @@
+         ++kuc_import_unprepared;
+         kuc_import_prepare_rc = (uint32_t)prepared;
+         b->memory = nullptr;
++        KUCRoKind kind = {};
++        uint32_t spans = 0;
++        const bool known = KUCRoRegion(task, address, b->bytes, &kind, &spans);   /* kebab 0081 */
+         const int copied = KUCMemCopyIn(b, m, (IOByteCount)(address - first));
+         m->release();
++        if (!copied) {
++            KUCRoNote(b, known ? &kind : nullptr, spans, address);
++        }
+         return copied;
+     }
+     b->prepared = 1;
+@@ -707,6 +840,9 @@
+     if (b->imported && b->writable && b->prepared) {
+         KUCMemFlush(b);                 /* kebab 0065: what the GPU wrote, seen through the caller's mappings */
+     }
++    if (b->read_only && b->ro_born) {
++        KUCRoFreed(b);                  /* kebab 0081 */
++    }
+     if (b->written != b->seen) {
+         __atomic_sub_fetch(&kuc_dirty, 1, __ATOMIC_RELEASE);   /* kebab 0070: freed once its fence retired */
+     }
+@@ -840,6 +976,12 @@
+     kuc_import_ro_maps = 0;             /* kebab 0079 */
+     kuc_import_ro_failed = kuc_import_ro_us_max = 0;    /* kebab 0080 */
+     kuc_import_ro_kib = 0;
++    memset(kuc_ro_kind, 0, sizeof(kuc_ro_kind));        /* kebab 0081 */
++    memset(kuc_ro_recent, 0, sizeof(kuc_ro_recent));
++    kuc_ro_kinds = kuc_ro_other = kuc_ro_unknown = kuc_ro_spans = kuc_ro_again = kuc_ro_blank = 0;
++    kuc_ro_alloc_us_max = kuc_ro_prep_us_max = kuc_ro_copy_us_max = kuc_ro_freed = kuc_ro_life_ms_max = 0;
++    kuc_ro_life_ms_sum = 0;
++    kuc_ro_recent_next = 0;
+     kgf_cp_moves = kgf_late_deliveries = 0;
+     __atomic_store_n(&kuc_dirty, 0, __ATOMIC_RELEASE);  /* kebab 0070: no imports yet */
+ }
+--- a/iokit/Kernel/arm/KebabNativeA650Serve.h
++++ b/iokit/Kernel/arm/KebabNativeA650Serve.h
+@@ -340,6 +340,19 @@
+         kuc_import_nodesc, kuc_import_unprepared, kuc_import_prepare_rc, kuc_import_readonly, kuc_import_badpa,
+         kuc_import_ro_maps, kuc_import_ro_failed, (unsigned long long)kuc_import_ro_kib,
+         kuc_import_ro_us_max);         /* kebab 0079, 0080 */
++    /* kebab 0081: what backs the read-only imports */
++    printf("KEBAB GPUSERVE: ro; kinds=%u other=%u unknown=%u spans=%u again=%u blank=%u freed=%u life_ms_max=%u "
++        "life_ms_avg=%llu alloc_us_max=%u prep_us_max=%u copy_us_max=%u\n", kuc_ro_kinds, kuc_ro_other,
++        kuc_ro_unknown, kuc_ro_spans, kuc_ro_again, kuc_ro_blank, kuc_ro_freed, kuc_ro_life_ms_max,
++        (unsigned long long)(kuc_ro_freed ? kuc_ro_life_ms_sum / kuc_ro_freed : 0), kuc_ro_alloc_us_max,
++        kuc_ro_prep_us_max, kuc_ro_copy_us_max);
++    for (uint32_t n = 0; n < kuc_ro_kinds && n < KUC_RO_KINDS; ++n) {
++        const KUCRoKindCount *c = &kuc_ro_kind[n];
++        printf("KEBAB GPUSERVE: ro kind %u; tag=%u file=%u share=%u prot=%u/%u depth=%u imports=%u kib=%llu "
++            "pages=%u zero_pages=%u blank=%u again=%u\n", n, c->kind.tag, c->kind.file, c->kind.share, c->kind.prot,
++            c->kind.maxprot, c->kind.depth, c->imports, (unsigned long long)c->kib, c->pages, c->zero_pages,
++            c->blank, c->again);
++    }
+     for (uint32_t n = 0; n < z->resets && n < KEBAB_GPU_RESET_MAX; ++n) {
+         const auto *e = &z->event[n];
+         printf("KEBAB GPUSERVE: recovery %u; at_ms=%llu verdict=%u by=%u guilty=%u lost=%u done=%u total_us=%llu\n",

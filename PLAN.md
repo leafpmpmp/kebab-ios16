@@ -3276,6 +3276,30 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Flushes:** 346 submissions between 54 s and 124 s, 55,493 flushes: about 160 writable imports cleaned per submission. The copies are not among them.
   - **So the refused imports were not the black sheet's cause,** or not its only one. What run 113 showed is that the refusals came with the sheet; it never showed that they made it black. What the 165 read-only imports are is not known: a file's pages (run 114's deadlock was one), or memory another process writes and backboardd only reads. If the latter, a copy taken at the import can be blank and stay so (the snapshot risk above), and 0079's pinned imports would have been black for another reason.
   - **The next diagnostic (to be asked):** for each read-only import, what backs it in backboardd's map: the region's user tag, whether a file backs it, its share mode, the most it may ever be mapped as, and whether the copy came out all zeros (by 4 KiB page). The copy's phases are timed apart. Read-only kernel queries of backboardd's map; nothing printed but counts per kind.
+  - The owner: "Yes, build 0081".
+- **0081 (`tools/patch-kebab-gpu-readonly-kinds.py`): what backs the read-only imports, and whether their copies are blank.** A diagnostic; nothing else changes.
+  - **The kind:** for each read-only import copied, the region holding its first byte in the task's map, by `mach_vm_region_recurse` with the short info. The short query walks no pages: it read-locks the map and briefly takes the top object's lock, as `prepare` already does under the core's lock. A kind is the region's user tag (`VM_MEMORY_*`, the allocator's kind), whether a pager outside the VM backs it (a file), its share mode, its protection and maximum protection, and its depth in submaps.
+  - **What is counted:**
+    - up to 8 kinds told apart; the rest as `other`, a failed query as `unknown`, an object past its region's end as `spans`;
+    - per kind: imports, KiB, 4 KiB pages, pages all zeros, copies all zeros (`blank`), and `again` (an address and size among the last 32 read-only imports: the same memory imported anew);
+    - the copy's phases timed apart (allocation, prepare, copy), and a copy's life from its import to its free.
+  - Nothing printed but counts and kinds, no address. `ACCEL?` adds a `ro;` line and one `ro kind N;` line per kind.
+  - **Host test** (`t81/host/test_ro.cpp`; the model's tasks have regions):
+    - two kinds told apart; refused imports not counted;
+    - a blank copy, and one with a zero page;
+    - the same memory imported again;
+    - an object past its region's end, and one in no region;
+    - eight kinds, then `other`;
+    - a copy's life (30 ms);
+    - the report's lines under 255 bytes.
+    - 0080's checks, speed, serve, surface, reset, reuse and cover pass.
+  - **Kernel 112** (`rebuild.sh 112`; `ATH11K_SYMBOLS=805`; the GPU files' warnings are kernel 111's; `mach_vm_region_recurse` and `get_task_map` link). Unmuted prelink `aa44d2d7…`.
+- **Run 116's image:** `out/kebab-p112g3.img` (`2cd7b1a9…`): 115's with kernel 112. Record `payload-p112g3.json`; kernel arguments, ADT and trust cache are 115's.
+  - **The plan:** the owner pulls the cover sheet down a few times as before, then `ACCEL?`.
+  - **How to read the result:**
+    - **Mostly files** (`file=1`, copies not blank): the sheet's black comes from elsewhere, most likely the blur behind it.
+    - **Shared memory** (`share` 4 or 5, a write-capable maximum protection) **with blank copies:** the snapshot is the black, and the copy must follow the writer.
+    - `again` and the lifetimes say whether backboardd re-imports the same memory (a snapshot then stays fresh) or keeps one import for long.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
