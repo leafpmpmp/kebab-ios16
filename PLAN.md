@@ -3316,6 +3316,27 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Phases:** allocation 2.2 ms at most, copy 3.4 ms at most, prepare **247 ms** at most. The slow part is the task's pages being brought in, not the copy.
   - **Why pinning is safe for kind 1 but not for files.** An I/O wiring holds its object's activity count for its whole life only when the object is I/O-tracked (`UPL_TRACKED_BY_OBJECT`: `object->io_tracking`, set for vnode objects on mounts with I/O scheduling). That count is what run 114's `vm_object_destroy` waited for. An internal object's wiring holds it only during the request. The region query's `external_pager` is set if any object in the region's shadow chain is external, so `file=0` means no file's pages can be wired.
   - **Next (0082, to be asked):** read-only memory that no file backs (`file=0`) is pinned for the device's reads and read live, as 0079 did: cleaned before each submission, every map read-only. Memory a file backs, or whose region query fails, is copied as 0080 does.
+  - The owner: "Yes, build 0082".
+- **0082 (`tools/patch-kebab-gpu-readonly-pin.py`): read-only memory no file backs is pinned and read live; a file's is still copied.**
+  - **`KUCMemImport`:** when `prepare(kIODirectionInOut)` fails, the region query (0081) decides.
+    - The region known, no file in its shadow chain, the object within it: the task's pages are prepared for the device's reads and kept (`ro_pinned`), as 0079 did.
+    - A file's pages, an unknown region, or an object running past its region: copied, as 0080 does.
+  - **A pinned import:** cleaned and invalidated before each submission like every mapped import (so the GPU sees what the other process last wrote), every map read-only, completed for the device's reads when freed. It is not flushed after waits or at its free: the GPU never writes it.
+  - **`ACCEL?`:** the `ro;` line adds `pinned=` and `pinned_kib=`, each kind's line `pinned=`. A pinned import's pages are not read by the core, so `zero_pages` and `blank` count copies alone. `prep_us_max` covers the pins' prepares too.
+  - **Host test** (`t82/host/test_ro.cpp`; the model pins memory no file backs as a writable import's, the caller's pages):
+    - memory no file backs, 4 KiB into a page: pinned, the caller's pages, every leaf read-only;
+    - what the CPU writes after the import reaches the GPU, while a file's copy keeps its bytes from the import;
+    - the submission flushes the writable and the pinned import, the wait only the writable one, never a copy. With the pinned import left out of the submission's flush, the test fails on both counts (checked);
+    - a pinned import is freed without a flush, its pages let go;
+    - unpreparable memory no file backs is refused, counted, nothing left;
+    - no memory for a file's copy: refused;
+    - memory no file backs running past its region: copied, not pinned;
+    - again, kinds, `other`, `unknown`, life: as 0081.
+    - Speed, serve, surface, reset, reuse and cover pass.
+  - **Kernel 113** (`rebuild.sh 113`; `ATH11K_SYMBOLS=805`; the GPU files' warnings are kernel 112's). Unmuted prelink `8c54ea1f…`.
+- **Run 117's image:** `out/kebab-p113g3.img` (`6aa2ad78…`): 116's with kernel 113. Record `payload-p113g3.json`; kernel arguments, ADT and trust cache are 116's.
+  - **The plan:** the owner pulls the cover sheet down a few times as before and uses the phone a little. The sheet should show its content and nothing should freeze.
+  - **`ACCEL?` after:** `pinned` covers the Core Animation shared kinds; the file kinds are still copied; `ro_failed` 0, `BoImport` refusals 0, no GPU fault. `BBOARD?` shows no thread waiting uninterruptibly.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
