@@ -2745,7 +2745,12 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - `AGXAccelerator` refuses `setProperties` (backboardd's profile denies property sets on it anyway).
   - **Host test** (`KebabGpuAccelOpens.h`, under AddressSanitizer and UBSan): the classification at the edges (0x4147, 0x41470000, 0x4147ffff, 0x00014147, 0x41480001), names cut to 16 characters, the type table full, 3,000 markers over 80 codes (the code table full, every marker counted once, the first and last 64 in order). Passes.
   - **Build:** kernel 98 = kernel 97 + 0068 (`kernel_sha256` `98daf8ab…`); no new warnings in the changed code. Images with run 99's arguments and trust caches: `out/kebab-p98accel0.img` (run 99's ADT, switch absent), `out/kebab-p98accel1.img` (switch 1) and `out/kebab-p98accel2.img` (switch 2), built from `kernel.macho-gpu-boot.adt` with `hios-gpu-metal` added by `tools/kebab-adt-chosen.py` (`build-records/payload-p98accel{0,1,2}.json`).
-  - **Run 100, proposed (asked for):** `kebab-p98accel2.img`. Expected: the home screen as now; `ACCEL?` shows `AGXAccelerator` with the names, and the opens Apple's processes make (type 1 from QuartzCore and RunningBoard, refused); no crash loop. Fallbacks: switch 1, then switch 0 (0048's service).
+- **Run 100** (owner: "Yes, run 100"; `out/kebab-p98accel2.img`, switch 2, fresh boot; `logs/p100.log`): **passed.**
+  - The boot chain passed its 21 steps (726 ms). No panic, no `bytes of output lost` line.
+  - `ACCEL?` at 3 and 5.5 minutes: `AGXAccelerator`, names published, 3 opens, all refused: type 1 by backboardd (78.9 s after boot) and runningboardd, type 0x21 by aggregated (130 s). No 0x4147 open and no marker (nothing loads the plug-in yet).
+  - backboardd kept its first process (pid 57, started 49.6 s after boot) through 5.5 minutes: no crash loop. The display's power requests (on, off, on, off: the auto-lock) and swaps went as in runs 95–98.
+  - Not seen: whether Metal looked for the bundle (that would need the unified log).
+  - The camera's host did not answer this time.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
