@@ -1,0 +1,84 @@
+--- a/iokit/Kernel/arm/KebabNativeA650Client.h
++++ b/iokit/Kernel/arm/KebabNativeA650Client.h
+@@ -116,6 +116,8 @@
+     KUCBo *inext;                       /* kebab 0065: its space's imports */
+     uint64_t written, seen;             /* kebab 0070: the last submission with it mapped writable; the CPU's
+                                          * view known to show what the GPU wrote up to this fence */
++    uint32_t read_only;                 /* kebab 0079: an import its task may only read: prepared for the
++                                         * device's reads alone, every map of it read-only */
+ };
+ struct KUCSpace {
+     uint32_t used, slot, asid, closing, chunks, pages_used, bos, lost;  /* kebab 0064: lost, its context */
+@@ -162,6 +164,9 @@
+  * memory); a page outside the GPU's reach */
+ static uint32_t kuc_import_early, kuc_import_early_errno, kuc_import_nodesc, kuc_import_unprepared,
+     kuc_import_prepare_rc, kuc_import_readonly, kuc_import_badpa;
++/* kebab 0079: kuc_import_readonly now counts the read-only imports kept; the maps asking for writing made
++ * read-only */
++static uint32_t kuc_import_ro_maps;
+ static uint32_t kuc_dirty;              /* kebab 0070: imports with written != seen; changed under kuc_lock */
+ 
+ static int KUCMemAlloc(KUCBo *, uint32_t contiguous, uint64_t align);
+@@ -224,15 +229,15 @@
+     b->memory = m;
+     const IOReturn prepared = m->prepare(kIODirectionInOut);
+     if (prepared) {
+-        /* kebab 0078: counted; whether the pages prepare for the device's reads alone, that prepare completed
+-         * at once: the import fails as before */
++        /* kebab 0078: counted. kebab 0079: memory its task may only read (run 113: every refusal, 0x2,
++         * KERN_PROTECTION_FAILURE) prepared for the device's reads alone and kept, read-only */
+         ++kuc_import_unprepared;
+         kuc_import_prepare_rc = (uint32_t)prepared;
+-        if (m->prepare(kIODirectionOut) == kIOReturnSuccess) {
+-            ++kuc_import_readonly;
+-            m->complete(kIODirectionOut);
++        if (m->prepare(kIODirectionOut) != kIOReturnSuccess) {
++            return EFAULT;
+         }
+-        return EFAULT;
++        ++kuc_import_readonly;
++        b->read_only = 1;
+     }
+     b->prepared = 1;
+     for (uint32_t i = 0; i < b->pages; ++i) {
+@@ -255,7 +260,7 @@
+     auto *m = (IOMemoryDescriptor *)b->memory;
+     if (m) {
+         if (b->prepared) {
+-            m->complete(kIODirectionInOut);
++            m->complete(b->read_only ? kIODirectionOut : kIODirectionInOut);    /* kebab 0079: as prepared */
+         }
+         m->release();
+     }
+@@ -784,6 +789,7 @@
+     kuc_tables_peak = kuc_leaves = kuc_leaves_peak = 0;   /* kebab 0076 */
+     kuc_import_early = kuc_import_early_errno = kuc_import_nodesc = kuc_import_unprepared = 0;   /* kebab 0078 */
+     kuc_import_prepare_rc = kuc_import_readonly = kuc_import_badpa = 0;
++    kuc_import_ro_maps = 0;             /* kebab 0079 */
+     kgf_cp_moves = kgf_late_deliveries = 0;
+     __atomic_store_n(&kuc_dirty, 0, __ATOMIC_RELEASE);  /* kebab 0070: no imports yet */
+ }
+@@ -1091,6 +1097,10 @@
+         }
+     }
+     if (!error) {
++        if (b->read_only && writable) {
++            writable = 0;               /* kebab 0079: the GPU never writes what its task may only read */
++            ++kuc_import_ro_maps;
++        }
+         const uint64_t attrs = KGAttrs(KG_READ | (writable ? KG_WRITE : 0) | KG_EXEC);
+         volatile uint64_t *run = nullptr, *leaf = nullptr;
+         for (uint32_t i = 0; i < b->pages; ++i) {
+--- a/iokit/Kernel/arm/KebabNativeA650Serve.h
++++ b/iokit/Kernel/arm/KebabNativeA650Serve.h
+@@ -336,8 +336,8 @@
+         kuc_leaves_peak);
+     /* kebab 0078: why imports failed */
+     printf("KEBAB GPUSERVE: imports; early=%u early_errno=%u nodesc=%u unprepared=%u prepare_rc=%#x readonly=%u "
+-        "badpa=%u\n", kuc_import_early, kuc_import_early_errno, kuc_import_nodesc, kuc_import_unprepared,
+-        kuc_import_prepare_rc, kuc_import_readonly, kuc_import_badpa);
++        "badpa=%u ro_maps=%u\n", kuc_import_early, kuc_import_early_errno, kuc_import_nodesc, kuc_import_unprepared,
++        kuc_import_prepare_rc, kuc_import_readonly, kuc_import_badpa, kuc_import_ro_maps);   /* kebab 0079 */
+     for (uint32_t n = 0; n < z->resets && n < KEBAB_GPU_RESET_MAX; ++n) {
+         const auto *e = &z->event[n];
+         printf("KEBAB GPUSERVE: recovery %u; at_ms=%llu verdict=%u by=%u guilty=%u lost=%u done=%u total_us=%llu\n",

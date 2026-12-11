@@ -3233,6 +3233,17 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **So the black sheet is read-only memory** (most likely image data mapped read-only) that the plug-in cannot import.
     - **The fix, not started:** import such memory for the GPU's reads only (prepare for `kIODirectionOut`) and map it read-only even when the map asks for writing. houji's Turnip maps every host import read-write (`tu_knl_darwin.cc`, `permissions = 3u`). The GPU must never write memory its process cannot write; a GPU write there would fault instead. Software only, in our kernel; to be asked first as decided.
   - **The rest:** `GPUSURF` 431 calls, 317 waits, 0 timeouts, 0 stuck, the longest wait 175 ms. Maps: 3 waits, none held, the longest 125 ms; 486 table pages at most, 899 MiB mapped at most.
+  - **A lead for speed (CPU side):** every submission cleans and invalidates every mapped import's pages (0065), writable or not: `flushes` went from 747 to 46,817 between the two reports. With several full-screen surfaces imported, that is tens of MiB of cache maintenance per submission under the core's lock. Not measured yet.
+  - The owner: "Yes, build 0079".
+- **0079 (`tools/patch-kebab-gpu-readonly-import.py`): memory a process may only read is imported for the GPU's reads.**
+  - `KUCMemImport`: when `prepare(kIODirectionInOut)` fails and `prepare(kIODirectionOut)` works, the import is kept, marked `read_only`; `KUCMemFree` completes it the same way. Memory that prepares for neither is refused as before.
+  - `KUCMapOp`: a map of a read-only import asking for writing is made read-only (the leaf's AP bit) and counted. Turnip maps every host import read-write, and the GPU must never write memory its process cannot write; a GPU write there faults.
+  - Nothing else changes for such an object: its pages are cleaned before each submission like every mapped import's; as an import not mapped writable it is never counted as written, so the swap's wait, the flushes after waits and the flush at free pass it by.
+  - `ACCEL?`'s imports line: `readonly` now counts the read-only imports kept, and `ro_maps=` the maps made read-only.
+  - **Host test** (`t79/host/test_ro.cpp`; the model's import takes memory marked read-only or unpreparable): a read-only import is kept and every leaf read-only after Turnip's read-write map; a normal import still maps writable; unpreparable memory is refused with `kIOReturnError`; what the CPU wrote after the import reaches the GPU (a `CP_MEMCPY` from it); it is never counted as written; freed without a flush. Speed, serve, surface, reset, reuse and cover pass.
+  - **Kernel 110** (`rebuild.sh 110`; `ATH11K_SYMBOLS=805`; the touched files' warnings are kernel 109's). Unmuted prelink `32393176…`.
+- **Run 114's image:** `out/kebab-p110g3.img` (`63022c1c…`): 113's with kernel 110. Record `payload-p110g3.json`.
+  - **The plan:** the owner pulls the cover sheet down over the home screen as in run 112's video. It should no longer be black. `ACCEL?` after: `readonly` and `ro_maps` grow, `BoImport` refusals stay at 0, and no GPU fault.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
