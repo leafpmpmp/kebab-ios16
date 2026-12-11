@@ -2913,14 +2913,21 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - Run 102's arguments, ADT (switch 2) and UEFI, with kernel 101 and the four-module bundle. Its payload differs from run 102's only in the kernel and the trust cache.
   - The boot image tool first rebuilt run 102's image byte for byte from its payload.
   - Record: `build-records/payload-p101trust2.json`.
-- **Run 103 (to be asked for):** flash, a fresh boot, then `TRUST?`.
-  - It passes if:
-    - 4 modules are recorded, with module 3 loaded as engineering with 2 entries;
-    - both owner cdhashes are answered by module 3 (engineering, hash 2, flags 0, category 0) with both queries;
-    - the control is absent;
-    - the boot is otherwise as in run 102.
-  - If module 3 failed, its TCReturn says why.
-  - It cannot show whether AMFI treats the entries as platform code when they run; that is step 5.
+- **Run 103** (owner: "Yes, run 103"; `out/kebab-p101trust2.img`, switch 2, fresh boot; `logs/p103.log`): **passed.**
+  - **`TRUST?`:**
+    - AMFI's trust cache interface is version 3. The runtime allows a second static trust cache and engineering ones. 4 modules are recorded.
+    - Modules 0 and 1 loaded as static (2,760 and 61 entries), and modules 2 and 3 as engineering (30 and 2).
+    - Both owner cdhashes (`8154aa74…` the plug-in, `e148c441…` Turnip) are answered by module 3 with the static query and with the query of all types: engineering, hash type 2, flags 0, category 0.
+    - Each Apple module's first and last entries are answered by that module, with its own categories.
+    - The control (all zero) is absent. The report matches the host test's line for line.
+    - **Also settled:** module 2 (the App cryptex's) loads, as an engineering trust cache. Until now that was only inferred from run 89.
+  - **The boot otherwise as run 102:**
+    - The chain passed its 21 steps. Then GPUMAP, GPUFENCE, GPUFAST and GPUSERVE all returned 0 (`ms=1682`; run 102: 1665).
+    - `ACCEL?`: the same first report as run 102. backboardd and runningboardd made type-1 opens, both refused. The core is serving, 20009 of 20009 fences retired, no recoveries. The swap hook ran twice, on the fast path.
+    - No panic, no lost console output.
+    - The chain took 702 ms (run 102: 289 ms), with the extra time in LOWDMARW, ZAPSTAGE, ZAPAUTH and GPURENDER. This is not new: across runs 86–103 the chain took either about 250–290 ms or about 700–730 ms, and most of runs 87–100 took the slow one.
+  - **Not shown:** whether AMFI treats the entries as platform code when the files run. That is step 5, once step 3 has put them under `/System/Library/Extensions`.
+  - **Next:** step 3, the overlay. Its maintenance boot stages the bundle on Data, a new kind of hardware write, so it is asked for first.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
