@@ -1,0 +1,192 @@
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
+@@ -61,6 +61,15 @@
+ // passed, failed, unchecked, recalled); shadow copies, texels copied in, back, first in from host pages, again from host pages.
+ enum { NMB_TEXTURE_PATHS = 32 };
+ bool nmb_device_texture_paths(const NmbDevice *, uint64_t out[NMB_TEXTURE_PATHS]);
++// kebab hj-0004: the kinds kept (32 at most); nmb_warning_kind's index now counts from the most counted kind.
++size_t nmb_warning_kinds_kept(void);
++// kebab hj-0004: from the runtime's work counts, 24 words: draws dropped (pipeline unmade, still making at the bound), dispatches
++// dropped still making, creations left making, draws pooled, general-form draws and makings, the pool busy now, creation pipelines
++// made and drawn; color-group passes and draws skipped, untouched passes skipped, stand-ins made, stale detached reaches, texel
++// shadows dropped, buffers with unlisted samplers; dirty-page copies in gated, whole, skipped; copied host buffers made, refused,
++// bytes copied in, bytes skipped.
++enum { NMB_DRAW_PATHS = 24 };
++bool nmb_device_draw_paths(const NmbDevice *, uint64_t out[NMB_DRAW_PATHS]);
+ bool nmb_device_max_threads_per_threadgroup(const NmbDevice *, uint64_t out[3]);
+ /* Free only retired image spares and empty pool blocks on memory pressure. */
+ size_t nmb_device_release_kept_memory(const NmbDevice *);
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+@@ -190,7 +190,8 @@
+ // kebab hj-0003: every distinct warning, counted. A kind is the message's VUID or notice code and its text with each number (a run
+ // of digits, with any hex digits, `x` or `.` after it) as `#`; the first message of each kind is kept as it came, its code, then up
+ // to 160 characters. WARNING_KINDS kinds at most, in the order first seen; later kinds are counted together.
+-const WARNING_KINDS: usize = 6;
++// kebab hj-0004: 32 kinds kept (was 6), and read back most counted first, so the device's one-time notices no longer fill the slots.
++const WARNING_KINDS: usize = 32;
+ struct WarningKind {
+     key: String,
+     first: String,
+@@ -345,13 +346,14 @@
+     })
+ }
+ 
+-/// kebab hj-0003: warning kind `index` (in the order first seen): its count into `*count` and its first message (code, then text)
+-/// into `out` as a C string; returns the message's length, 0 past the last kind.
++/// kebab hj-0003: warning kind `index`: its count into `*count` and its first message (code, then text) into `out` as a C string;
++/// returns the message's length, 0 past the last kind. kebab hj-0004: `index` counts from the most counted kind; of kinds counted
++/// alike, the one first seen latest comes first.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_warning_kind(index: usize, count: *mut u64, out: *mut c_char, size: usize) -> usize {
+     guard(0, || {
+         let kinds = WARNING_KIND_LIST.lock().map_err(|_| "warning kinds poisoned".to_owned())?;
+-        let Some(kind) = kinds.get(index) else {
++        let Some(kind) = warning_kind_ranked(&kinds, index) else {
+             return Ok(0);
+         };
+         if !count.is_null() {
+@@ -368,6 +370,62 @@
+     WARNING_KINDS_OTHER.load(std::sync::atomic::Ordering::Relaxed)
+ }
+ 
++/// kebab hj-0004: the kinds kept.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_warning_kinds_kept() -> usize {
++    WARNING_KIND_LIST.lock().map_or(0, |kinds| kinds.len())
++}
++
++/// kebab hj-0004: the kind at `index` counting from the most counted; of kinds counted alike, the one first seen latest first.
++fn warning_kind_ranked(kinds: &[WarningKind], index: usize) -> Option<&WarningKind> {
++    let mut order: Vec<usize> = (0..kinds.len()).collect();
++    order.sort_by(|&a, &b| kinds[b].count.cmp(&kinds[a].count).then(b.cmp(&a)));
++    order.get(index).map(|&at| &kinds[at])
++}
++
++/// kebab hj-0004: draws and passes the device recorded as nothing or skipped, its pipeline makings, and the copies in it skipped,
++/// from its work counts, into the caller's 24 words (NMB_DRAW_PATHS in the header gives the order). `Device::work_counts` first
++/// lowers what open render encoders logged, as for `nmb_device_texture_paths`.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_device_draw_paths(device: *const NmbDevice, out: *mut u64) -> bool {
++    guard(false, || {
++        if out.is_null() {
++            return Err("null draw paths".into());
++        }
++        // SAFETY: the header's 24 words.
++        let out = unsafe { std::slice::from_raw_parts_mut(out, 24) };
++        let w = get(device)?.0.work_counts();
++        let values = [
++            w.draws_dropped_unmade,
++            w.draws_dropped_still_making,
++            w.dispatches_dropped_still_making,
++            w.creations_left_making,
++            w.pipelines_pooled,
++            w.residual_form_draws,
++            w.residual_form_makings,
++            w.pipeline_pool_busy,
++            w.creation_pipelines_made,
++            w.creation_pipelines_drawn,
++            w.color_group_passes,
++            w.color_group_draws_skipped,
++            w.untouched_passes_skipped,
++            w.stand_ins_made,
++            w.stale_detached_reaches,
++            w.texel_shadows_dropped,
++            w.unlisted_argument_sampler_buffers,
++            w.dirty_copies_in_gated,
++            w.dirty_copies_in_whole,
++            w.dirty_copies_in_skipped,
++            w.copied_host_buffers_made,
++            w.copied_host_buffers_refused,
++            w.copied_copy_in_bytes,
++            w.copied_copy_in_bytes_skipped,
++        ];
++        out.copy_from_slice(&values);
++        Ok(true)
++    })
++}
++
+ /// kebab hj-0003: how the device made textures over buffers and host pages, from its work counts, into the caller's 32 words
+ /// (NMB_TEXTURE_PATHS in the header gives the order). `Device::work_counts` first lowers what open render encoders logged.
+ #[unsafe(no_mangle)]
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -2117,15 +2117,32 @@
+    (unsigned long long)work[0],ms(work[1]),ms(work[2]),ms(work[3]),(unsigned long long)work[4]);
+   row("V cache hit%llu miss%llu wr%llu | msg i%llu w%llu",(unsigned long long)work[7],(unsigned long long)work[8],(unsigned long long)work[9],(unsigned long long)work[5],
+    (unsigned long long)work[6]);
+-  char warning[200];size_t n=nmb_last_warning(warning,sizeof warning);
+-  if(n){row("W %.86s",warning);if(n>86)row("Wb %.86s",warning+86);}
+-  // kebab hj-0003: each warning kind's count and first message, and how textures over buffers and host pages were made.
+-  for(size_t i=0;i<6;i++){uint64_t count=0;char kind[200];if(!nmb_warning_kind(i,&count,kind,sizeof kind))break;row("WK%zu n%llu %.80s",i,(unsigned long long)count,kind);}
++ }
++ {
++  std::lock_guard<std::mutex> lock(gProblemLock);
++  char formats[160];native_bridge_metal_formats_locked(formats,sizeof formats);row("F %.86s",formats);
++  const SurfaceRefusal &r=gSurfaceLastRefusal;
++  if(r.step)row("SR %u %08x %c%c%c%c pl%u/%u o%llx rb%llu a%llx %llux%llu pf%u",r.step,r.format,(char)(r.format>>24),(char)(r.format>>16),(char)(r.format>>8),
++   (char)r.format,r.plane,r.planes,(unsigned long long)r.offset,(unsigned long long)r.row,(unsigned long long)r.allocation,(unsigned long long)r.width,
++   (unsigned long long)r.height,r.pixelFormat);
++  for(unsigned i=0;i<3;i++){
++   const auto &r=gRenderProblems[i];if(!r.count)continue;
++   row("ERR%u n=%llu first %.64s",i,(unsigned long long)r.count,r.first);
++   row("ERR%u first+ %.86s",i,strlen(r.first)>64?r.first+64:"");
++   row("ERR%u last %.80s",i,r.last);
++   row("ERR%u last+ %.86s",i,strlen(r.last)>80?r.last+80:"");
++  }
++  row("P0 %.86s",gLastProblems[0]);
++ }
++ // kebab hj-0004: the hj rows after the problem rows, so that a render problem's rows are never cut for them; the warning kinds
++ // most counted first (the W rows gave the last warning alone), then how textures were made, what draws and copies were skipped.
++ if(gDevice) {
++  for(size_t i=0;i<5;i++){uint64_t count=0;char kind[200];if(!nmb_warning_kind(i,&count,kind,sizeof kind))break;row("WK%zu n%llu %.80s",i,(unsigned long long)count,kind);}
+   uint64_t tp[NMB_TEXTURE_PATHS]={};
+   if(nmb_device_texture_paths(gDevice,tp)){
+-   row("TP ip%llu ipd%llu ipf%llu pit%llu sh%llu shz%llu shf%llu dbi%llu dbf%llu wk+%llu",(unsigned long long)tp[0],(unsigned long long)tp[1],
++   row("TP ip%llu ipd%llu ipf%llu pit%llu sh%llu shz%llu shf%llu dbi%llu dbf%llu wk%zu+%llu",(unsigned long long)tp[0],(unsigned long long)tp[1],
+     (unsigned long long)tp[2],(unsigned long long)tp[3],(unsigned long long)tp[4],(unsigned long long)tp[5],(unsigned long long)tp[6],
+-    (unsigned long long)tp[7],(unsigned long long)tp[8],(unsigned long long)nmb_warning_kinds_other());
++    (unsigned long long)tp[7],(unsigned long long)tp[8],nmb_warning_kinds_kept(),(unsigned long long)nmb_warning_kinds_other());
+    row("TS ex%llu rt%llu sw%llu pe%llu cf%llu un%llu ro%llu de%llu im%llu pi%llu pl%llu so%llu db%llu",(unsigned long long)tp[9],
+     (unsigned long long)tp[10],(unsigned long long)tp[11],(unsigned long long)tp[12],(unsigned long long)tp[13],(unsigned long long)tp[14],
+     (unsigned long long)tp[15],(unsigned long long)tp[16],(unsigned long long)tp[17],(unsigned long long)tp[18],(unsigned long long)tp[19],
+@@ -2134,6 +2151,16 @@
+     (unsigned long long)tp[24],(unsigned long long)tp[25],(unsigned long long)tp[26],(unsigned long long)tp[27],(unsigned long long)tp[28],
+     (unsigned long long)tp[29],(unsigned long long)tp[30],(unsigned long long)tp[31]);
+   }
++  uint64_t dp[NMB_DRAW_PATHS]={};
++  if(nmb_device_draw_paths(gDevice,dp)){
++   row("DD du%llu ds%llu xs%llu cl%llu po%llu rd%llu rm%llu pb%llu cm%llu cd%llu",(unsigned long long)dp[0],(unsigned long long)dp[1],
++    (unsigned long long)dp[2],(unsigned long long)dp[3],(unsigned long long)dp[4],(unsigned long long)dp[5],(unsigned long long)dp[6],
++    (unsigned long long)dp[7],(unsigned long long)dp[8],(unsigned long long)dp[9]);
++   row("DS cgp%llu cgs%llu ut%llu si%llu sd%llu tsd%llu us%llu",(unsigned long long)dp[10],(unsigned long long)dp[11],(unsigned long long)dp[12],
++    (unsigned long long)dp[13],(unsigned long long)dp[14],(unsigned long long)dp[15],(unsigned long long)dp[16]);
++   row("DC dg%llu dw%llu dsk%llu chm%llu chr%llu cin%llu csk%llu",(unsigned long long)dp[17],(unsigned long long)dp[18],(unsigned long long)dp[19],
++    (unsigned long long)dp[20],(unsigned long long)dp[21],(unsigned long long)dp[22],(unsigned long long)dp[23]);
++  }
+  }
+  {
+   // kebab hj-0003: the texture tally, the six kinds with the most textures made: how, format, made (and /refused).
+@@ -2150,22 +2177,6 @@
+   row("%s",text);
+  }
+  {
+-  std::lock_guard<std::mutex> lock(gProblemLock);
+-  char formats[160];native_bridge_metal_formats_locked(formats,sizeof formats);row("F %.86s",formats);
+-  const SurfaceRefusal &r=gSurfaceLastRefusal;
+-  if(r.step)row("SR %u %08x %c%c%c%c pl%u/%u o%llx rb%llu a%llx %llux%llu pf%u",r.step,r.format,(char)(r.format>>24),(char)(r.format>>16),(char)(r.format>>8),
+-   (char)r.format,r.plane,r.planes,(unsigned long long)r.offset,(unsigned long long)r.row,(unsigned long long)r.allocation,(unsigned long long)r.width,
+-   (unsigned long long)r.height,r.pixelFormat);
+-  for(unsigned i=0;i<3;i++){
+-   const auto &r=gRenderProblems[i];if(!r.count)continue;
+-   row("ERR%u n=%llu first %.64s",i,(unsigned long long)r.count,r.first);
+-   row("ERR%u first+ %.86s",i,strlen(r.first)>64?r.first+64:"");
+-   row("ERR%u last %.80s",i,r.last);
+-   row("ERR%u last+ %.86s",i,strlen(r.last)>80?r.last+80:"");
+-  }
+-  row("P0 %.86s",gLastProblems[0]);
+- }
+- {
+   std::lock_guard<std::mutex> lock(gCommitLock);
+   const uint32_t newest=(uint32_t)gCommits.load();
+   row("%s","Q timing v2: per-buffer API counts; ctc=commit-to-callback; age includes caller idle");
