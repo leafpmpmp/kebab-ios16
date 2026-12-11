@@ -3337,6 +3337,15 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
 - **Run 117's image:** `out/kebab-p113g3.img` (`6aa2ad78…`): 116's with kernel 113. Record `payload-p113g3.json`; kernel arguments, ADT and trust cache are 116's.
   - **The plan:** the owner pulls the cover sheet down a few times as before and uses the phone a little. The sheet should show its content and nothing should freeze.
   - **`ACCEL?` after:** `pinned` covers the Core Animation shared kinds; the file kinds are still copied; `ro_failed` 0, `BoImport` refusals 0, no GPU fault. `BBOARD?` shows no thread waiting uninterruptibly.
+- **Run 117** (owner: "Yes, run 117"; `out/kebab-p113g3.img`; `logs/p117.log`): **0082 works as designed, and the owner: "Still black".**
+  - **At 110 s:** 62 read-only imports, none refused, no fault, no panic. `BBOARD?`: no backboardd thread waits uninterruptibly.
+    - 25 pinned and read live (87 MiB): kind 1, Core Animation true-shared memory, and kind 0.
+    - 37 copied (14 MiB): the three file-backed kinds.
+  - **One pin's prepare took 1.55 s** (`prep_us_max=1547544`), under the core's lock, so the GPU's queue waited as long: a visible stall. The copies' prepares in run 116 took 247 ms at most. Why a prepare of a few MiB takes that long is not known (pages in the compressor, or busy while the other process writes them, are guesses). Moving the prepare out of the core's lock would at least stop it stalling the queue.
+  - **So the read-only imports are not the black sheet**, whether refused (113), pinned (114), copied (115, 116) or pinned live (117). Run 116's zero pages were most likely real content: large Core Animation layers that are mostly transparent.
+  - **What run 112's video says** (above): the sheet is black only while it moves. Its buttons are drawn, the home screen under it is right, and once it is down the lock screen's wallpaper and clock are right. So the content is there; what fails is something drawn only during the transition. That is most likely the material or blur the sheet shows as it moves (iOS 16 blurs the wallpaper in and out), which the CPU renderer skips and which backboardd now draws through the Metal plug-in.
+  - **Kept:** 0082. Reading shared memory live is right whatever the black is: a snapshot would freeze any layer another process redraws.
+  - **Next, to be asked:** pull run 117's unified log over the console (`tools/kebab-log-pull.py`; the phone is on the home network) and count the GPU userland's messages during the pulls, by format string only: the plug-in's refusals, metal2vulkan's unsupported features, Turnip's errors. That shows which Metal feature the transition needs and does not get.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
