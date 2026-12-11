@@ -1,0 +1,92 @@
+{
+  "generation": 2,
+  "directory_on_phone": "/private/preboot/.hios-gpu-2",
+  "mounted_over": "/System/Library/Extensions",
+  "publish": false,
+  "entries": [
+    {
+      "kind": "directory",
+      "path": "NativeAdrenoMetal.bundle",
+      "mode": "0o755",
+      "bytes": 0,
+      "sha256": null
+    },
+    {
+      "kind": "file",
+      "path": "NativeAdrenoMetal.bundle/Info.plist",
+      "mode": "0o644",
+      "bytes": 622,
+      "sha256": "52c9659d7d1da9a46aaed8030634cf466d87e89f0a405eeb9bd8925906b4beae"
+    },
+    {
+      "kind": "file",
+      "path": "NativeAdrenoMetal.bundle/NativeAdrenoMetal",
+      "mode": "0o755",
+      "bytes": 24927536,
+      "sha256": "d4afe958dc28841a31cf4a01bdf699a1dd61e5f1aaf1b0521a70c6b861759a6b"
+    },
+    {
+      "kind": "directory",
+      "path": "NativeAdrenoMetal.bundle/_CodeSignature",
+      "mode": "0o755",
+      "bytes": 0,
+      "sha256": null
+    },
+    {
+      "kind": "file",
+      "path": "NativeAdrenoMetal.bundle/_CodeSignature/CodeResources",
+      "mode": "0o644",
+      "bytes": 2042,
+      "sha256": "8af61fc7b9cf4d88d04b7008a4fd3325060f55926edce05ee8f83b9603099e51"
+    },
+    {
+      "kind": "file",
+      "path": "NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib",
+      "mode": "0o755",
+      "bytes": 17275984,
+      "sha256": "5e61ecb080237e27f70ced46f6be291bd9d160473f477d114bfa9fe6f6d4931b"
+    },
+    {
+      "kind": "file",
+      "path": "NativeAdrenoMetal.clients",
+      "mode": "0o644",
+      "bytes": 11,
+      "sha256": "e21ed31c8482c3fdff78a4d75aa57102e2c6082c87e932f6e05efe006187809b"
+    }
+  ],
+  "file_bytes": 42206195,
+  "macho_cdhashes": [
+    {
+      "path": "NativeAdrenoMetal.bundle/NativeAdrenoMetal",
+      "cdhash": "fdf3e9917b6e45b9aba883fe9152fd2ec5671a98",
+      "identifier": "org.blu-sharky.NativeAdrenoMetal"
+    },
+    {
+      "path": "NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib",
+      "cdhash": "e148c441389d09d859af2cab45982c1959d0c0c3",
+      "identifier": "org.blu-sharky.turnip"
+    }
+  ],
+  "owner_module_checked": true,
+  "manifest": {
+    "file": "hios-gpu-overlay-2.bin",
+    "bytes": 640,
+    "sha256": "193773948e39152379d2cbe44a9dad13cf31631672c054364ddc72b01c480740"
+  },
+  "stage": {
+    "file": "hios-gpu-overlay-stage-2.bin",
+    "bytes": 64,
+    "sha256": "a2a96d39baa39089be4f89f321a5e59feedbac83db4b997959265aa26b288a23"
+  },
+  "archive": {
+    "bytes": 42206563,
+    "sha256": "9da5bafd5830ea1a84fa4db316fb5039162a3fc8f82ea0506850d89500d6442f"
+  },
+  "blob": {
+    "file": "gpu-overlay-2.zlib",
+    "bytes": 13291257,
+    "sha256": "a3daa692f43991b02a40cfb5942383fdd183f261b11803467101f36c0f527109",
+    "boot_b_offset": 75497472,
+    "boot_b_bytes": 100663296
+  }
+}

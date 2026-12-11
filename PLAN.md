@@ -3038,6 +3038,25 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - The right fixture is in the pinned metal2vulkan (219f0136) at `crates/metal2vulkan-validation/fixtures/public/`: 6,374 bytes, blob `a10272f2…`. Our checkout is sparse and blobless, so getting it is a download (to be asked for).
     - Fixing it rebuilds the plug-in, since the fixture is built into it: a new cdhash, so the owner module's generation 2 and overlay generation 2, staged by a mode 6 run and then booted.
   - **QuartzCore's counts are by design.** The self-test compiles each of QuartzCore's functions generically, with no constant values, and houji's comment says the refusals (function constants, tile functions) are expected. QuartzCore gives the values when it draws. The names are printed only with `NMB_LIST`, to stderr, which backboardd doesn't keep. What publishing needs is the specialization path, which check 9 tests once it has the right fixture.
+- **Generation 2: the plug-in with the right fixture** (owner: "Yes, fetch it"). Built on the Mac; nothing on the phone yet.
+  - **The fetch:** `kernel_function_constant_gate_fold.ll` at metal2vulkan 219f0136, from raw.githubusercontent.com, into its own new directory `~/kebab/work/src/m2v-fixtures2/`. 6,374 bytes, git blob `a10272f2…`, the pinned tree's own; it defines `fcfold`. Assembled with llvm-as 23.1.6 to `build/air/kernel_function_constant_gate_fold.air`, 5,512 bytes (`f4d513b5…`).
+  - **The plug-in:** houji's `build-metal.py` as in step 1, with only `--function-constant-air` changed; output `~/kebab/work/build/metal-kebab2`.
+    - The worktree is still exactly 99beb10 plus hj-0001 and hj-0002. Offline (`CARGO_NET_OFFLINE`), nothing fetched.
+    - Two starts failed before anything compiled. The ssh session needs `DEVELOPER_DIR` set to Xcode, for the iPhone SDK, and the project's `CARGO_HOME` and `RUSTUP_HOME` in `~/kebab/work/rust`.
+    - The build record differs from step 1's only in the fixture's, the bridge archive's and the plug-in's hashes. Info.plist, Turnip, `_CodeSignature/CodeResources` and the clients file are byte-identical. The 444 imports are identical, the same 2 compiler warnings appear, and it is signed as before (ad hoc, 16 KiB pages).
+    - The plug-in: 24,927,536 bytes, cdhash `fdf3e991…`. Record `build-records/metal-build-2.json`.
+  - **Owner module generation 2:** `kebab-trust-bundle.py --app --owner` with the new plug-in and Turnip. Rebuilding generation 1 first gave `8ea79ace…` byte for byte.
+    - `work/payload/kernel.macho-app-owner2.trustcache`: 68,588 B, `ff2ceaf0…`, entries `fdf3e991…` and `e148c441…`. It passes the ValidTrustCaches port.
+    - It differs from generation 1 only inside the owner module (56 bytes, between offsets 68,520 and 68,583). Record `build-records/trust-bundle-owner2.json`.
+  - **Overlay generation 2:** `kebab-gpu-overlay.py --generation 2 --trust-bundle-record`. The same 7 entries, with only the plug-in changed, and no `.publish`.
+    - Manifest `19377394…` (640 B), stage record `a2a96d39…`, blob 13,291,257 B (`a3daa692…`).
+    - On the phone it goes to `/private/preboot/.hios-gpu-2`. Generation 1 stays beside it, since a new build is a new directory. Record `build-records/gpu-overlay-2.json`.
+  - **Images** (kernel 104; the ADTs made by `kebab-adt-chosen.py` as generation 1's were; `build-records/adt-gpu-overlay2.json`):
+    - **107a, staging:** `out/kebab-p104g2stage.img` (`cbcffb74…`, 88,788,992 B): 104a's arguments with a fresh clock, the staging ADT `9db7d6d7…`, module 2, and the blob at 0x4800000. Records `payload-p104g2stage.json`, `boot-tail-p104g2stage.json`.
+    - **107b, normal:** `out/kebab-p104g2.img` (`3b28a47b…`): run 107's image (kernel 104, switch 2) with the generation-2 ADT `14612843…` and module 2. Record `payload-p104g2.json`.
+    - The kill switch: run 106's image (generation 1, which stays on Preboot) or run 105's (switch 1).
+  - **Expected:** check 9 passes (`F0`). The bridge then tries houji's scanout service once (open type 0x4148). Our accelerator refuses it, the plug-in sends one `P0 e…` line and stops; it doesn't retry. No device is published.
+- **Next: runs 107a and 107b.** 107a stages generation 2 and ends in the deliberate panic; 107b boots it. The console only reads: `OVERLAY?` and `ACCEL?`.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
