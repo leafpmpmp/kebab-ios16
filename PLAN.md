@@ -2808,7 +2808,18 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - GPUSURF: the surface freed while the core might pin it, the release thread able to outlive the command buffer, and checks on the global count: fixed as above;
     - the comments and the description now say what the code does.
   - **Build:** kernel 100 = kernel 99 + 0070 (`kernel_sha256` `573dc90d…`), with no warning on a 0070 line. Images with run 101's arguments, ADTs and trust caches: `out/kebab-p100surf0.img` (switch 0), `out/kebab-p100surf1.img` (1), `out/kebab-p100surf2.img` (2).
-  - **Still open:** the swap's cost on the phone (the hash and the flush while a process draws); a lock for the import lists that is never held across a drain, a recovery or a flush, if the tick budget shows; whether Metal looked for the bundle (unified log); the QuartzCore `MTLDevice` selector check (step 1); the owner module's load check (step 2); per-thread access records; more than 4 spaces; the SwapEnd fence refinement if swaps wait too long.
+  - **Still open:** the swap's cost with Apple's processes drawing (run 102 measured the test's: hash 0.15–0.18 ms, flush 0.8 ms); a lock for the import lists that is never held across a drain, a recovery or a flush, if the tick budget shows; whether Metal looked for the bundle (unified log); the QuartzCore `MTLDevice` selector check (step 1); the owner module's load check (step 2); per-thread access records; more than 4 spaces; the SwapEnd fence refinement if swaps wait too long.
+- **Run 102** (owner: "Yes, run 102"; `out/kebab-p100surf2.img`, switch 2, fresh boot; `logs/p102.log`): **passed.**
+  - **Boot:** as in run 101. The chain passed its 21 steps (289 ms). Then GPUMAP, GPUFENCE (1.22 s), GPUFAST (0.42 s) and GPUSERVE, all result 0: `GPUSERVE: boot; metal=2 agx=1 phase=2 passed=4 ... result=0 wifi=2 ms=1665`. No panic, no lost console output.
+  - **`ACCEL?`** a minute after the chain: Apple's opens as before (type 1 twice by backboardd, pid 57; type 0x21 by aggregated), all refused. The core: serving, 20009 of 20009 fences retired, no recoveries. The swap's hook had run 56 times, all on the fast path (`looked=0`): nothing draws on the GPU yet, so it cost nothing.
+  - **`GPUSURF`: passed** (`result=0 failed_step=0`, all 15 checks), on a 1125×2436 surface buffer (10,977,280 bytes):
+    - after the GPU's job had finished, the CPU still read the old word (`stale=0`) until the swap's flush; then it read `0xa69c0070`. The GPU's writes are not coherent with the CPU's cache, as designed for;
+    - the call waited 21.1 ms for the job held 20 ms, then showed `0xa69c0071`;
+    - the other surface was left alone (apart), and the first's third word `0xa69c0072` was seen;
+    - each call marked its import (1,1,1), a last call had nothing to do, and after the close the space was back, nothing was dirty and nothing was kept; no faults.
+    - Cost on the phone: the hash and scan of the framebuffer-sized surface 150–181 µs; its flush 0.71–0.84 ms (avg 0.79 ms).
+  - **`ACCEL?` again:** 1 client made (the test's), 1 test, no spaces, 20012 of 20012 retired, no recoveries, still serving. The swap counts are the test's 6 calls (4 looked, 1 apart, 1 wait, 3 flushes, 3 marked, none busy or stuck).
+  - backboardd kept pid 57; 16 swaps. The step-4c record is complete: a process's GPU writes will be in the CPU's view before a swap copies them. Step 5 (first light) needs an Apple process to draw through Metal, which still waits on the owner's stage 3 decisions.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
