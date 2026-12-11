@@ -3010,7 +3010,21 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
 - **Also shown:** whether AMFI lets backboardd load the two owner-module files (a refusal means no plug-in opens at all), and whether backboardd's sandbox admits the reads and the open.
 - **Image:** `out/kebab-p103overlay2.img` (`c5e18fd6…`), run 105's image with `kernel.macho-gpu-overlay1-metal2.adt` (`9c576569…`): from `kernel.macho-gpu-metal2.adt` plus the manifest, one byte different from run 105's ADT (the switch). Records: `build-records/payload-p103overlay2.json`, `adt-gpu-overlay1.json` (`normal_switch2`).
 - **The kill switch:** if backboardd crash-loops, FASTBOOT from the console and flash run 105's `out/kebab-p103overlay1.img` (switch 1). A GPU hang is the core's: the 500 ms watchdog and at most 4 recoveries, then the GPU is lost for the boot and every client is told.
-- **Next: run 106**, this image. The console only reads: the boot lines, then `ACCEL?` (and `OVERLAY?`) once backboardd has had time to test. No console GPU command.
+- **Run 106** (owner: "Yes, run 106"; `out/kebab-p103overlay2.img`, switch 2; `logs/p106.log`, 13:31): **passed. backboardd loaded the plug-in from the overlay, and every GPU stage of its self-test passed.**
+  - **Boot:** the overlay mounted (check 0.72 s), the chain passed its 21 steps (254 ms), GPUSERVE returned 0 with `metal=2`. Wi-Fi joined with no power request from wifid this time. No panic.
+  - **Loading:** `backboardd[57]` opened type 0x4147 at 65.05 s. So AMFI let it load the owner module's plug-in and Turnip, and its sandbox let it read the overlay and open our client. No other process opened 0x4147.
+  - **The markers** (`ACCEL?` at 15 min; 177 markers, 7 clients made, none refused):
+    - `1 2 3`: the open succeeded. `0x1100`: all 256 selectors admitted, none filtered.
+    - `0x3001`–`0x3011`, then `0x3101`–`0x3111`: the user test's 17 steps passed uncached, then write-combined; `0x5004`: 4 words verified.
+    - `0x6000`–`0x600b`, 65.07–68.96 s: Turnip's smoke test passed whole. The library loaded (3.3 s after the start), then the instance, device, fill (`600a` pattern right), compute (`6104` all words right) and render (`6204` image right), all destroyed. **The first Turnip-built command streams, compute and draw ran on our core.**
+    - The bridge's line, decoded from its `0x7ffe` text stream: `M s0 c0 r0 i0 q141 k3/4 p13/8 F6 6609 specialized function: spe` (cut at 63 characters by the plug-in). The bridge's self-test passed (`0x65f0`): no compute, render or import errors. Of QuartzCore's library (141 functions), 3 of 7 kernels and 13 of 21 vertex/fragment pairs translated. The frontend checks failed (`0x66f1`): 6 failures, the first at check `0x6609`, about a specialized function (function constants). So the scanout stage did not run, and no type 0x4148 open was made.
+    - The test ended at 84.85 s; the bridge's part took about 16 s.
+  - **The core:** 20035 of 20035 fences retired, no faults, no recoveries, no verdict. One space is still held: the frontend's device, which the plug-in keeps for the scanout stage. GPUSURF: 209 swaps, none had dirty imports.
+  - **backboardd** kept pid 57 for the whole run (no crash loop) and kept drawing on the CPU. The only other notable lines are thread-count watermarks of duetexpertd, suggestd and healthd.
+  - **What the report lacks:**
+    - The user test's summary goes through SetMetadata with handle 1. houji's driver records the text before it checks the handle; ours refuses the bad handle and records nothing.
+    - The accelerator keeps the first and last 64 markers and the first 64 codes (of 96). The 49 in between, including Turnip's `T` line and the bridge's `0x65xx`/`0x66xx` progress, were lost.
+  - **What it means:** our side (the open, the sandbox, the ABI, submission, fences, cache modes) works for a real Apple process with Turnip. What stands before publishing is the userland translation: the frontend's 6 failed checks and QuartzCore's 4 kernels and 8 pairs that don't translate. Published, QuartzCore would use those shaders.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
