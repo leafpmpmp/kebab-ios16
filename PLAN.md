@@ -2619,6 +2619,7 @@ Sources:
    - The alternative, a `MetalPluginName` with `../` in it (Metal doesn't sanitise it), needs no mount. But it depends on every client's sandbox reading a Data path, and on an Apple quirk. Not recommended.
 3. **Our code inside Apple's processes:** any Metal plug-in, by design, runs in backboardd and in every process that uses Metal. That is Apple's own loading mechanism, not injection, but it is owner-built code in Apple processes.
 4. **The downloads** in step 1, each asked for with its size. Xcode and the iOS SDK are already installed.
+   **Decided 2026-12-11 (owner: "go for it", after run 102, in answer to these four):** 1, 2 and 3 as written above. 4 as written: each download is still asked for with its name, source and size before it is fetched. Item 5 is not part of the decision and stays over the line.
 5. **Not in this plan; only if research forces it:**
    - a sandbox exception for backboardd's GPU calls (if its stock profile admits no usable selector);
    - QuartzCore text fixups (if the formats can't be avoided).
@@ -2820,6 +2821,22 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - Cost on the phone: the hash and scan of the framebuffer-sized surface 150–181 µs; its flush 0.71–0.84 ms (avg 0.79 ms).
   - **`ACCEL?` again:** 1 client made (the test's), 1 test, no spaces, 20012 of 20012 retired, no recoveries, still serving. The swap counts are the test's 6 calls (4 looked, 1 apart, 1 wait, 3 flushes, 3 marked, none busy or stuck).
   - backboardd kept pid 57; 16 swaps. The step-4c record is complete: a process's GPU writes will be in the CPU's view before a swap copies them. Step 5 (first light) needs an Apple process to draw through Metal, which still waits on the owner's stage 3 decisions.
+
+**Stage 3 step 1: the toolchain and sources (2026-12-11; owner: "go for it" took the four decisions).** The downloads, worked out from houji's pinned files (read on the web, nothing fetched), each to be asked for with its source and size:
+- **What houji pins** (`sources.lock.json` at 99beb10): Mesa `85fda3b3` (freedesktop's GitLab; houji names Chromium's mirror) with houji's Turnip patch and overlay; metal2vulkan `219f0136` (`steelbrain/metal2vulkan`) with houji's overlay; Rust 1.98.0 with the `aarch64-apple-ios` target (`docs/development.md`; the build calls `cargo +1.98.0`, which overrides metal2vulkan's own `rust-toolchain.toml` of 1.98.1).
+- **Smaller than planned:**
+  - metal2vulkan is 1.75 GB at that commit, 1.5 GB of it a validation corpus. The bridge's `Cargo.lock` uses only three of its crates (`metal2vulkan`, `-air`, `-runtime`, 54 MB unpacked), plus two `.ll` fixtures. A shallow, sparse fetch takes just those; houji's `prepare-sources.py` would `git archive` the whole tree, so our assembly does the same steps on the sparse checkout.
+  - The two AIR inputs are LLVM text (`runtime_examples.ll`, `function_constant_interface.ll`) assembled with `llvm-as`, which Homebrew's LLVM 23 on the Mac has. Xcode 27.2's Metal Toolchain (not installed) is not needed.
+- **Needed besides the plan's list:** Mesa turns on its BVH path for Turnip, which needs `glslangValidator` ≥ 12.2 (Homebrew's glslang 16.7.0, with spirv-tools and spirv-headers); Python 3.15 has no `distutils`, so Mesa needs `packaging` too.
+- **The list:**
+  1. houji's repository at 99beb10, GitHub, about 7 MB;
+  2. metal2vulkan at 219f0136, GitHub, shallow and sparse: the three crates, the workspace's root files and the two fixtures, at most about 55 MB;
+  3. Mesa at 85fda3b3, freedesktop's GitLab, a shallow fetch of that commit, about 60–80 MB (GitLab does not state it in advance);
+  4. Rust 1.98.0 from static.rust-lang.org: rustup-init 11.4 MB, rustc 49.4 MB, cargo 8.9 MB, the macOS std 29.7 MB and the iOS std 28.7 MB, 128 MB in all, minimal profile;
+  5. 34 crates from crates.io for the bridge (its `Cargo.lock`), about 5 MB;
+  6. from PyPI: meson 1.12.1 (1.11 MB), Mako 1.4.3 and MarkupSafe 3.0.4, PyYAML 6.0.4 and packaging 26.4, 1.5 MB in all;
+  7. from Homebrew: bison 3.8.2 (keg-only, so macOS's 2.3 stays as it is) and glslang 16.7.0 with spirv-tools and spirv-headers, about 10 MB.
+- **Where they go** (on the Mac, nothing on the phone): sources in `~/kebab/work/src/`; Rust with `RUSTUP_HOME`/`CARGO_HOME` in `~/kebab/work/rust` and no change to the shell's profile; the Python packages in a venv in `~/kebab/work/venv-mesa`; Homebrew's in `/opt/homebrew`.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
