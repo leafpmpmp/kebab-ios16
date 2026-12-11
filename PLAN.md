@@ -3178,6 +3178,29 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Kernel 107** (`rebuild.sh 107`; no new warnings in the two files). Unmuted prelink `b6b7b4a7…`.
 - **Run 111's image:** `out/kebab-p107g3.img` (`c4b37535…`): 110's with kernel 107. Record `payload-p107g3.json`.
   - **The plan:** the owner swipes up, scrolls the notification panel, uses the home screen and the App Library. `ACCEL?` every 30 s: the refusals, `tables_peak` and `leaves` against what the runtime does.
+- **Run 111** (owner: "Yes, run 111"; `out/kebab-p107g3.img`; `logs/p111.log`, 15:29): **0076 works; no crash; the screen flickers.**
+  - **Boot:** generation 3 mounted, 21 steps passed, backboardd (57) made its device at 70 s.
+  - **0076:** backboardd 57 kept its process through the whole test: no refusal of a map, no fault, no recovery; 3,479 commits in 474 s. The only refusals are the no-copy `BoImport`s (762, cleanly).
+  - **Not seen:** 0075's longest wait and 0076's `tables_peak` and `leaves`. The kernel's printf cuts a line at 255 bytes, and they were at the end of GPUSERVE's report line.
+  - **The owner:** "Now the colors looks right. App library, home search icon, notification panel. But there are casual flickering when I scroll between home screen and app library/widget page."
+  - **What the pictures show** (camera clip `captures/p111/clip1.mp4`; the owner's own 27 s video from 15:37:54, kept on the owner's machine):
+    - On the widget page, one frame showed the home screen instead, and the next a mix of the two.
+    - Moving between pages, single frames of the wallpaper alone, with no icons or widgets. While the owner scrolled the App Library, the wallpaper alone for about 2.5 s.
+  - **The cause: the swap copied surfaces the GPU had not finished.**
+    - The swap's wait (0070) had 100 ms a vsync tick, and the copy goes ahead whatever it returns. The GPU took 27 ms a commit on average (138 ms at most); commits queued, and commit-to-complete took 60 ms on average, 827 ms at most. The wait is for the process's newest submission, so the queue behind the frame counts too.
+    - `GPUSURF` over the run: 3,447 calls, 233 timeouts (the longest wait 101.7 ms), 245 stuck (no wait after a timeout), 26 without the core's lock. In the 60 s around the owner's video: 50 timeouts, 38 stuck, 6 without the lock. The idle intervals had none.
+    - The GPU draws the wallpaper's pass first and the icons and materials after, so a copy in between shows the wallpaper alone; a copy before the frame's first pass shows the frame drawn into that buffer before.
+    - houji's runtime can report a command buffer scheduled while its batch is held in a group (`schedule_held`), but a batch naming a wrapped image takes the group to the kernel in its own call. So the kernel knows the frame's last work by the time the swap comes, and a longer wait is enough. A snapshot of the fence at swap time would not be: the held batches before it may not be in the kernel yet.
+  - **Speed:** about 10 swaps a second shown while the owner moved (300 to 540 calls each 30 s). The GPU is the limit: 27 ms a commit in sysmem mode. Pipelines: 126 in 5.2 s, the slowest 800 ms; the cache hit 82 times and missed 149, and wrote 23.
+- **0077 (`tools/patch-kebab-gpu-swap-wait.py`): a swap copies a surface only once the GPU has finished it.**
+  - `KEBAB_FB_GPU_WAIT_MS` is 1 s, not 100 ms. A hang still ends the wait at once (the engine's verdict, ENXIO), and after a wait that ran out the next ones do not wait while no fence retires. The vsync tick copies the queued swaps outside the swap queue's lock, so a longer wait does not hold it.
+  - While the GPU is behind, the display shows the last finished frame for longer instead of an unfinished one, and CoreAnimation is told of fewer vsyncs.
+  - GPUSERVE's report ends at `reason`; `KEBAB GPUSERVE: maps; waits= held= wait_us_max= tables_peak= leaves= leaves_peak=` is a line of its own (88 bytes in the host test; the report line 219).
+  - **Host tests** (`t77/host`): serve, surface and reset pass. The framebuffer file is not in the host model; its change is the constant and the comment.
+  - **Kernel 108** (`rebuild.sh 108`; the framebuffer file's warnings are a subset of kernel 100's, its last compile). Unmuted prelink `07867d5e…`.
+- **Run 112's image:** `out/kebab-p108g3.img` (`80a48e2f…`): 111's with kernel 108. Record `payload-p108g3.json`.
+  - **The plan:** the owner moves between the home screen, the widget page and the App Library as in the video. `ACCEL?` every 30 s: `GPUSURF`'s timeouts and stuck should stay at 0, and the maps line shows `tables_peak` and `leaves`.
+  - **Next, for speed (not started):** the GPU's clock and bus votes. Run 111's 27 ms a commit for the home screen is slow for an A650; what level the GMU runs the GPU and the DDR at is not yet known. Changing it is a new kind of hardware write: to be asked first.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)

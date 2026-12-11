@@ -1,0 +1,44 @@
+--- a/iokit/Kernel/arm/KebabFramebuffer.cpp
++++ b/iokit/Kernel/arm/KebabFramebuffer.cpp
+@@ -72,11 +72,14 @@
+ /* kebab 0070 (stage 3 step 4c): before a surface is copied, what the GPU wrote to it is waited for and put in
+  * the CPU's view (KebabNativeA650Surface.h): KEBAB_FB_GPU_WAIT_MS for all the surfaces a vsync tick (or the
+  * power-off drain) copies, each given what is left (fGpuDeadline). It returns at once while no process draws
+- * on the GPU; whatever it returns, the copy goes ahead. */
++ * on the GPU; whatever it returns, the copy goes ahead.
++ * kebab 0077: 1 s, not 100 ms: with the GPU behind, a frame's work took longer than 100 ms to finish, and the
++ * copy showed it unfinished (the wallpaper alone, or the frame before in that buffer). A hang ends the wait at
++ * once (the engine's verdict), and after a wait that ran out the next ones do not wait while no fence retires. */
+ struct kebab_gpu_surface_note;
+ extern "C" int kebab_gpu_surface_ready(void *memory, uintptr_t kernel, uint64_t bytes, uint64_t budget_ns,
+     struct kebab_gpu_surface_note *note);
+-#define KEBAB_FB_GPU_WAIT_MS            100
++#define KEBAB_FB_GPU_WAIT_MS            1000    /* kebab 0077 */
+ extern "C" int kebab_display_start(IOService *provider);
+ 
+ extern "C" int kebab_boot_logo_matches_framebuffer(uintptr_t, uint32_t, uint32_t, uint32_t);
+--- a/iokit/Kernel/arm/KebabNativeA650Serve.h
++++ b/iokit/Kernel/arm/KebabNativeA650Serve.h
+@@ -323,16 +323,17 @@
+     const uint64_t since_ms = ksv_since ? KGFNs(ksv_since, mach_absolute_time()) / NSEC_PER_MSEC : 0;
+     printf("KEBAB GPUSERVE: report; result=%d serving=%u since_ms=%llu made=%llu refused=%llu tests=%llu spaces=%u "
+         "submitted=%u retired=%u recoveries=%u,%u lost=%u verdict=%u late=%u core_verdicts=%u flushes=%u "
+-        "pin_refused=%u cp_moves=%u reason=%u map_waits=%u map_held=%u map_wait_us_max=%llu tables_peak=%u "
+-        "leaves=%u leaves_peak=%u\n", ksv_result,
++        "pin_refused=%u cp_moves=%u reason=%u\n", ksv_result,
+         __atomic_load_n(&kuc_serving, __ATOMIC_ACQUIRE),
+         (unsigned long long)since_ms, (unsigned long long)ksv_made, (unsigned long long)ksv_refused,
+         (unsigned long long)ksv_tests, used, __atomic_load_n(&kgf_submitted, __ATOMIC_ACQUIRE),
+         __atomic_load_n(&kgf_retired, __ATOMIC_ACQUIRE), z->resets, z->refused, kuc_lost,
+         __atomic_load_n(&kgf_error, __ATOMIC_ACQUIRE), kgf_late_deliveries, kuc_core_verdicts, kuc_import_flushes,
+-        kuc_pin_refused, kgf_cp_moves, z->reason, kuc_map_waits, kuc_map_held,
+-        (unsigned long long)kuc_map_wait_us_max,   /* kebab 0075 */
+-        kuc_tables_peak, kuc_leaves, kuc_leaves_peak);  /* kebab 0076 */
++        kuc_pin_refused, kgf_cp_moves, z->reason);
++    /* kebab 0077: a line of their own: the kernel's printf cuts a line at 255 bytes (0075's and 0076's counts) */
++    printf("KEBAB GPUSERVE: maps; waits=%u held=%u wait_us_max=%llu tables_peak=%u leaves=%u leaves_peak=%u\n",
++        kuc_map_waits, kuc_map_held, (unsigned long long)kuc_map_wait_us_max, kuc_tables_peak, kuc_leaves,
++        kuc_leaves_peak);
+     for (uint32_t n = 0; n < z->resets && n < KEBAB_GPU_RESET_MAX; ++n) {
+         const auto *e = &z->event[n];
+         printf("KEBAB GPUSERVE: recovery %u; at_ms=%llu verdict=%u by=%u guilty=%u lost=%u done=%u total_us=%llu\n",
