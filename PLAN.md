@@ -3089,7 +3089,25 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **108b, published:** `out/kebab-p104g3.img` (`6247a9bb…`): 107b's with the generation-3 ADT `23493100…`. Record `payload-p104g3.json`.
 - **Watched in 108b:** backboardd's pid (a crash loop shows as new pids), the markers and lines above, the core's fences, faults and recoveries, and GPUSURF's waits. The console only reads: `ACCEL?` and `OVERLAY?`. The camera's host doesn't answer, so the screen is the owner's to look at.
 - **The kill switch:** FASTBOOT from the console, then 107b's image `out/kebab-p104g2.img` (generation 2, not published, still on Preboot), or run 105's (switch 1).
-- **Next: runs 108a and 108b.**
+- **Run 108a** (owner: "Yes, run 108a and 108b"; `out/kebab-p104g3stage.img` flashed to boot_b; `logs/p108a.log`, 14:27): **passed**, as in the host test.
+  - The compressed SHA-256, the archive and every file's SHA-256 matched.
+  - `WRITTEN (0) under /private/preboot/.hios-gpu-3: directories 3 made, 0 there; files 6 written (42206195 bytes)`, then `PASS (8 names listed)`, the durable flush (0/0) and the deliberate panic. FASTBOOT worked from the panic loop.
+  - Generations 1 and 2 stay on Preboot as fallbacks.
+- **Run 108b** (`out/kebab-p104g3.img`; `logs/p108b.log`, 14:29): **passed. backboardd renders through Metal on our GPU, and the lock screen shows correctly.**
+  - **Boot:** generation 3 mounted (check 0.71 s; `OVERLAY?`: all 8 entries from the overlay, `NativeAdrenoMetal.publish` 0 bytes, Apple's control file from the System volume). The chain passed its 21 steps; GPUSERVE result 0, `metal=2`. Wi-Fi joined.
+  - **The device:** `0x6800` at 70.9 s, Turnip found (`0x6801`), `0x6A3B`, the cache in `Library/Caches/com.apple.backboardd/m2v` (`0x6814`), device made (`0x6802`) at 74.2 s and handed back (`0x6803`).
+    - `0x6A3B` (1+2+8+16+32): the deep-framebuffer preference set and false; MobileGestalt's deep answer present and false; the compression capability dictionary present; not root.
+  - **The screen** (the camera, 14:32, `captures/p108b/`, gitignored): the lock screen with its blue wallpaper and the live clock (2:32), unchanged across six frames a second apart.
+    - The coloured vertical lines across it are the panel's known hardware fault (the owner's earlier note: also on the fastboot screen), not the GPU's.
+  - **CoreAnimation's work** (the plug-in's status line, kept whole by 0073):
+    - At 94 s: 6 commits, all completed; 12 render passes, 6 of them full-screen (1125×2436); 17 pipelines; no texture refusals.
+    - At 414 s: `c71/0 d71 p67 x114 R394 D2872 F131 M2676 C0 B9`. That is 71 commits with none failed and all completed, 67 pipelines, 394 passes, 2,872 draws, 131 full-screen passes, 9 blits and no compute. Textures: 48 over IOSurfaces, none refused; 8 formats (BGRA8, BGR5A1, R16Uint, R16Float, R32Float, RG32Float, R8, RGBA8).
+    - The telemetry's commit rows, partly kept in the last trail: e.g. `K21 t=104.814s rp10 dr41 kpx8568 … ctc=36614us`. The GPU took 25–37 ms from commit to completion.
+  - **The one problem kind (114 by 414 s):** `no-copy buffer refused: … Unsupported { feature: HostMemory, needs: NotRepresentable }`. `newBufferWithBytesNoCopy` asks to wrap the caller's memory, and the runtime can't import host memory on our kernel. What CoreAnimation does without those buffers is not known yet; the lock screen looks complete. This is the first gap to look at.
+  - **The core:** at 7.5 minutes, 20152 of 20152 fences retired, no faults, no recoveries, nothing lost, no verdict. GPUSURF: 18 swaps waited for the GPU, no timeouts; the longest wait was 49 ms.
+  - **The telemetry's cost:** 78,334 opens in 445 s (about 2,200 every 6 s, as predicted), all refused cheaply. They fill the code table (128 codes, 43,294 not kept) and the last trail. The first trail keeps the device's progress, and 0073 keeps the text lines (37 by 445 s).
+  - **Health:** backboardd kept pid 57; no panic. `aggregated` opened type 0x21 once, as in run 107b.
+  - **What it means:** stage 3's goal is reached. The display server composites with Metal on the A650 through Turnip and our kernel's user client, without patching Apple code. The phone stays up on 108b for the owner to try.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
