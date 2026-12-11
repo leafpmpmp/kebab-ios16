@@ -1,0 +1,259 @@
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
+@@ -52,6 +52,15 @@
+ };
+ bool nmb_device_shader_cache_stats(const NmbDevice *, struct NmbShaderCacheStats *);
+ size_t nmb_last_warning(char *out, size_t size);
++// kebab hj-0003: warning kind `index` (first seen first): count and first message; 0 past the last kind. Kinds past the kept six.
++size_t nmb_warning_kind(size_t index, uint64_t *count, char *out, size_t size);
++uint64_t nmb_warning_kinds_other(void);
++// kebab hj-0003: texture paths from the runtime's work counts, 32 words: in place (host, dma-buf, fresh pages, pitched); shadows
++// (all, zeroed, over fresh pages); dma-buf images and fallbacks; host-page shadows by cause (exact, render target, shader write,
++// check pending, check failed, unchecked, refused rows, detached, image, pitch, placement, source, dma-buf); in-place checks (run,
++// passed, failed, unchecked, recalled); shadow copies, texels copied in, back, first in from host pages, again from host pages.
++enum { NMB_TEXTURE_PATHS = 32 };
++bool nmb_device_texture_paths(const NmbDevice *, uint64_t out[NMB_TEXTURE_PATHS]);
+ bool nmb_device_max_threads_per_threadgroup(const NmbDevice *, uint64_t out[3]);
+ /* Free only retired image spares and empty pool blocks on memory pressure. */
+ size_t nmb_device_release_kept_memory(const NmbDevice *);
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+@@ -187,6 +187,62 @@
+     rest[..end].parse().ok()
+ }
+ 
++// kebab hj-0003: every distinct warning, counted. A kind is the message's VUID or notice code and its text with each number (a run
++// of digits, with any hex digits, `x` or `.` after it) as `#`; the first message of each kind is kept as it came, its code, then up
++// to 160 characters. WARNING_KINDS kinds at most, in the order first seen; later kinds are counted together.
++const WARNING_KINDS: usize = 6;
++struct WarningKind {
++    key: String,
++    first: String,
++    count: u64,
++}
++static WARNING_KIND_LIST: std::sync::Mutex<Vec<WarningKind>> = std::sync::Mutex::new(Vec::new());
++static WARNING_KINDS_OTHER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++fn warning_key(message: &DebugMessage) -> String {
++    let text: Vec<char> = message.text.chars().take(160).collect();
++    let mut key = String::with_capacity(message.id_name.len() + 1 + text.len());
++    key.push_str(&message.id_name);
++    key.push('|');
++    let mut i = 0;
++    while i < text.len() {
++        let c = text[i];
++        if c.is_ascii_digit() && (i == 0 || !text[i - 1].is_ascii_alphanumeric()) {
++            key.push('#');
++            while i < text.len() && (text[i].is_ascii_hexdigit() || text[i] == 'x' || text[i] == 'X' || text[i] == '.') {
++                i += 1;
++            }
++            continue;
++        }
++        key.push(c);
++        i += 1;
++    }
++    key
++}
++
++fn note_warning_kind(message: &DebugMessage) {
++    use std::sync::atomic::Ordering::Relaxed;
++    let key = warning_key(message);
++    let Ok(mut kinds) = WARNING_KIND_LIST.lock() else {
++        return;
++    };
++    if let Some(kind) = kinds.iter_mut().find(|kind| kind.key == key) {
++        kind.count += 1;
++        return;
++    }
++    if kinds.len() >= WARNING_KINDS {
++        WARNING_KINDS_OTHER.fetch_add(1, Relaxed);
++        return;
++    }
++    let mut first = String::new();
++    if !message.id_name.is_empty() {
++        first.push_str(&message.id_name);
++        first.push_str(": ");
++    }
++    first.extend(message.text.chars().take(160));
++    kinds.push(WarningKind { key, first, count: 1 });
++}
++
+ fn observe_message(message: &DebugMessage) {
+     use std::sync::atomic::Ordering::Relaxed;
+     if message.id_name == "metal2vulkan-pipeline-creation" {
+@@ -206,6 +262,7 @@
+         if let Ok(mut last) = LAST_WARNING.lock() {
+             *last = message.text.chars().take(160).collect();
+         }
++        note_warning_kind(message);
+     } else {
+         OTHER_MESSAGES[0].fetch_add(1, Relaxed);
+     }
+@@ -287,6 +344,79 @@
+         Ok(true)
+     })
+ }
++
++/// kebab hj-0003: warning kind `index` (in the order first seen): its count into `*count` and its first message (code, then text)
++/// into `out` as a C string; returns the message's length, 0 past the last kind.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_warning_kind(index: usize, count: *mut u64, out: *mut c_char, size: usize) -> usize {
++    guard(0, || {
++        let kinds = WARNING_KIND_LIST.lock().map_err(|_| "warning kinds poisoned".to_owned())?;
++        let Some(kind) = kinds.get(index) else {
++            return Ok(0);
++        };
++        if !count.is_null() {
++            // SAFETY: the header's one writable word.
++            unsafe { *count = kind.count };
++        }
++        Ok(copy_out(&kind.first, out, size))
++    })
++}
++
++/// kebab hj-0003: warnings of kinds past the kept ones.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_warning_kinds_other() -> u64 {
++    WARNING_KINDS_OTHER.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// kebab hj-0003: how the device made textures over buffers and host pages, from its work counts, into the caller's 32 words
++/// (NMB_TEXTURE_PATHS in the header gives the order). `Device::work_counts` first lowers what open render encoders logged.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_device_texture_paths(device: *const NmbDevice, out: *mut u64) -> bool {
++    guard(false, || {
++        if out.is_null() {
++            return Err("null paths".into());
++        }
++        // SAFETY: the header's 32 words.
++        let out = unsafe { std::slice::from_raw_parts_mut(out, 32) };
++        let w = get(device)?.0.work_counts();
++        let values = [
++            w.host_textures_in_place,
++            w.dma_buf_textures_in_place,
++            w.fresh_page_textures_in_place,
++            w.pitched_host_images,
++            w.shadowed_textures,
++            w.shadows_zeroed,
++            w.shadows_over_fresh_pages,
++            w.dma_buf_images,
++            w.dma_buf_image_fallbacks,
++            w.host_texture_shadows_exact,
++            w.host_texture_shadows_render_target,
++            w.host_texture_shadows_shader_write,
++            w.host_texture_shadows_check_pending,
++            w.host_texture_shadows_check_failed,
++            w.host_texture_shadows_unchecked,
++            w.host_texture_shadows_refused_rows,
++            w.host_texture_shadows_refused_detached,
++            w.host_texture_shadows_refused_image,
++            w.host_texture_shadows_refused_pitch,
++            w.host_texture_shadows_refused_placement,
++            w.host_texture_shadows_refused_source,
++            w.host_texture_shadows_refused_dma_buf,
++            w.in_place_checks_run,
++            w.in_place_checks_passed,
++            w.in_place_checks_failed,
++            w.in_place_checks_unchecked,
++            w.in_place_checks_recalled,
++            w.shadow_copies,
++            w.shadow_texels_copied_in,
++            w.shadow_texels_copied_back,
++            w.shadow_texels_first_copied_in_host_pages,
++            w.shadow_texels_recopied_in_host_pages,
++        ];
++        out.copy_from_slice(&values);
++        Ok(true)
++    })
++}
+ 
+ /// The last warning the device's sink received, as a C string; returns its length.
+ #[unsafe(no_mangle)]
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -150,6 +150,17 @@
+  for(unsigned i=0;i<gFormatCount;i++)if(gFormats[i]==format)return;
+  if(gFormatCount<8)gFormats[gFormatCount++]=format;
+ }
++// kebab hj-0003: textures over memory the caller holds, by how they were made and their pixel format: b over a buffer, s over a
++// surface's plane imported whole, p over a two-plane surface's plane, l linear over a buffer, r raw linear over the caller's bytes,
++// a ASTC 4x4 over them. Ten kinds at most; later ones are counted together.
++struct TextureTally {char how;uint32_t format;uint64_t made,refused;};
++static TextureTally gTextureTally[10];static unsigned gTextureTallyCount;static uint64_t gTextureTallyOther;
++static void tallyTexture(char how,uint32_t format,bool made) {
++ std::lock_guard<std::mutex> lock(gProblemLock);
++ for(unsigned i=0;i<gTextureTallyCount;i++)if(gTextureTally[i].how==how && gTextureTally[i].format==format){(made?gTextureTally[i].made:gTextureTally[i].refused)++;return;}
++ if(gTextureTallyCount<10){gTextureTally[gTextureTallyCount++]={how,format,made?1ull:0ull,made?0ull:1ull};return;}
++ gTextureTallyOther++;
++}
+ static NSError *nbError(NSString *why) {
+  return [NSError errorWithDomain:@"org.blu-sharky.native-metal" code:-1 userInfo:@{NSLocalizedDescriptionKey:why?:@"refused"}];
+ }
+@@ -404,6 +415,7 @@
+ static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
+  NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
+  NmbTexture *handle=nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,row,surface);
++ tallyTexture(surface?'s':'b',(uint32_t)descriptor.format,handle!=nullptr);
+  if(!handle){NBLOG(@"native-metal: texture over buffer refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;
+@@ -414,6 +426,7 @@
+  const uint64_t base=(uintptr_t)IOSurfaceGetBaseAddress(surface),chroma=(uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface,1);
+  NmbTexture *handle=nmb_texture_new_on_surface(buffer.handle,&descriptor,offset,row,IOSurfaceGetPixelFormat(surface),plane,
+   IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),chroma>=base?chroma-base:0,IOSurfaceGetBytesPerRowOfPlane(surface,1));
++ tallyTexture('p',(uint32_t)descriptor.format,handle!=nullptr);
+  if(!handle){NBLOG(@"native-metal: texture over surface refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;
+@@ -425,6 +438,7 @@
+ - (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
+  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
+  NmbTexture *handle=nmb_texture_new_linear(self.handle,&descriptor,offset,row,image);
++ tallyTexture('l',(uint32_t)descriptor.format,handle!=nullptr);
+  if(!handle){NBLOG(@"native-metal: linear texture refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  texture.buffer=self;texture.offset=offset;texture.rowBytes=row;return (id<MTLTexture>)texture;
+@@ -1603,6 +1617,7 @@
+  NmbTexture *handle=layout->compressed?
+   nmb_texture_new_native_astc4x4(buffer.handle,&descriptor,layout->linear.row):
+   nmb_texture_new_linear(buffer.handle,&descriptor,0,layout->linear.row,layout->linear.row*layout->linear.height);
++ tallyTexture(layout->compressed?'a':'r',(uint32_t)descriptor.format,handle!=nullptr);
+  if(!handle){NBLOG(@"native-metal: raw linear texture bridge refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  texture.buffer=buffer;texture.offset=0;texture.rowBytes=layout->linear.row;installed=YES;
+@@ -2104,6 +2119,35 @@
+    (unsigned long long)work[6]);
+   char warning[200];size_t n=nmb_last_warning(warning,sizeof warning);
+   if(n){row("W %.86s",warning);if(n>86)row("Wb %.86s",warning+86);}
++  // kebab hj-0003: each warning kind's count and first message, and how textures over buffers and host pages were made.
++  for(size_t i=0;i<6;i++){uint64_t count=0;char kind[200];if(!nmb_warning_kind(i,&count,kind,sizeof kind))break;row("WK%zu n%llu %.80s",i,(unsigned long long)count,kind);}
++  uint64_t tp[NMB_TEXTURE_PATHS]={};
++  if(nmb_device_texture_paths(gDevice,tp)){
++   row("TP ip%llu ipd%llu ipf%llu pit%llu sh%llu shz%llu shf%llu dbi%llu dbf%llu wk+%llu",(unsigned long long)tp[0],(unsigned long long)tp[1],
++    (unsigned long long)tp[2],(unsigned long long)tp[3],(unsigned long long)tp[4],(unsigned long long)tp[5],(unsigned long long)tp[6],
++    (unsigned long long)tp[7],(unsigned long long)tp[8],(unsigned long long)nmb_warning_kinds_other());
++   row("TS ex%llu rt%llu sw%llu pe%llu cf%llu un%llu ro%llu de%llu im%llu pi%llu pl%llu so%llu db%llu",(unsigned long long)tp[9],
++    (unsigned long long)tp[10],(unsigned long long)tp[11],(unsigned long long)tp[12],(unsigned long long)tp[13],(unsigned long long)tp[14],
++    (unsigned long long)tp[15],(unsigned long long)tp[16],(unsigned long long)tp[17],(unsigned long long)tp[18],(unsigned long long)tp[19],
++    (unsigned long long)tp[20],(unsigned long long)tp[21]);
++   row("TC chk%llu/%llu/%llu/%llu/%llu cp%llu in%llu back%llu hin%llu hre%llu",(unsigned long long)tp[22],(unsigned long long)tp[23],
++    (unsigned long long)tp[24],(unsigned long long)tp[25],(unsigned long long)tp[26],(unsigned long long)tp[27],(unsigned long long)tp[28],
++    (unsigned long long)tp[29],(unsigned long long)tp[30],(unsigned long long)tp[31]);
++  }
++ }
++ {
++  // kebab hj-0003: the texture tally, the six kinds with the most textures made: how, format, made (and /refused).
++  std::lock_guard<std::mutex> lock(gProblemLock);
++  TextureTally sorted[10];const unsigned count=gTextureTallyCount;std::copy(gTextureTally,gTextureTally+count,sorted);
++  std::sort(sorted,sorted+count,[](const TextureTally &x,const TextureTally &y){return x.made>y.made;});
++  char text[120];int at=snprintf(text,sizeof text,"TF");
++  for(unsigned i=0;i<count && i<6 && at>0 && (size_t)at<sizeof text;i++)
++   at+=sorted[i].refused?snprintf(text+at,sizeof text-(size_t)at," %c%u:%llu/%llu",sorted[i].how,sorted[i].format,
++     (unsigned long long)sorted[i].made,(unsigned long long)sorted[i].refused):
++    snprintf(text+at,sizeof text-(size_t)at," %c%u:%llu",sorted[i].how,sorted[i].format,(unsigned long long)sorted[i].made);
++  unsigned long long rest=gTextureTallyOther;for(unsigned i=6;i<count;i++)rest+=sorted[i].made+sorted[i].refused;
++  if(rest && at>0 && (size_t)at<sizeof text)snprintf(text+at,sizeof text-(size_t)at," +%llu",rest);
++  row("%s",text);
+  }
+  {
+   std::lock_guard<std::mutex> lock(gProblemLock);

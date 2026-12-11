@@ -124,6 +124,7 @@ A hobby port of unmodified iOS 16.7.16 (build 20H392, iPhone X identity) to a On
 | lx-0003 | Wi-Fi runtime: a drop during the handshake after SAE has proved the passphrase is retried on another access point instead of reported as a wrong passphrase; the 5 GHz preference is 20 dB at −75 dBm or better |
 | hj-0001 | houji's `build-metal.py` (stage 3 step 1): a sparse metal2vulkan assembly (`.kebab-assembly.json`: the lock's revision, exactly the three crates the bridge builds) takes the lock's runtime identity as it stands, since the per-crate hash needs the whole tree |
 | hj-0002 | houji's Metal plug-in (stage 3 step 1): upstream UniXNU's self-test mode put back (without `NativeAdrenoMetal.publish` beside the bundle: the user test, Turnip's smoke test and the bridge's self-test once per process on their own thread, then no device); `NativeAdrenoMetal.clients` lists backboardd only |
+| hj-0003 | houji's Metal plug-in (stage 3 step 5b), a diagnostic for the black cover sheet (run 117: metal2vulkan's warnings grow with the pulls, only the last kept): each distinct warning kind (its code, its text with numbers as `#`), counted, with its first message; the runtime's own counts of how textures over buffers and host pages were made (in place, shadows by cause, in-place checks, shadow copies); and a tally of textures over the caller's memory by path and pixel format. All in the plug-in's status table (rows `WK`, `TP`, `TS`, `TC`, `TF`); no GPU command added. |
 
 ## Not in the repository (and why)
 

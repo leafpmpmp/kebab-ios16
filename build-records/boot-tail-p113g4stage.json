@@ -1,0 +1,17 @@
+{
+  "out": "out/kebab-p113g4stage.img",
+  "bytes": 88797184,
+  "sha256": "c2659fb4a449adf2dcffcacfa598ded38f4f9809a50a36d8b047a93c34a75a3c",
+  "image": {
+    "file": "out/kebab-p113g4stage-base.img",
+    "bytes": 74199040,
+    "sha256": "85aca107444ef78608c6e229abeceb818f95a0abc001c40aa96384369b82e78f"
+  },
+  "blob": {
+    "file": "work/gpu-overlay/gpu-overlay-4.zlib",
+    "bytes": 13296038,
+    "sha256": "eb286f5b3ed632bd25f10a6435cc23f745cef0f8dd7ee79cdf108b0e32f5bceb",
+    "offset": 75497472
+  },
+  "partition_bytes": 100663296
+}

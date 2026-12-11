@@ -1,0 +1,48 @@
+{
+  "note": "hj-0003: the device trees for GPU overlay generation 4 (generation 3 with the hj-0003 plug-in), as generation 3's were made",
+  "staging": {
+    "input_sha256": "611b43048677c216ce47f6d0b3428d5b4f54719c3696278d3656cda49143801b",
+    "output": "work/payload/kernel.macho-gpu-overlay4-stage.adt",
+    "bytes": 4058232,
+    "sha256": "97890a03804dda39bf36291783a1b404d06ce3e9f82277c46471b24816c2f1e1",
+    "added": {
+      "hios-gpu-overlay": {
+        "bytes": 716,
+        "sha256": "e38f7ceb65666b8b23b1b5f93ff77a037addfa8ec8b3683bba2ee9e2ddb3d6a1"
+      },
+      "hios-gpu-overlay-stage": {
+        "bytes": 64,
+        "sha256": "285d65db183eff39ef27a12ffbf9b239c3d8af78ca6b75035076e88bfc48ba24"
+      }
+    },
+    "replaced": {
+      "hios-gpu-boot": {
+        "old_bytes": 4,
+        "old_sha256": "67abdd721024f0ff4e0b3f4c2fc13bc5bad42d0b7851d456d88d203d15aaa450",
+        "bytes": 4,
+        "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"
+      },
+      "hios-gpu-metal": {
+        "old_bytes": 4,
+        "old_sha256": "67abdd721024f0ff4e0b3f4c2fc13bc5bad42d0b7851d456d88d203d15aaa450",
+        "bytes": 4,
+        "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"
+      }
+    },
+    "command": "kebab-adt-chosen.py --in work/payload/kernel.macho-gpu-metal1.adt --out work/payload/kernel.macho-gpu-overlay4-stage.adt --replace hios-gpu-boot=work/gpu-overlay/u32-0.bin --replace hios-gpu-metal=work/gpu-overlay/u32-0.bin --prop hios-gpu-overlay=work/gpu-overlay/hios-gpu-overlay-4.bin --prop hios-gpu-overlay-stage=work/gpu-overlay/hios-gpu-overlay-stage-4.bin"
+  },
+  "normal_switch2": {
+    "input_sha256": "8d8cc665d6de8735d4d193626562d29063a4712e4335c7749e75e00462c5eb1f",
+    "output": "work/payload/kernel.macho-gpu-overlay4-metal2.adt",
+    "bytes": 4058132,
+    "sha256": "870cb314a2f7c641d242e4795b1718fe603e9925e369458ecc0ffa4f3500755f",
+    "added": {
+      "hios-gpu-overlay": {
+        "bytes": 716,
+        "sha256": "e38f7ceb65666b8b23b1b5f93ff77a037addfa8ec8b3683bba2ee9e2ddb3d6a1"
+      }
+    },
+    "replaced": {},
+    "command": "kebab-adt-chosen.py --in work/payload/kernel.macho-gpu-metal2.adt --out work/payload/kernel.macho-gpu-overlay4-metal2.adt --prop hios-gpu-overlay=work/gpu-overlay/hios-gpu-overlay-4.bin"
+  }
+}
