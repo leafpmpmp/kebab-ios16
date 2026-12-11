@@ -2599,6 +2599,8 @@ Sources:
    - The user client's IOKit path, first used from userland here: `externalMethod`, write-combined `clientMemoryForType` maps, `clientClose`/`clientDied`.
    - Recovery switched on for real clients. More than 4 client spaces (backboardd plus every Metal process).
    - Imported IOSurfaces carry their last fence. The framebuffer's swap waits for it and makes the CPU's view of the surface coherent before its copy: the "swap before the GPU finished" problem, handled in our kernel.
+
+   **Started 2026-12-11 (owner: "Yes, use IOGPU"): see "Stage 3 step 4" below. Split into 4a (the service), 4b (the core serving user clients) and 4c (the swap's wait).**
 5. **First light in backboardd** (asked for):
    - First the plug-in's self-test mode: it loads, opens our client, Turnip initialises and submits, but no device is published, so CA stays on the CPU.
    - Then published: backboardd renders with Metal.
@@ -2724,6 +2726,26 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Step 1** (our build of houji's userland) adds upstream's self-test mode back, and the plug-in's process list is cut to backboardd (we have 4 client spaces; a fifth process gets a clean refusal anyway).
   - **Step 2** adds a check that the owner module loaded, since its load messages never reach the console.
   - The owner's four decisions are unchanged and still needed before steps 1–3.
+
+**Stage 3 step 4: the kernel's accelerator (2026-12-11; owner: "Yes, use IOGPU").** Our own kernel code only; nothing downloaded, and no Apple code, profile or entitlement changed. Each part is a patch, tested on the host where it can be, then a run that is asked for.
+- **The parts:**
+  - **4a (0068): the service.** `AGXAccelerator`, a subclass of a class named `IOGPU`, itself an `IOAcceleratorES`, behind a device-tree switch; the plug-in names; the opens counted.
+  - **4b: the core serves user clients.** After the boot chain, the kernel brings the engine and the core up as GPUFAST and GPURESET do, and keeps them running: recovery on, late deliveries served, more than 4 client spaces. `AGXAccelerator` creates `AGXDeviceUserClient` for type 0x4147, attached beneath itself, so the sandbox sees `IOGPU` above it. Tested in the kernel through the real IOKit objects (a console loopback that calls `newUserClient()` and `externalMethod()` as a process would), since no owner-built program can run on the phone yet. The console's GPU commands stay refused while the core serves.
+  - **4c: the swap's wait.** An imported IOSurface carries the last fence that used it; the framebuffer's swap waits for it and makes the CPU's view coherent before its copy.
+  - Checks carried from step 0: `gmem_base` 0 against the GMEM range our kernel programs (4b).
+- **0068** (`tools/patch-kebab-gpu-accel.py`, `local-changes/0068-kebab-gpu-accel.patch`; new `iokit/Kernel/arm/KebabGpuAccelOpens.h`): stage 3 step 4a.
+  - `/chosen/hios-gpu-metal` (u32) picks the service the platform expert publishes:
+    - 0 or absent: 0048's `KebabNoAccelerator`, unchanged. This is the kill switch: today's CPU renderer.
+    - 1: `AGXAccelerator` : `IOGPU` : `IOAcceleratorES`, with no plug-in names.
+    - 2: the same with `MetalPluginName` = `NativeAdrenoMetal` and `MetalPluginClassName` = `NativeAdrenoMetalDevice`. Metal then looks for `/System/Library/Extensions/NativeAdrenoMetal.bundle`; while it is missing, Metal finds no device, as now.
+    - Any other value is taken as 0. If `AGXAccelerator` fails to start, 0048's service is published instead, so CoreAnimation's 30 s wait still ends.
+  - No other class named `IOGPU` exists in the kernel, and no prelinked personality matches `IOGPU`, `AGXAccelerator` or `IOAcceleratorES` (checked in run 97's prelink info; the two catch-all `IOService` personalities match by name only).
+  - **Opens:** type 0x4147 is refused with `kIOReturnNotReady` until 4b. Every other type is refused with `kIOReturnUnsupported`: Apple's type 1 (QuartzCore's `hint_agx_timing`, RunningBoard) and houji's `0x4147xxxx` markers.
+  - **Every open is counted** under a spin lock, without allocating: the client's opens and their results; each other type (16 kept) with its first opener's name and pid; markers per code (64 codes kept), and the first and last 64 markers in order with pid and time. `AGXAccelerator` prints only its first 16 opens and the first open of each other type. Console `ACCEL?` (read-only, no GPU access) prints the record.
+  - `AGXAccelerator` refuses `setProperties` (backboardd's profile denies property sets on it anyway).
+  - **Host test** (`KebabGpuAccelOpens.h`, under AddressSanitizer and UBSan): the classification at the edges (0x4147, 0x41470000, 0x4147ffff, 0x00014147, 0x41480001), names cut to 16 characters, the type table full, 3,000 markers over 80 codes (the code table full, every marker counted once, the first and last 64 in order). Passes.
+  - **Build:** kernel 98 = kernel 97 + 0068 (`kernel_sha256` `98daf8ab…`); no new warnings in the changed code. Images with run 99's arguments and trust caches: `out/kebab-p98accel0.img` (run 99's ADT, switch absent), `out/kebab-p98accel1.img` (switch 1) and `out/kebab-p98accel2.img` (switch 2), built from `kernel.macho-gpu-boot.adt` with `hios-gpu-metal` added by `tools/kebab-adt-chosen.py` (`build-records/payload-p98accel{0,1,2}.json`).
+  - **Run 100, proposed (asked for):** `kebab-p98accel2.img`. Expected: the home screen as now; `ACCEL?` shows `AGXAccelerator` with the names, and the opens Apple's processes make (type 1 from QuartzCore and RunningBoard, refused); no crash loop. Fallbacks: switch 1, then switch 0 (0048's service).
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
