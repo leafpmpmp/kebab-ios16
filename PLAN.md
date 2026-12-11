@@ -3300,6 +3300,22 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **Mostly files** (`file=1`, copies not blank): the sheet's black comes from elsewhere, most likely the blur behind it.
     - **Shared memory** (`share` 4 or 5, a write-capable maximum protection) **with blank copies:** the snapshot is the black, and the copy must follow the writer.
     - `again` and the lifetimes say whether backboardd re-imports the same memory (a snapshot then stays fresh) or keeps one import for long.
+- **Run 116** (owner: "Yes, run 116", then "Done" after the cover-sheet pulls; `out/kebab-p112g3.img`; `logs/p116.log`): **the black is the snapshot.**
+  - **At 95 s:** 60 read-only imports, all copied, all freed since. No `BoImport` refusal, no fault, no panic. 5 kinds, all user tag 51 (`VM_MEMORY_LAYERKIT`, Core Animation), all read-only with read-only maximum protection, none in a submap:
+
+    | kind | file | share mode | imports | KiB | 4 KiB pages | zero pages | blank copies | again |
+    |---|---|---|---|---|---|---|---|---|
+    | 0 | no | 7 shared aliased | 1 | 192 | 48 | 2 | 0 | 0 |
+    | 1 | no | 5 true shared | 23 | 58,272 | 14,568 | **14,421** | **10** | 2 |
+    | 2 | yes | 4 shared | 3 | 8,064 | 2,016 | 3 | 0 | 0 |
+    | 3 | yes | 7 shared aliased | 2 | 192 | 48 | 2 | 0 | 0 |
+    | 4 | yes | 5 true shared | 31 | 3,056 | 764 | 49 | 0 | 0 |
+
+  - **Kind 1 is the cover sheet's black.** It is most of the bytes (58 of 70 MiB) and is Core Animation memory shared with another process (true shared, not a file), which backboardd may only read. Its copies were 99 % zero pages at the import, 10 of 23 entirely blank. Most likely another process (SpringBoard) draws into that memory after backboardd imports it, and the snapshot keeps the zeros. A copy lived 14.8 s on average, 20.7 s at most; the same memory was imported again only twice. So the GPU drew zeros, transparent black, for as long as each import lived.
+  - **The file-backed kinds (2–4) had their content** (few zero pages). For those a snapshot is right, and copying is what avoids run 114's deadlock.
+  - **Phases:** allocation 2.2 ms at most, copy 3.4 ms at most, prepare **247 ms** at most. The slow part is the task's pages being brought in, not the copy.
+  - **Why pinning is safe for kind 1 but not for files.** An I/O wiring holds its object's activity count for its whole life only when the object is I/O-tracked (`UPL_TRACKED_BY_OBJECT`: `object->io_tracking`, set for vnode objects on mounts with I/O scheduling). That count is what run 114's `vm_object_destroy` waited for. An internal object's wiring holds it only during the request. The region query's `external_pager` is set if any object in the region's shadow chain is external, so `file=0` means no file's pages can be wired.
+  - **Next (0082, to be asked):** read-only memory that no file backs (`file=0`) is pinned for the device's reads and read live, as 0079 did: cleaned before each submission, every map read-only. Memory a file backs, or whose region query fails, is copied as 0080 does.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
