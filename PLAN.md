@@ -2837,6 +2837,16 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   6. from PyPI: meson 1.12.1 (1.11 MB), Mako 1.4.3 and MarkupSafe 3.0.4, PyYAML 6.0.4 and packaging 26.4, 1.5 MB in all;
   7. from Homebrew: bison 3.8.2 (keg-only, so macOS's 2.3 stays as it is) and glslang 16.7.0 with spirv-tools and spirv-headers, about 10 MB.
 - **Where they go** (on the Mac, nothing on the phone): sources in `~/kebab/work/src/`; Rust with `RUSTUP_HOME`/`CARGO_HOME` in `~/kebab/work/rust` and no change to the shell's profile; the Python packages in a venv in `~/kebab/work/venv-mesa`; Homebrew's in `/opt/homebrew`.
+- **Fetched 2026-12-11 (owner: "Yes, fetch all 7"), about 290 MB in all, on the Mac only:**
+  1. houji at 99beb10: `~/kebab/work/src/houji`, 6.0 MB.
+  2. metal2vulkan at 219f0136: `~/kebab/work/src/metal2vulkan`, shallow, without blobs, then a sparse checkout of the three crates (14 MB fetched). The two fixtures are in `~/kebab/work/src/m2v-fixtures/` (13,300 and 24,939 bytes). Assembled as houji's `.deps/metal2vulkan` (55 MB, 1,988 files: the root files, the three crates and houji's overlay, which touches only those crates) by a script of ours, copying from the clean checkout at the pin rather than `git archive`. `git archive` in a partial clone reads objects outside the paths asked for, and with `GIT_NO_LAZY_FETCH` it refused instead of fetching the 1.5 GB.
+  3. Mesa at 85fda3b3: `~/kebab/work/src/mesa`, 129 MB, more than the 60–80 MB estimated.
+  4. Rust 1.98.0 (rustc 88d9e12ae) with the `aarch64-apple-ios` target, minimal profile: 128 MB fetched, 589 MB in `~/kebab/work/rust`. rustup-init's SHA-256 matched its published one. No shell profile changed.
+  5. The bridge's 34 crates: `cargo fetch --locked`, 2.8 MB. Cargo took the sparse workspace.
+  6. meson 1.12.1, Mako 1.4.3, MarkupSafe 3.0.4, PyYAML 6.0.4, packaging 26.4: wheels only, `--no-deps`, in `~/kebab/work/venv-mesa` (28 MB). `pip check` is clean.
+  7. Homebrew (no auto-update, no other upgrades, no analytics): bison 3.8.2 (keg-only, not linked), glslang 16.6.0 (not 16.7.0: the local formula cache was not updated; Mesa needs ≥ 12.2), spirv-tools and spirv-headers 1.4.363.0, 21 MB installed. The dry run showed nothing else.
+
+  Logs in `~/kebab/work/fetch-logs/`. Next in step 1: Turnip cross-built for iOS with houji's patch (meson with `--wrap-mode=nodownload`, so nothing more is fetched without asking), then the bridge and the plug-in (`build-metal.py`), with upstream's self-test mode put back and the process list cut to backboardd. Also the QuartzCore `MTLDevice` selector check.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
