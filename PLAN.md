@@ -3157,6 +3157,27 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Kernel 106** (`rebuild.sh 106`; no new warnings in the two files). Unmuted prelink `dbd1222b…`.
 - **Run 110's image:** `out/kebab-p106g3.img` (`601b07a7…`): 109's with kernel 106. Record `payload-p106g3.json`. The shader cache from runs 108b and 109 stays in backboardd's `Library/Caches`.
   - **The plan:** the owner swipes up, uses the home screen and opens the App Library. `ACCEL?` every 30 s: the refusals, `map_waits` and the table's timings.
+- **Run 110** (owner: "Yes, run 110"; `out/kebab-p106g3.img`; `logs/p110.log`, 15:18): **0075 works; the next limit showed.**
+  - **Boot:** generation 3 mounted, the chain passed its 21 steps, backboardd (57) made its device at 73 s. Pipelines came from the cache at first: 17 in 392 ms, the slowest 57 ms.
+  - **0075:** five maps waited for released objects, none was still held after (`map_waits=5 map_held=0`). There were no more `BoMap` bad-argument refusals: the swipe-up went through. (The longest wait was lost: the console interleaves GPUSERVE's line with GPUSURF's.)
+  - **The owner:** "It's when I scroll down the nitification panel".
+  - **What failed:** at 127.3 s four `BoMap` refusals with `kIOReturnNoResources` (ENOSPC). backboardd 57 died and was relaunched (pid 301, its device open at 134 s).
+    - For a map, ENOSPC can only mean the space's table pages ran out. A space had 64 chunks of 16 KiB, 256 table pages: 3 for the kernel's block, 1 second-level table, 252 third-level tables of 2 MiB each. That is about 500 MiB of the 2,032 MiB window the decoder gives the runtime.
+    - Table pages are never given back while a space lives, so the limit is on the highest addresses ever used. Turnip allocates lowest-first (`util_vma_heap`, `alloc_high` false), but freed holes are not always the right size, and the panel's surfaces are large.
+    - What was really mapped at the time is not known: the plug-in's `J surface cache` row counts flushes (316 MB flushed by 114.6 s), not what is mapped; 3 of 6 surface imports were still live at 114.6 s.
+  - **backboardd 301 afterwards:** the GPU 17 ms a commit on average (50 ms at most), commit-to-complete 23 ms; pipelines 50 in 421 ms, the slowest 136 ms. No fault, no recovery. `BoImport` of no-copy buffers still refused cleanly (270 by 457 s).
+  - backboardd 57's first table (114.6 s) had one pipeline of 4,015 ms: a shader the cache had not seen.
+- **0076 (`tools/patch-kebab-gpu-table-cover.py`): a space's tables cover the whole window.**
+  - `KUC_CHUNKS` is computed from the window: 3 + 2 + 1,016 = 1,021 table pages, 256 chunks (checked by a `static_assert`). Still made only as needed: at most about 4 MiB a space.
+  - With up to 256 chunks, the lookup's search of them costs: on the host model a 2 MiB map at the top of a full window took 800 µs, against 23 µs low. `KUCLeaf` now tries the last table it found at each level first: 15 µs at the top, 13 µs low. Every caller holds `kuc_lock`; the space's memset at open and close clears the hint.
+  - GPUSERVE's report adds `tables_peak`, `leaves` (4 KiB pages mapped now in all spaces) and `leaves_peak`.
+  - **Host tests** (`t76/host`):
+    - `test_cover`: one page in each of the window's 1,016 blocks: all mapped, 1,021 table pages; the GPU writes through the first and the last block's tables with no fault; the leaves counted back to the start after the frees; a new space after a close makes its tables again.
+    - **Built against the tree before 0076, the 253rd block fails with `0xe00002be`, the phone's code.**
+    - `test_reuse` (0075), serve, surface and reset (GPUCLIENT's script) pass unchanged.
+  - **Kernel 107** (`rebuild.sh 107`; no new warnings in the two files). Unmuted prelink `b6b7b4a7…`.
+- **Run 111's image:** `out/kebab-p107g3.img` (`c4b37535…`): 110's with kernel 107. Record `payload-p107g3.json`.
+  - **The plan:** the owner swipes up, scrolls the notification panel, uses the home screen and the App Library. `ACCEL?` every 30 s: the refusals, `tables_peak` and `leaves` against what the runtime does.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)

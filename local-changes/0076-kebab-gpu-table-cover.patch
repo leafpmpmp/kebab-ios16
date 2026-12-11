@@ -1,0 +1,116 @@
+--- a/iokit/Kernel/arm/KebabNativeA650Client.h
++++ b/iokit/Kernel/arm/KebabNativeA650Client.h
+@@ -72,7 +72,11 @@
+     KUC_FIRST = KGF_LAST_SEQUENCE + KEBAB_GPU_FENCE_TOTAL + 1,
+     KUC_PAGE = 4096,
+     KUC_CPU_PAGE = 16384,
+-    KUC_CHUNKS = 64,                    /* 16 KiB table chunks per space: 256 table pages */
++    /* kebab 0076: 16 KiB table chunks per space, four table pages each: enough for every table a space can need,
++     * its root and the kernel's second- and third-level tables, and the second- and third-level tables of the
++     * whole client window */
++    KUC_CHUNKS = (3 + ((KEBAB_GPU_CLIENT_VA_END - 1) >> 30) - (KEBAB_GPU_CLIENT_VA_START >> 30) + 1 +
++        ((KEBAB_GPU_CLIENT_VA_END - 1) >> 21) - (KEBAB_GPU_CLIENT_VA_START >> 21) + 1 + 3) / 4,
+     KUC_KERNEL_ROOT = 2,                /* 0x90000000: root entry 2, second-level entry 128 */
+     KUC_KERNEL_L2 = 128,
+     KUC_RING_L3 = 0,
+@@ -96,6 +100,8 @@
+ static_assert(KEBAB_GPU_CLIENT_VA_END <= (uint32_t)KUC_KERNEL_ROOT << 30 && !(KEBAB_GPU_CLIENT_VA_START & 0xfff),
+     "the window ends below the kernel's root entry");
+ static_assert(KUC_FENCE_SPARE == 64, "a word of the fence page no one uses");
++static_assert(KUC_CHUNKS == 256 && KUC_CHUNKS * 4 >= 3 + 2 + 1016, "kebab 0076: the window's 1,016 third-level "
++    "tables, its 2 second-level ones and the kernel's 3");
+ 
+ struct KUCSpace;
+ struct KUCBo {
+@@ -118,6 +124,8 @@
+     uint64_t root_pa, ttbr0, faults, last_fence, close_fence;
+     uint64_t lost_first, lost_last;     /* kebab 0064: the fences a recovery lost */
+     KGMBuffer chunk[KUC_CHUNKS];
++    uint64_t hint_entry[2];             /* kebab 0076: the last table KUCLeaf found at each level, and its entry */
++    volatile uint64_t *hint_table[2];
+     uint64_t pinned;                    /* kebab 0065: its objects' bytes */
+     KUCBo *imports;                     /* kebab 0065: not yet released */
+ };
+@@ -146,6 +154,8 @@
+ /* kebab 0075: maps that waited for released objects still holding their range, those still held after, the longest */
+ static uint32_t kuc_map_waits, kuc_map_held;
+ static uint64_t kuc_map_wait_us_max;
++/* kebab 0076: the most table pages any space has had; 4 KiB pages mapped now in all spaces, and the most at once */
++static uint32_t kuc_tables_peak, kuc_leaves, kuc_leaves_peak;
+ static uint32_t kuc_dirty;              /* kebab 0070: imports with written != seen; changed under kuc_lock */
+ 
+ static int KUCMemAlloc(KUCBo *, uint32_t contiguous, uint64_t align);
+@@ -522,6 +532,9 @@
+         ++s->chunks;
+     }
+     const uint32_t k = s->pages_used++;
++    if (s->pages_used > kuc_tables_peak) {
++        kuc_tables_peak = s->pages_used;    /* kebab 0076 */
++    }
+     *pa = s->chunk[k / 4].pa[0] + (uint64_t)(k % 4) * KUC_PAGE;
+     *cpu = (volatile uint64_t *)(s->chunk[k / 4].cpu + (k % 4) * KUC_PAGE);
+     ++KUCD()->table_pages;
+@@ -564,7 +577,14 @@
+             table[index] = KGMTableEntry(pa);
+             KGMClean((uintptr_t)&table[index], 8);
+         }
+-        table = KUCTableCpu(s, table[index]);
++        /* kebab 0076: the last table found at this level first: a map's pages share their tables, and with the
++         * whole window's tables a search through every chunk costs (under kuc_lock, as every caller) */
++        const uint64_t entry = table[index];
++        if (entry != s->hint_entry[level] || !s->hint_table[level]) {
++            s->hint_table[level] = KUCTableCpu(s, entry);
++            s->hint_entry[level] = entry;
++        }
++        table = s->hint_table[level];
+         if (!table) {
+             *error = EFAULT;
+             return nullptr;
+@@ -595,6 +615,7 @@
+     }
+     b->mapped = 0;
+     KUCD()->pages_unmapped += b->pages;
++    kuc_leaves -= kuc_leaves < b->pages ? kuc_leaves : b->pages;  /* kebab 0076 */
+ }
+ 
+ /* kebab 0065: off its space's import list */
+@@ -743,6 +764,7 @@
+     kuc_unsure = kuc_core_verdicts = kuc_import_flushes = kuc_pin_refused = 0;
+     kuc_map_waits = kuc_map_held = 0;   /* kebab 0075 */
+     kuc_map_wait_us_max = 0;
++    kuc_tables_peak = kuc_leaves = kuc_leaves_peak = 0;   /* kebab 0076 */
+     kgf_cp_moves = kgf_late_deliveries = 0;
+     __atomic_store_n(&kuc_dirty, 0, __ATOMIC_RELEASE);  /* kebab 0070: no imports yet */
+ }
+@@ -1068,6 +1090,10 @@
+             KUCWritten(b, s->last_fence);   /* kebab 0070: its space's job still to run may write through it */
+         }
+         KUCD()->pages_mapped += b->pages;
++        kuc_leaves += b->pages;         /* kebab 0076 */
++        if (kuc_leaves > kuc_leaves_peak) {
++            kuc_leaves_peak = kuc_leaves;
++        }
+     } else {
+         ++KUCD()->core_refused;
+     }
+--- a/iokit/Kernel/arm/KebabNativeA650Serve.h
++++ b/iokit/Kernel/arm/KebabNativeA650Serve.h
+@@ -323,14 +323,16 @@
+     const uint64_t since_ms = ksv_since ? KGFNs(ksv_since, mach_absolute_time()) / NSEC_PER_MSEC : 0;
+     printf("KEBAB GPUSERVE: report; result=%d serving=%u since_ms=%llu made=%llu refused=%llu tests=%llu spaces=%u "
+         "submitted=%u retired=%u recoveries=%u,%u lost=%u verdict=%u late=%u core_verdicts=%u flushes=%u "
+-        "pin_refused=%u cp_moves=%u reason=%u map_waits=%u map_held=%u map_wait_us_max=%llu\n", ksv_result,
++        "pin_refused=%u cp_moves=%u reason=%u map_waits=%u map_held=%u map_wait_us_max=%llu tables_peak=%u "
++        "leaves=%u leaves_peak=%u\n", ksv_result,
+         __atomic_load_n(&kuc_serving, __ATOMIC_ACQUIRE),
+         (unsigned long long)since_ms, (unsigned long long)ksv_made, (unsigned long long)ksv_refused,
+         (unsigned long long)ksv_tests, used, __atomic_load_n(&kgf_submitted, __ATOMIC_ACQUIRE),
+         __atomic_load_n(&kgf_retired, __ATOMIC_ACQUIRE), z->resets, z->refused, kuc_lost,
+         __atomic_load_n(&kgf_error, __ATOMIC_ACQUIRE), kgf_late_deliveries, kuc_core_verdicts, kuc_import_flushes,
+         kuc_pin_refused, kgf_cp_moves, z->reason, kuc_map_waits, kuc_map_held,
+-        (unsigned long long)kuc_map_wait_us_max);  /* kebab 0075 */
++        (unsigned long long)kuc_map_wait_us_max,   /* kebab 0075 */
++        kuc_tables_peak, kuc_leaves, kuc_leaves_peak);  /* kebab 0076 */
+     for (uint32_t n = 0; n < z->resets && n < KEBAB_GPU_RESET_MAX; ++n) {
+         const auto *e = &z->event[n];
+         printf("KEBAB GPUSERVE: recovery %u; at_ms=%llu verdict=%u by=%u guilty=%u lost=%u done=%u total_us=%llu\n",
