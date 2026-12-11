@@ -3056,7 +3056,21 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **107b, normal:** `out/kebab-p104g2.img` (`3b28a47b…`): run 107's image (kernel 104, switch 2) with the generation-2 ADT `14612843…` and module 2. Record `payload-p104g2.json`.
     - The kill switch: run 106's image (generation 1, which stays on Preboot) or run 105's (switch 1).
   - **Expected:** check 9 passes (`F0`). The bridge then tries houji's scanout service once (open type 0x4148). Our accelerator refuses it, the plug-in sends one `P0 e…` line and stops; it doesn't retry. No device is published.
-- **Next: runs 107a and 107b.** 107a stages generation 2 and ends in the deliberate panic; 107b boots it. The console only reads: `OVERLAY?` and `ACCEL?`.
+- **Run 107a** (owner: "Yes, run 107a and 107b"; `out/kebab-p104g2stage.img`, 88,788,992 B flashed to boot_b; `logs/p107a.log`, 14:19): **passed.**
+  - boot_b read as 100,663,296 bytes with the header seen. The compressed SHA-256 matched, and so did the archive against the manifest and every file's SHA-256.
+  - `WRITTEN (0) under /private/preboot/.hios-gpu-2: directories 3 made, 0 there; files 5 written (42206195 bytes)`. The every-boot check of what was written: `PASS (7 names listed)`.
+  - Durable flush filesystem=0 UFS=0, then the deliberate panic, and the panic loop answered FASTBOOT.
+- **Run 107b** (`out/kebab-p104g2.img`, kernel 104, switch 2, generation 2; `logs/p107b.log`, 14:21): **passed. Every check of the plug-in's self-test passes, and 0073 delivered the whole report.**
+  - **Boot:** generation 2 mounted (check 0.72 s; `OVERLAY?` shows the 24,927,536-byte plug-in from the overlay and Apple's control file from the System volume). The chain passed its 21 steps, and GPUSERVE returned 0 with `metal=2`. Wi-Fi joined. No panic; backboardd kept pid 57.
+  - **`ACCEL?`** (at 1.7 minutes; 160 markers, 86 codes, none lost; 7 clients made, none refused):
+    - The user test's summary (SetMetadata on handle 1): `backboard s34 e0 v4/4 t4eddf877 a256/0`. 34 steps, no error, 4 of 4 words right uncached and 4 of 4 write-combined, all 256 selectors admitted. Then `0x6fff`, its overall pass.
+    - Turnip's line: `T s0 r0 v1024 c1024 g512/0`. The fill and the compute shader 1,024 of 1,024 words right, the triangle 512 pixels with 0 stray.
+    - The bridge's line: `M s0 c0 r0 i0 q141 k3/4 p13/8 F0`. Its self-test passed (`0x65f0`), and so did **every frontend check (`0x66f0`), check 9's function constants included**. QuartzCore's generic counts are unchanged, as expected.
+    - Then the scanout stage, as expected: one open of type 0x4148 at 91.8 s, refused, and the line `P0 ee00002c7` (kIOReturnUnsupported). Nothing followed, and no device is published.
+    - The bridge's progress, now kept whole: `0x6501`–`0x6506`, `0x650f`, then the frontend's `0x6600`–`0x660b` and `0x660f`, 76.4–83.8 s.
+  - **The core:** 20038 of 20038 fences retired, no faults, no recoveries, no verdict. One space is held (the frontend's device, kept by the plug-in).
+  - **Timing:** the test ran from 68.9 s to 83.8 s. Turnip's instance and device took 1.8 s and 2.7 s, against 0.1 s and 0.3 s in run 106, while the rest took about as long. Not understood yet; possibly cold reads of Turnip's pages. To watch.
+  - **What it means:** our side and the plug-in's whole test pass with Turnip on our core, including the function-constant specialization QuartzCore relies on. The next step is publishing the device to backboardd (step 5b), a GPU step to be asked for.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
