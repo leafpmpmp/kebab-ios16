@@ -2588,9 +2588,9 @@ Sources:
    - A console command checks, read-only, that the kernel holds them as trusted.
    - No GPU involved.
 3. **The overlay** (rule decision 2):
-   - A maintenance boot stages the bundle on Data.
+   - A maintenance boot stages the bundle on Data. **(2026-12-11, owner: on Preboot instead; see "Stage 3 step 3" below.)**
    - On each boot, the kernel checks every file (size, SHA-256, owner, mode) and bind-mounts the directory read-only with `MNT_UNION` over `/System/Library/Extensions` before launchd. A file that fails a check means no mount.
-   - The same boot writes the CA preferences houji uses (deep framebuffer and compression off) for `mobile` and `root`.
+   - The same boot writes the CA preferences houji uses (deep framebuffer and compression off) for `mobile` and `root`. **(Dropped in step 3: the plug-in sets them itself in backboardd.)**
    - Test: Apple's bundles and ours both list through the mount. No GPU involved.
 4. **The kernel's accelerator** (our own code; host models as for stage 2):
    - 0048's `KebabNoAccelerator` gives way to `AGXAccelerator : IOAcceleratorES`.
@@ -2615,7 +2615,7 @@ Sources:
 
 **Decisions for the owner:**
 1. **The owner trust module:** only our own builds of the plug-in executable and Turnip, constraint category 0, after Apple's unchanged modules. This is option B's "narrow owner trust module".
-2. **The overlay:** our kernel bind-mounts a checked, read-only directory from Data over `/System/Library/Extensions`. The sealed volume stays unchanged.
+2. **The overlay:** our kernel bind-mounts a checked, read-only directory from Data over `/System/Library/Extensions`. The sealed volume stays unchanged. **(2026-12-11, owner: from Preboot, not Data.)**
    - The alternative, a `MetalPluginName` with `../` in it (Metal doesn't sanitise it), needs no mount. But it depends on every client's sandbox reading a Data path, and on an Apple quirk. Not recommended.
 3. **Our code inside Apple's processes:** any Metal plug-in, by design, runs in backboardd and in every process that uses Metal. That is Apple's own loading mechanism, not injection, but it is owner-built code in Apple processes.
 4. **The downloads** in step 1, each asked for with its size. Xcode and the iOS SDK are already installed.
@@ -2928,6 +2928,56 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - The chain took 702 ms (run 102: 289 ms), with the extra time in LOWDMARW, ZAPSTAGE, ZAPAUTH and GPURENDER. This is not new: across runs 86–103 the chain took either about 250–290 ms or about 700–730 ms, and most of runs 87–100 took the slow one.
   - **Not shown:** whether AMFI treats the entries as platform code when the files run. That is step 5, once step 3 has put them under `/System/Library/Extensions`.
   - **Next:** step 3, the overlay. Its maintenance boot stages the bundle on Data, a new kind of hardware write, so it is asked for first.
+
+**Stage 3 step 3: the overlay (2026-12-11; owner: "Yes, start step 3", and for its home "Preboot (Recommended)").** Built on the Mac and tested on the host; nothing on the phone yet.
+- **Owner decision: the overlay lives on Preboot, not Data.** Every normal boot mounts Preboot read-only, so nothing can change the files between staging and use; Data is read-write on normal boots. The staging boot is the existing Preboot maintenance mode 6, as for the App cryptex (run 24a). This replaces "from Data" in the plan's step 3 and decision 2.
+- **How the files reach the phone:** the bundle is 42 MB (13.3 MB compressed) and the 64 MiB boot payload is full. boot_b is 96 MiB and our image 74.2 MB, so the compressed files go into boot_b at 72 MiB (0x4800000), after our image. The bootloader loads only what the image's header names. The staging kernel reads them back, read-only.
+- **The CA preferences write is dropped.** The plug-in sets `CAEnableDeepFramebuffer` and `CAEnableFramebufferCompression` to false itself, in backboardd, when it makes the device (`NativeAdrenoMetalPlugin.mm`). Whether CoreAnimation reads them after that point is a step 5 question.
+- **Generations:** each version of the overlay is its own directory, `/private/preboot/.hios-gpu-<N>`. The ADT's manifest names the one that is checked and mounted. A new build, or the publish marker (step 5b), is a new generation, staged beside the old one. Staging over a file that has other bytes is refused.
+- **0072** (`tools/patch-kebab-gpu-overlay.py`, `local-changes/0072-kebab-gpu-overlay.patch`; new `bsd/dev/kebab_gpu_overlay.c` and `kebab_gpu_overlay_format.h`, kept as `tools/kebab_gpu_overlay.c` and `tools/kebab_gpu_overlay_format.h`):
+  - **The records** (`kebab_gpu_overlay_format.h`, no kernel dependencies):
+    - The manifest, `/chosen/hios-gpu-overlay` ("KGPUOV01"): a generation (1–9999) and up to 32 entries, each a kind, mode, size, SHA-256 and path. Directories are 0755; files 0644 or 0755, at most 64 MiB each and 128 MiB in all. Path components use `[A-Za-z0-9._+-]`, never `.` or `..`; parents come before their contents; no path twice.
+    - The stage record, `/chosen/hios-gpu-overlay-stage` ("KGPUST01"): the offset in boot_b, boot_b's size, the compressed and archive lengths, and the compressed bytes' SHA-256.
+    - The archive ("KGPUAR01"): each entry's kind, mode, size and path, then its bytes, in the manifest's order.
+  - **Every boot** (`kebab_gpu_overlay_prepare()`, in `load_init_program()` after the `/usr/lib` union, before launchd; logged, never fatal):
+    - Only with the manifest. Preboot must be mounted read-only (APFS, not the root volume).
+    - The directory and every entry must be on Preboot, of their kind, root:wheel, with their mode. Each file must have one link, its size and its SHA-256. Each directory must list exactly the manifest's names.
+    - Then bindfs mounts the directory over `/System/Library/Extensions`: read-only, union, nosuid, nodev.
+    - The result is checked through the mount: bindfs with those flags; its root is the checked directory; each entry looked up through the mount is the very file that was checked (backing vnode and file id); and Apple's `AGXMetalA11.bundle/Info.plist` still comes from the System volume.
+    - A failed check before the mount means no mount. A failed check after it unmounts. An overlay that cannot be unmounted stops the boot (panic) before launchd.
+    - Line: `KEBAB GPU OVERLAY: generation N, … : mounted; check … us, mount … us; … names listed`.
+  - **Staging** (maintenance mode 6, only with the stage record):
+    - It reads boot_b's first block (it must be an Android boot image header, and boot_b's size must match the record's), then the compressed bytes.
+    - It checks their SHA-256, inflates them, and checks the archive against the manifest and every file against its SHA-256. Only then does it write.
+    - It makes the directories and creates the files: `O_EXCL`, root:wheel, the manifest's mode, synced. A file already there with the same bytes is kept.
+    - It runs the every-boot check on what is there. Mode 6 then flushes Preboot and the UFS device and ends with a deliberate panic: `KEBAB GPU OVERLAY: staged on Preboot, durable; no userland started (kebab 0072)`.
+  - **`kebab_ufs_boot_b_read()`:** read-only. The GPT's header and table are CRC-checked as in the keymaster reader; only boot_b is read, in whole blocks. Unlike the keymaster and super readers, it never changes the mounted root's partition range (`su.first_block`, `su.nblocks`). Only `su.lun` and `su.device_blocks` change, under the lock, and are restored. TEST UNIT READY is retried on a unit attention first.
+  - **Console `OVERLAY?`** (128, read-only, no GPU): the boot's record, then every entry and the control looked up through the mount again.
+- **Seen in passing, not changed:** `kebab_ufs_strategy()` reads `su.nblocks` before it takes the lock, while the keymaster and super readers change it for the length of their reads. A root transfer that starts during a console `SUPERGET`, or during the keymaster read, could be bounds-checked against the wrong partition size. The new reader avoids this; the two old ones are as they were.
+- **Host tools:**
+  - `tools/kebab-gpu-overlay.py` writes the manifest, stage record and compressed archive. Mach-O files get 0755, others 0644. With `--trust-bundle-record` it requires the Mach-O files' cdhashes to be exactly the owner trust module's.
+  - `tools/kebab-boot-tail.py` writes a boot image with the compressed archive at the offset. It refuses anything that does not fit boot_b.
+  - **Generation 1** (`build-records/gpu-overlay-1.json`): `NativeAdrenoMetal.bundle` (Info.plist, the plug-in, `_CodeSignature/CodeResources`, Turnip) and `NativeAdrenoMetal.clients` ("backboardd"). There is no publish marker, so the plug-in will only run its self-test. 7 entries, 42,222,611 B of files. Manifest 640 B (`ef3889a9…`), stage record 64 B (`0a91f3c2…`), compressed archive 13,294,799 B (`a0fa62f3…`). Both cdhashes match the owner module.
+- **Host test:** the kernel file compiled against a stand-in for the VFS (a scratch tree, with vnode identity, the mounts, bindfs and the union modelled) and fed the real generation 1 records, under ASan and UBSan. 578 checks pass.
+  - **Format:** the real manifest, stage record and archive. Refused: bad headers, generations and counts, bad paths, missing or late parents, duplicates, modes, sizes, padding, truncation at every 7th byte, trailing bytes, 10 bad stage records and 10 changed or cut archives.
+  - **Staging:** nothing without the stage record; refused with Preboot read-only, a corrupted blob, another boot_b size and no boot image header. Then staged (3 directories made, 5 files written, the check passes), and staged again (everything there already).
+  - **Every boot:** refused with Preboot read-write; mounted; `OVERLAY?`; the target busy (already mounted); the mount failing; a mount without `MNT_UNION` (unmounted); the same with the unmount failing (the panic).
+  - **Ten changes on Preboot, each refused at its own step, nothing mounted:** a changed byte (SHA-256), an extra name in a subdirectory and in the root (listing), a missing file (listing), a file's mode and a directory's (mode), another owner (owner), a second link (links), a symbolic link (lookup) and a file in place of a directory (type). Then mounted again once undone. Staging over a file with other bytes is refused; another generation finds nothing; a refused manifest mounts nothing.
+  - No allocation and no vnode is left held after any case.
+- **Build:** kernel 102 = kernel 101 + 0072 (unmuted `0a3d11a7…`, `out/prelink-run102-unmuted.bin`; prelink checks passed).
+  - The five changed files compile in parallel and their warnings interleave, so they were compiled again one at a time (`logs/kernel-102w.log`).
+  - No warning on any line 0072 adds to the four existing files, and none in the format header. In the new file, only the classes every kebab file gets from XNU's allocation macros, plus `-Wallocator-wrappers` on the zlib allocator, which is the same function as `app_zalloc()` in `kebab_app_cryptex.c`.
+  - That second build did not reproduce the kernel byte for byte (`4fbd0e4f…` against `b2d547b0…`), so the images use the first build's, unmuted before it ran.
+- **ADTs** (`build-records/adt-gpu-overlay1.json`), both from `kernel.macho-gpu-metal1.adt` (switch 1, `611b4304…`):
+  - Staging: `kernel.macho-gpu-overlay1-stage.adt` (`d002f3ae…`). `hios-gpu-boot` and `hios-gpu-metal` are 0, so the GPU chain does not run, plus both records.
+  - Normal: `kernel.macho-gpu-overlay1.adt` (`faf1eeab…`). Switch 1 plus the manifest. With switch 1, `AGXAccelerator` publishes no plug-in names, so nothing loads the plug-in yet.
+- **Images:** 
+  - **Staging:** `out/kebab-p102stage1.img` (`dcfab187…`, 88,793,088 B). Run 24a's arguments with a fresh `kebab_qsee_utc` (237 bytes), the staging ADT, kernel 102 and the owner bundle (`8ea79ace…`). That is a 74,199,040-byte boot image (`c99452cb…`) with the compressed archive at 0x4800000; the boot config differs from run 103's only in the arguments. Records: `build-records/payload-p102stage1.json`, `boot-tail-p102stage1.json`.
+  - **Normal:** `out/kebab-p102overlay1.img` (`3760a926…`, 74,199,040 B). Run 103's 604-byte arguments and owner bundle, the normal ADT and kernel 102. Its boot config is identical to run 103's; the payload differs only in the kernel and the ADT. Record: `build-records/payload-p102overlay1.json`.
+- **Next: runs 104a and 104b, asked for together.**
+  - **104a, the staging boot (a new kind of write: our own files to Preboot).** Flash the staging image. Expect the three `KEBAB GPU OVERLAY STAGE:` lines ending in `PASS (7 names listed)`, then the deliberate panic. If boot_b is not where the reader expects, or anything fails a check, the boot panics with `kebab APFS probe failed: N` and nothing is written.
+  - **104b, the normal boot.** Flash the normal image. Expect `KEBAB GPU OVERLAY: generation 1, … mounted`. Console `OVERLAY?` and `ACCEL?` only; no GPU command. The GPU chain and GPUSERVE run at boot as in run 103; switch 1 publishes no plug-in names, so nothing loads the plug-in.
+  - **Then step 5** (switch 2, the plug-in's self-test in backboardd), a GPU step, asked for separately.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
