@@ -2773,6 +2773,14 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - Recorded, not changed: 0066's access recorder keeps one slot for every thread but the engine's. With several processes calling the core at once it keeps only the latest access. Per-thread records come before real clients do.
   - **Build:** kernel 99 = kernel 98 + 0069 (`kernel_sha256` `e51d1425…`). The only warning on a changed line is C89's "mixing declarations and code" in the new RPMh wrapper, which the wrapper it copies already has. Images with run 100's arguments, ADTs and trust caches: `out/kebab-p99serve0.img` (switch absent), `out/kebab-p99serve1.img` (switch 1) and `out/kebab-p99serve2.img` (switch 2) (`build-records/payload-p99serve{0,1,2}.json`).
   - **Still open:** whether Metal looked for the bundle (unified log); the QuartzCore `MTLDevice` selector check (step 1); the owner module's load check (step 2); per-thread access records; more than 4 spaces; 4c.
+- **Run 101** (owner: "Yes, run 101"; `out/kebab-p99serve2.img`, switch 2, fresh boot; `logs/p101.log`): **passed.**
+  - The flash first waited. With KDE remote desktop in exclusive mode the seat belongs to SDDM, so fastboot had no permission on the phone. The owner added `/etc/udev/rules.d/51-kebab-fastboot.rules` (18d1:d00d, group `uucp`). The console (`/dev/ttyACM*`, group `uucp`) was never affected.
+  - **Boot:** the chain passed its 21 steps (280 ms). Then GPUMAP (4 ms), GPUFENCE (1.28 s), GPUFAST (0.43 s) and GPUSERVE (1.2 ms), all result 0: `GPUSERVE: boot; metal=2 agx=1 phase=2 passed=4 ... result=0 wifi=2 ms=1716`. No panic, no `bytes of output lost` line.
+  - **`ACCEL?`** after 9.9 minutes of serving: Apple's 3 opens as in run 100 (type 1 twice by backboardd, type 0x21 by aggregated), all refused. The core: serving, no spaces, 20009 of 20009 fences retired, no recoveries, no verdict.
+  - **`GPUUSER`: passed** (`result=0 failed_step=0`). The client was made beneath `AGXAccelerator`, and type 1 and the marker were refused. The GPU wrote `0xa69c0069` through the client's own command buffer (fence 20010, faults 0). Four spaces opened and the fifth was refused with `kIOReturnNoResources`. All closed, the first through `clientDied()`, and the spaces came back (0 before, 0 after).
+  - **`ACCEL?` again:** 4 clients made, 1 refused, 1 test; no spaces; 20010 of 20010 retired; no recoveries; still serving.
+  - backboardd kept its first process (pid 57) through 11 minutes: no crash loop. There were 16 swaps, and the display went on and off (the auto-lock) as in run 100. The camera's host did not answer.
+  - This is the first time a user client of ours ran GPU work on the phone, and the GPU core stays up for the whole boot. Still not seen: an Apple process opening 0x4147 (nothing loads the plug-in yet).
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
 
