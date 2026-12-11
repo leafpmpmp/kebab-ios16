@@ -3127,6 +3127,36 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Kernel 105** (`rebuild.sh 105`, 805 ath11k symbols; no new warnings in the three files). Unmuted prelink `1fea9833…`.
 - **Run 109's image:** `out/kebab-p105g3.img` (`b52a4941…`). It is 108b's with kernel 105: the same generation-3 ADT, owner module 2 and arguments. Record `payload-p105g3.json`.
   - **The plan:** boot, read `ACCEL?` on the home screen; the owner opens the App Library as before; `ACCEL?` again after the freeze. Then the table and the refusal records say where frames go and what failed.
+- **Run 109** (owner: "Yes, run 109"; `out/kebab-p105g3.img`; `logs/p109.log`, 14:53): **0074 works, and it caught the failure.**
+  - **Boot:** generation 3 mounted, the chain passed its 21 steps, backboardd (pid 57) made its device. The table came whole (6 tables by 113 s, no strays, nothing cut). The code table now holds only the 6 progress codes. No panic.
+  - **On the lock screen** (the finished table at 107 s):
+    - The GPU took 16 ms a commit on average, 33 ms at most (`GPU timestamp-span`); 24 ms from commit to completion. That is 10 render passes, about 8.5 Mpx a commit.
+    - Pipeline making took 3.4 s for 50 pipelines, the slowest 1.17 s (`T pipeline`); `V vkpipe` 1.18 s, the slowest 0.49 s. The shader cache hit 49 times and missed 52: the first boot with it empty.
+    - `TU mode=sysmem flags=sysmem,nocb`.
+    - One refusal kind: `BoImport` (method 16), `kIOReturnError`, 15 times. The runtime's warning: `BoImport failed: 0xe00002bc (VK_ERROR_INVALID_EXTERNAL_HANDLE)`. These are the no-copy buffers, refused cleanly; not the failure.
+  - **The owner's test:** "I swiped up on the lock screen and it freezes after moving like 20px".
+  - **What the refusal records show:**
+    - At 176.109 s a `BoMap` (method 3) was refused with `kIOReturnBadArgument`.
+    - At 176.110 s a fence wait (method 6) came back `kIOReturnAborted`: backboardd 57 was dying.
+    - A new backboardd (pid 312, a new exec) sent the plug-in's lines from 186.9 s and opened its device (clients 4, made 4).
+    - Our core saw no fault, no recovery, nothing lost.
+  - **The cause:** the two sides' rules about when a freed GPU address can be used again differ.
+    - houji's Turnip (`tu_knl_darwin.cc`, read as data) keeps a finished object until every job submitted before it has retired, then calls `BoFree`. On success it gives the address back to its allocator at once (`darwin_free_iova`), and the next object may be mapped there.
+    - Our decoder hands a freed object to the core with the connection's newest fence (`KGDRelease`). The core clears its entries only once that fence retires (`KUCReap`). During an animation there is always newer work in flight, so the next map over the address finds a leaf in use: `EEXIST`, which is `kIOReturnBadArgument`.
+    - Turnip's map failure frees the object and returns out-of-device-memory. backboardd died with it here; in run 108b the device was lost instead (likely the same start).
+    - The boot self-test relies on the deferred free: GPUCLIENT's step 15 frees an object while a job that reads it still runs. So the fix belongs in the map, not the free.
+  - **The relaunched backboardd (312):** its pipelines came from the cache, 39 of them in 41 ms in total, the slowest 2 ms. The GPU took 10 ms a commit on average (29 ms at most). The first boot's compile stalls are mostly a one-time cost.
+- **0075 (`tools/patch-kebab-gpu-iova-reuse.py`): a freed address can be mapped again at once.**
+  - `KUCMapOp` first reaps what has retired. If released objects of the same space still hold part of the range, it waits for the newest of their fences (`KUCDrainSeq`, under `kuc_lock` as `KUCRoom` waits for ring space), reaps, checks the engine's verdict and the space again, and maps.
+  - Still held after that is `EEXIST` as before. A live object's range is refused as before, without a wait.
+  - GPUSERVE's report adds `map_waits`, `map_held` and `map_wait_us_max`.
+  - **Host tests** (`t75/host`):
+    - `test_reuse`, 6 cases on the GPU model: reuse while a newer job is held (waits 40 ms, then maps the new pages); a live object refused at once; a free after retirement mapped at once; part of a range; another space's freed object (no wait), then that space's own reuse (waits); the GPU lost (refused at once, no hang).
+    - **Built against the tree before 0075, case 1 fails exactly as on the phone:** `map r=0xe00002c2` at once, the freed object still held.
+    - The serve, surface and reset tests (GPUCLIENT's script with step 15 among them) pass unchanged.
+  - **Kernel 106** (`rebuild.sh 106`; no new warnings in the two files). Unmuted prelink `dbd1222b…`.
+- **Run 110's image:** `out/kebab-p106g3.img` (`601b07a7…`): 109's with kernel 106. Record `payload-p106g3.json`. The shader cache from runs 108b and 109 stays in backboardd's `Library/Caches`.
+  - **The plan:** the owner swipes up, uses the home screen and opens the App Library. `ACCEL?` every 30 s: the refusals, `map_waits` and the table's timings.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)

@@ -1,0 +1,110 @@
+--- a/iokit/Kernel/arm/KebabNativeA650Client.h
++++ b/iokit/Kernel/arm/KebabNativeA650Client.h
+@@ -143,6 +143,9 @@
+ /* kebab 0065: pinned bytes and their limits (KUCLimits()); a switch that failed part-way; the counts */
+ static uint64_t kuc_pinned, kuc_pin_space_limit, kuc_pin_all_limit;
+ static uint32_t kuc_unsure, kuc_core_verdicts, kuc_import_flushes, kuc_pin_refused;
++/* kebab 0075: maps that waited for released objects still holding their range, those still held after, the longest */
++static uint32_t kuc_map_waits, kuc_map_held;
++static uint64_t kuc_map_wait_us_max;
+ static uint32_t kuc_dirty;              /* kebab 0070: imports with written != seen; changed under kuc_lock */
+ 
+ static int KUCMemAlloc(KUCBo *, uint32_t contiguous, uint64_t align);
+@@ -738,6 +741,8 @@
+     kuc_pinned = 0;
+     KUCLimits();
+     kuc_unsure = kuc_core_verdicts = kuc_import_flushes = kuc_pin_refused = 0;
++    kuc_map_waits = kuc_map_held = 0;   /* kebab 0075 */
++    kuc_map_wait_us_max = 0;
+     kgf_cp_moves = kgf_late_deliveries = 0;
+     __atomic_store_n(&kuc_dirty, 0, __ATOMIC_RELEASE);  /* kebab 0070: no imports yet */
+ }
+@@ -959,6 +964,59 @@
+     return error;
+ }
+ 
++/* kebab 0075: under kuc_lock, whether released objects of space s, waiting for their fence, still hold part of
++ * [iova, iova + pages * 4 KiB); if so, the newest of their fences in *fence */
++static bool
++KUCGraveHolds(const KUCSpace *s, uint64_t iova, uint32_t pages, uint32_t *fence)
++{
++    const uint64_t end = iova + (uint64_t)pages * KUC_PAGE;
++    bool held = false;
++    for (const KUCBo *g = kuc_grave; g; g = g->next) {
++        if (g->space != s || !g->mapped || g->iova >= end || iova >= g->iova + (uint64_t)g->pages * KUC_PAGE) {
++            continue;
++        }
++        if (!held || (int32_t)((uint32_t)g->release_fence - *fence) > 0) {
++            *fence = (uint32_t)g->release_fence;
++        }
++        held = true;
++    }
++    return held;
++}
++
++/* kebab 0075: under kuc_lock, released objects of space s still holding the range waited for and reaped. houji's
++ * Turnip frees an object once the work before its release has retired and maps over its address at once; the
++ * core keeps a released object's entries until the connection's newest fence at the free retires. */
++static int
++KUCMapClear(KUCSpace *s, uint64_t iova, uint32_t pages)
++{
++    uint32_t fence = 0;
++    KUCReap();
++    if (!KUCGraveHolds(s, iova, pages, &fence)) {
++        return 0;
++    }
++    ++kuc_map_waits;
++    const uint64_t begin = mach_absolute_time();
++    int error = KUCDrainSeq(fence);
++    const uint64_t us = KGFNs(begin, mach_absolute_time()) / NSEC_PER_USEC;
++    if (us > kuc_map_wait_us_max) {
++        kuc_map_wait_us_max = us;
++    }
++    if (!error) {
++        error = KUCCheck();
++    }
++    if (!error) {
++        KUCReap();
++        if (KUCGraveHolds(s, iova, pages, &fence)) {
++            ++kuc_map_held;
++            error = EEXIST;
++        }
++    }
++    if (!error) {
++        error = KUCUsable(s);           /* a recovery during the wait may have lost its context */
++    }
++    return error;
++}
++
+ /* Every page's leaf free first (tables made as needed), then all written, cleaned per table */
+ static int
+ KUCMapOp(void *, void *space, void *bo, uint64_t iova, uint32_t writable)
+@@ -978,6 +1036,9 @@
+     if (!error) {
+         error = KUCUsable(s);           /* kebab 0064: a recovery just now may have lost its context */
+     }
++    if (!error) {
++        error = KUCMapClear(s, iova, b->pages);     /* kebab 0075 */
++    }
+     for (uint32_t i = 0; !error && i < b->pages; ++i) {
+         volatile uint64_t *leaf = KUCLeaf(s, (uint32_t)(iova + (uint64_t)i * KUC_PAGE), true, &error);
+         if (!error && (!leaf || *leaf)) {
+--- a/iokit/Kernel/arm/KebabNativeA650Serve.h
++++ b/iokit/Kernel/arm/KebabNativeA650Serve.h
+@@ -323,12 +323,14 @@
+     const uint64_t since_ms = ksv_since ? KGFNs(ksv_since, mach_absolute_time()) / NSEC_PER_MSEC : 0;
+     printf("KEBAB GPUSERVE: report; result=%d serving=%u since_ms=%llu made=%llu refused=%llu tests=%llu spaces=%u "
+         "submitted=%u retired=%u recoveries=%u,%u lost=%u verdict=%u late=%u core_verdicts=%u flushes=%u "
+-        "pin_refused=%u cp_moves=%u reason=%u\n", ksv_result, __atomic_load_n(&kuc_serving, __ATOMIC_ACQUIRE),
++        "pin_refused=%u cp_moves=%u reason=%u map_waits=%u map_held=%u map_wait_us_max=%llu\n", ksv_result,
++        __atomic_load_n(&kuc_serving, __ATOMIC_ACQUIRE),
+         (unsigned long long)since_ms, (unsigned long long)ksv_made, (unsigned long long)ksv_refused,
+         (unsigned long long)ksv_tests, used, __atomic_load_n(&kgf_submitted, __ATOMIC_ACQUIRE),
+         __atomic_load_n(&kgf_retired, __ATOMIC_ACQUIRE), z->resets, z->refused, kuc_lost,
+         __atomic_load_n(&kgf_error, __ATOMIC_ACQUIRE), kgf_late_deliveries, kuc_core_verdicts, kuc_import_flushes,
+-        kuc_pin_refused, kgf_cp_moves, z->reason);
++        kuc_pin_refused, kgf_cp_moves, z->reason, kuc_map_waits, kuc_map_held,
++        (unsigned long long)kuc_map_wait_us_max);  /* kebab 0075 */
+     for (uint32_t n = 0; n < z->resets && n < KEBAB_GPU_RESET_MAX; ++n) {
+         const auto *e = &z->event[n];
+         printf("KEBAB GPUSERVE: recovery %u; at_ms=%llu verdict=%u by=%u guilty=%u lost=%u done=%u total_us=%llu\n",
