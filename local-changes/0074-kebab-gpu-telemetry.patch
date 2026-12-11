@@ -1,0 +1,290 @@
+--- a/iokit/Kernel/arm/KebabGpuAccelOpens.h
++++ b/iokit/Kernel/arm/KebabGpuAccelOpens.h
+@@ -25,6 +25,17 @@
+  * 1: houji's driver records it before it checks the handle) is kept as a line of its own. The first
+  * 8 lines are kept, then the last 8 in a ring. Characters outside printable ASCII are kept as '?'.
+  *
++ * kebab 0074 (stage 3 step 5b): the plug-in's telemetry table and the user client's refusals. Once it
++ * publishes, houji's AdrenoMetal resends a table every 6 s as markers: 0xc000|row starts a row (48
++ * rows at most), 0x8000|(a<<7)|b adds two characters (b 0 for none), rows at most 90 characters.
++ * One table is kept being built and the last finished one. A row start from 0 to 47 is the table's;
++ * one beyond (a kern_return half such as 0xe000) is an ordinary marker, as is a pair with no row of
++ * the same process being built. Row 0, a row lower than the one being built, or another process's
++ * row starts a new table: the one being built becomes the finished table if it began at row 0,
++ * otherwise it is counted as dropped. Past 90 characters a row is cut. The
++ * serving user client's refusals (KebabGpuUserClient.h): per method and result, counted, with the
++ * first and last time and the first pid, the first 16 kinds kept; timeouts only counted.
++ *
+  * Plain data and inline functions only: no allocation, no lock (the caller holds its own), no
+  * printing. Included by KebabNoAccelerator.cpp and by the host test.
+  */
+@@ -54,6 +65,27 @@
+     uint32_t kind, chars;
+     char text[KGA_LINE_CHARS + 1];
+ };
++/* kebab 0074: the telemetry table, and the user client's refusals */
++enum {
++    KGA_TABLE_PAIR = 0x8000u,           /* 0x8000|(a<<7)|b: two characters, b 0 for none */
++    KGA_TABLE_ROW = 0xc000u,            /* 0xc000|row: a row starts */
++    KGA_TABLE_ROWS = 48,
++    KGA_TABLE_CHARS = 90,
++    KGA_REFUSALS = 16,
++    KGA_REFUSAL_CPU_MAP = 0x100u,       /* clientMemoryForType()'s refusal, not a method */
++};
++struct kga_table {
++    uint64_t first_us, last_us;
++    int32_t pid;
++    uint32_t from, rows, row;           /* rows 0: no table; else the first row seen, the highest + 1, the row added to */
++    uint8_t chars[KGA_TABLE_ROWS];
++    char text[KGA_TABLE_ROWS][KGA_TABLE_CHARS + 1];
++};
++struct kga_refusal {
++    uint32_t method, result, count;
++    int32_t first_pid;
++    uint64_t first_us, last_us;
++};
+ 
+ struct kga_kind {
+     uint32_t type, count;
+@@ -84,6 +116,12 @@
+     struct kga_line building;           /* kind KGA_LINE_NONE: no line being built */
+     struct kga_line first_line[KGA_LINES];
+     struct kga_line last_line[KGA_LINES];   /* a ring of the lines after the first KGA_LINES */
++    /* kebab 0074: the telemetry table being built and the last finished one; the client's refusals */
++    uint64_t table_marks, table_stray, table_cut, tables, tables_dropped;
++    struct kga_table table, table_done;
++    uint64_t refusals, refusals_full, timeouts;
++    uint32_t refusal_kinds;
++    struct kga_refusal refusal[KGA_REFUSALS];
+ };
+ 
+ static inline uint32_t
+@@ -274,6 +312,112 @@
+            kind == KGA_LINE_METADATA ? "metadata" : "none";
+ }
+ 
++/* kebab 0074: the telemetry table */
++static inline uint32_t
++KGAIsTable(uint32_t code)
++{
++    return code >= KGA_TABLE_PAIR && code <= 0xffffu;
++}
++
++static inline void
++KGATableStart(struct kga_opens *o, int32_t pid, uint32_t row, uint64_t us)
++{
++    struct kga_table *t = &o->table;
++    if (t->rows) {
++        if (t->from == 0) {
++            o->table_done = *t;
++            ++o->tables;
++        } else {
++            ++o->tables_dropped;
++        }
++    }
++    t->first_us = t->last_us = us;
++    t->pid = pid;
++    t->from = row;
++    t->rows = 0;
++    t->row = row;
++    for (uint32_t i = 0; i < KGA_TABLE_ROWS; ++i) {
++        t->chars[i] = 0;
++        t->text[i][0] = 0;
++    }
++}
++
++/* A telemetry marker; returns 0 for one no table takes (the caller keeps it as an ordinary marker) */
++static inline uint32_t
++KGATable(struct kga_opens *o, uint32_t code, int32_t pid, uint64_t us)
++{
++    struct kga_table *t = &o->table;
++    if (code >= KGA_TABLE_ROW) {
++        const uint32_t row = code & 0x3fffu;
++        if (row >= KGA_TABLE_ROWS) {
++            ++o->table_stray;
++            return 0;
++        }
++        if (!t->rows || row == 0 || row < t->row || t->pid != pid) {
++            KGATableStart(o, pid, row, us);
++        }
++        t->row = row;
++        if (row + 1 > t->rows) {
++            t->rows = row + 1;
++        }
++        t->chars[row] = 0;
++        t->text[row][0] = 0;
++        t->last_us = us;
++        ++o->table_marks;
++        return 1;
++    }
++    if (!t->rows || t->pid != pid) {
++        ++o->table_stray;
++        return 0;
++    }
++    char *s = t->text[t->row];
++    uint32_t n = t->chars[t->row];
++    const uint32_t two[2] = { (code >> 7) & 0x7fu, code & 0x7fu };
++    for (uint32_t i = 0; i < 2; ++i) {
++        if (!two[i]) {
++            continue;
++        }
++        if (n < KGA_TABLE_CHARS) {
++            s[n++] = KGAPrintable(two[i]);
++        } else {
++            ++o->table_cut;
++        }
++    }
++    s[n] = 0;
++    t->chars[t->row] = (uint8_t)n;
++    t->last_us = us;
++    ++o->table_marks;
++    return 1;
++}
++
++/* kebab 0074: a refusal the serving user client returned to its process (timeouts only counted) */
++static inline void
++KGARefusal(struct kga_opens *o, uint32_t method, uint32_t result, int32_t pid, uint64_t us)
++{
++    if (result == 0xe00002d6u) {        /* kIOReturnTimeout */
++        ++o->timeouts;
++        return;
++    }
++    ++o->refusals;
++    uint32_t i = 0;
++    while (i < o->refusal_kinds && (o->refusal[i].method != method || o->refusal[i].result != result)) {
++        ++i;
++    }
++    if (i < o->refusal_kinds) {
++        ++o->refusal[i].count;
++        o->refusal[i].last_us = us;
++    } else if (o->refusal_kinds < KGA_REFUSALS) {
++        struct kga_refusal *r = &o->refusal[o->refusal_kinds++];
++        r->method = method;
++        r->result = result;
++        r->count = 1;
++        r->first_pid = pid;
++        r->first_us = r->last_us = us;
++    } else {
++        ++o->refusals_full;
++    }
++}
++
+ /* One open, recorded; returns its class. *new_kind is 1 for an other type seen the first time. */
+ static inline uint32_t
+ KGARecord(struct kga_opens *o, uint32_t type, int32_t pid, const char *name, uint64_t us, uint32_t *new_kind)
+@@ -287,6 +431,8 @@
+         const uint32_t code = type & 0xffffu;
+         if (KGAIsText(code) && KGAText(o, code, pid, us)) {   /* kebab 0073 */
+             ++o->markers;
++        } else if (KGAIsTable(code) && KGATable(o, code, pid, us)) {   /* kebab 0074 */
++            ++o->markers;
+         } else {
+             KGAMarker(o, code, pid, us);
+         }
+--- a/iokit/Kernel/arm/KebabNoAccelerator.cpp
++++ b/iokit/Kernel/arm/KebabNoAccelerator.cpp
+@@ -101,6 +101,20 @@
+     }
+ }
+ 
++/* kebab 0074: a refusal the serving user client (KebabGpuUserClient.h) returned, from the caller's thread */
++extern "C" void kebab_gpu_accel_refusal(uint32_t method, uint32_t result);
++extern "C" void
++kebab_gpu_accel_refusal(uint32_t method, uint32_t result)
++{
++    const int32_t pid = proc_selfpid();
++    const uint64_t now = KGANowUs();
++    if (kga_lock) {
++        IOSimpleLockLock(kga_lock);
++        KGARefusal(&kga_record, method, result, pid, now);
++        IOSimpleLockUnlock(kga_lock);
++    }
++}
++
+ static void
+ KGAClient(int32_t error)
+ {
+@@ -322,6 +336,28 @@
+             o->building.pid, o->building.first_us / 1000, o->building.last_us / 1000, o->building.chars,
+             o->building.text);
+     }
++    /* kebab 0074: the serving user client's refusals, and the plug-in's last finished telemetry table */
++    printf("KEBAB ACCEL: refusals; count=%llu kinds=%u full=%llu timeouts=%llu\n", o->refusals, o->refusal_kinds,
++        o->refusals_full, o->timeouts);
++    for (uint32_t i = 0; i < o->refusal_kinds; ++i) {
++        const struct kga_refusal *r = &o->refusal[i];
++        printf("KEBAB ACCEL: refusal; method=%u result=%#x count=%u first=%d ms=%llu-%llu\n", r->method, r->result,
++            r->count, r->first_pid, r->first_us / 1000, r->last_us / 1000);
++    }
++    printf("KEBAB ACCEL: table; marks=%llu stray=%llu cut=%llu tables=%llu dropped=%llu\n", o->table_marks,
++        o->table_stray, o->table_cut, o->tables, o->tables_dropped);
++    const struct kga_table *t = o->tables ? &o->table_done : &o->table;
++    if (t->rows) {
++        printf("KEBAB ACCEL: table %s; pid=%d ms=%llu-%llu rows=%u-%u\n", o->tables ? "finished" : "building", t->pid,
++            t->first_us / 1000, t->last_us / 1000, t->from, t->rows - 1);
++        for (uint32_t r = t->from; r < t->rows; ++r) {
++            printf("KEBAB ACCEL: row %u: %s\n", r, t->text[r]);
++        }
++    }
++    if (o->tables && o->table.rows) {
++        printf("KEBAB ACCEL: table building; pid=%d ms=%llu-%llu rows=%u-%u\n", o->table.pid,
++            o->table.first_us / 1000, o->table.last_us / 1000, o->table.from, o->table.rows - 1);
++    }
+     kebab_gpu_serve_report();           /* kebab 0069 */
+     kebab_gpu_surface_report();         /* kebab 0070 */
+     printf("KEBAB ACCEL: end\n");
+--- a/iokit/Kernel/arm/KebabGpuUserClient.h
++++ b/iokit/Kernel/arm/KebabGpuUserClient.h
+@@ -12,6 +12,11 @@
+  * through kebab_gpu_user_client_new() (KebabNativeA650Serve.h) once GPUSERVE's core serves; before
+  * that, opening one fails (the core answers ENODEV outside GPUCLIENT and GPUSERVE). Included in
+  * KebabGpuFirstAttachNative.cpp after KebabNativeA650Client.h.
++ *
++ * kebab 0074: every refusal this client returns to its process (any result but success) goes to the
++ * accelerator's record for console ACCEL? (KebabNoAccelerator.cpp): Turnip takes any reply other than
++ * success, a timeout or busy as the device lost. A map clientMemoryForType() refuses is recorded as
++ * method 0x100.
+  */
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+@@ -39,6 +44,8 @@
+ 
+ OSDefineMetaClassAndStructors(AGXDeviceUserClient, IOUserClient);
+ 
++extern "C" void kebab_gpu_accel_refusal(uint32_t method, uint32_t result);   /* kebab 0074 */
++
+ bool
+ AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+ {
+@@ -116,8 +123,21 @@
+ 	    args->structureOutputDescriptor || args->asyncWakePort) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	return KGDCall(fConnection, selector, args->structureInput, args->structureInputSize, args->structureOutput,
+-	           args->structureOutputSize);
++	const IOReturn result = KGDCall(fConnection, selector, args->structureInput, args->structureInputSize,
++	    args->structureOutput, args->structureOutputSize);
++	if (result != kIOReturnSuccess) {
++		/* kebab 0074: the method the decoder ran: the tunnel's, or the selector */
++		uint32_t head[2] = {};
++		uint32_t method = selector;
++		if (args->structureInput && args->structureInputSize >= sizeof(head)) {
++			memcpy(head, args->structureInput, sizeof(head));
++			if (head[0] == KGA_TUNNEL_MAGIC) {
++				method = head[1];
++			}
++		}
++		kebab_gpu_accel_refusal(method, (uint32_t)result);
++	}
++	return result;
+ }
+ 
+ /* A BoCpuMap token: the object's memory, write-combined in the caller's task */
+@@ -129,6 +149,7 @@
+ 	}
+ 	auto *m = (IOMemoryDescriptor *)KGDMemoryForToken(fConnection, type);     /* retained */
+ 	if (!m) {
++		kebab_gpu_accel_refusal(0x100u, (uint32_t)kIOReturnBadArgument);   /* kebab 0074: KGA_REFUSAL_CPU_MAP */
+ 		return kIOReturnBadArgument;
+ 	}
+ 	*options = kIOMapWriteCombineCache;
