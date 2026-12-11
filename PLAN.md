@@ -3071,6 +3071,25 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **The core:** 20038 of 20038 fences retired, no faults, no recoveries, no verdict. One space is held (the frontend's device, kept by the plug-in).
   - **Timing:** the test ran from 68.9 s to 83.8 s. Turnip's instance and device took 1.8 s and 2.7 s, against 0.1 s and 0.3 s in run 106, while the rest took about as long. Not understood yet; possibly cold reads of Turnip's pages. To watch.
   - **What it means:** our side and the plug-in's whole test pass with Turnip on our core, including the function-constant specialization QuartzCore relies on. The next step is publishing the device to backboardd (step 5b), a GPU step to be asked for.
+
+**Stage 3 step 5b: the device published to backboardd (2026-12-11; owner: "Yes, start 5b").** Built; not yet run.
+- **What publishing does in the plug-in** (houji's published path, read as data):
+  - In backboardd only (the clients file names no other process), `deviceForPort()` opens the device over Turnip and returns it to Metal's discovery, so CoreAnimation renders with Metal.
+  - Before that it sets, in backboardd's own process: `CAEnableDeepFramebuffer`, `CAEnableFramebufferCompression` and `CAEnableIOSurfaceCompression` false, and `CA_DISABLE_FRAMEBUFFER_COMPRESSION=1`. This was already accepted in step 3, and our ADT's sRGB gamut keeps the deep framebuffer off regardless.
+  - The shader cache goes in backboardd's `Library/Caches/com.apple.backboardd/m2v` (or the next writable candidate).
+  - **Markers:** `0x6800` entered, `0x6801` Turnip found, `0x6Axx` what CoreAnimation will see (bit 1 deep-framebuffer preference set, bit 2 set false, bits 4 and 8 MobileGestalt's deep answer, bit 16 the compression capability, bit 32 not root), `0x681n` which cache directory served, `0x6802` device made, `0x6803` handed back. `0x68f1` means no Turnip and `0x68f2` no device; with `0x68f2` a `PUB no device:` line follows.
+  - **Two threads:** a status line every 10 s (`PUB` formats, or `STn` pieces of the counters and the last two refusals), and the telemetry table resent every 6 s as markers (`0xC000|row`, then `0x8000|(a<<7)|b` per two characters, up to 48 rows): about 2,200 opens each time.
+    - 0073 keeps the text lines (first 8, last 8). The telemetry fills the code table and the last trail once it starts, 5 s after the device; the first trail and the lines keep the progress. Decoding the table in the kernel is a later option.
+  - Failures go out as text lines (`problem …`). No pipeline primer and no cache export: generation 3 has neither file. The exception helper relies on houji's kernel scanning a dying process's heap; ours doesn't, so it stays silent.
+- **The kernel side:** unchanged (kernel 104). One process's limits: 256 page-table pages per space (about 500 MB of GPU mappings), 64 submissions in flight, 4 client spaces. Recovery is on (at most 4 per boot, then the GPU is lost for the boot). The swap's wait (0070) gets its first real imports. Only backboardd gets a device; every other process still gets none.
+- **Overlay generation 3:** generation 2 plus an empty `NativeAdrenoMetal.publish` (0644, 0 bytes). The same plug-in and Turnip, so owner module 2 is unchanged. 8 entries, manifest 716 B (`ca6b3381…`), stage record `f6dd85ff…`, blob 13,291,265 B (`87101c6f…`). On the phone: `/private/preboot/.hios-gpu-3`. Record `build-records/gpu-overlay-3.json`.
+  - **Host test:** 0072's test with generation 3's real files: 591 checks passed. Its three generation-1 assumptions were adapted (the fields and path, 3 children at the root, and 9 as the truncating count); the extra-root-file case now uses another name; and a new check confirms the publish entry and its size 0. Staged, rechecked (`PASS (8 names listed)`) and mounted.
+- **Images** (kernel 104, owner module 2; ADTs `build-records/adt-gpu-overlay3.json`):
+  - **108a, staging:** `out/kebab-p104g3stage.img` (`4d0910ff…`, 88,788,992 B): 107a's with the generation-3 staging ADT `4cadf918…` and a fresh clock. Records `payload-p104g3stage.json`, `boot-tail-p104g3stage.json`.
+  - **108b, published:** `out/kebab-p104g3.img` (`6247a9bb…`): 107b's with the generation-3 ADT `23493100…`. Record `payload-p104g3.json`.
+- **Watched in 108b:** backboardd's pid (a crash loop shows as new pids), the markers and lines above, the core's fences, faults and recoveries, and GPUSURF's waits. The console only reads: `ACCEL?` and `OVERLAY?`. The camera's host doesn't answer, so the screen is the owner's to look at.
+- **The kill switch:** FASTBOOT from the console, then 107b's image `out/kebab-p104g2.img` (generation 2, not published, still on Preboot), or run 105's (switch 1).
+- **Next: runs 108a and 108b.**
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
