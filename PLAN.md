@@ -3470,6 +3470,22 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
 - **Run 122** (owner: "Yes, run 122"; run 121b's image again, `out/kebab-p113g5.img` reflashed to boot_b; `logs/p122.log`): the owner: **"This is also a normal run"**. Generation 5 mounted (8 names listed), the chain's 21 steps passed, backboardd (57) made its device. No fault, no recovery, no panic, no surface wait timed out.
   - **After the pulls** (146 s, 429 commits): `DD du0 ds0 xs0 cl0 po1 rd0 rm0 pb0 cm85 cd70`, `DS cgp0 cgs0 ut4 si0 sd0 tsd0 us0`, `DC` all 0: again nothing dropped, skipped or stood in. Longest pipeline 944 ms. GPU span 34.2 ms, host span 6.5 ms, commit to complete 63.0 ms (means).
   - **The tally by plug-in:** generation 3 (before hj-0003): 117 and 119 black. Generation 4 (hj-0003): 118b normal, 120 black. Generation 5 (hj-0004): 121b and 122 normal. hj-0003 and hj-0004 change only what the plug-in counts and reports, so this is most likely chance (two normals in a row at about even odds is 1 in 4), but not ruled out.
+- **Run 123** (owner: "Yes, run 123"; the same image reflashed; `logs/p123.log`): the owner: **"Black"**, the first black boot under hj-0004. Generation 5 mounted, the chain's 21 steps passed, backboardd (57) made its device; no fault, no recovery, no panic, no surface wait timed out.
+  - **After the pulls** (148 s, 195 commits): `DD du0 ds0 xs0 cl0 po1 rd0 rm0 pb0 cm74 cd61`, `DS cgp0 cgs0 ut4 si0 sd0 tsd0 us0`, `DC` all 0. **The black is drawn with no draw dropped, none drawn with a general form, none skipped, no stand-in and no copy skipped.** The lead from runs 119 and 120 is ruled out.
+  - **What does set the black boots apart: they are slower.** Every boot since 0082, after the pulls:
+
+    | run | sheet | pipelines made (`V vkpipe`): total; longest | pipeline states (`T pipeline`): total | GPU span, mean | commit to complete, mean |
+    |---|---|---|---|---|---|
+    | 117 | black | 2,840 ms; 645 ms | 4,990 ms | 49.5 ms | 90.3 ms |
+    | 119 | black | 4,268 ms; 1,257 ms | 7,090 ms | 47.8 ms | 89.5 ms |
+    | 120 | black | 6,416 ms; 1,518 ms | 9,476 ms | 59.8 ms | 113.0 ms |
+    | 123 | black | 7,626 ms; 2,333 ms | 10,195 ms | 57.1 ms | 104.8 ms |
+    | 118b | normal | 1,910 ms; 1,297 ms | 4,195 ms | 46.5 ms | 85.9 ms |
+    | 121b | normal | 1,467 ms; 141 ms (pulls 17 h after the boot) | 3,275 ms | 33.0 ms | 58.8 ms |
+    | 122 | normal | 1,030 ms; 133 ms | 3,723 ms | 34.2 ms | 63.0 ms |
+
+    The pipeline totals split cleanly (normal at most 1.9 s and 4.2 s, black at least 2.8 s and 5.0 s); the GPU span and commit-to-complete split too, but 118b sits close to the black ones. The pipelines' count is alike (74–86), and so are the shader cache's hits and misses (`V cache`), the CPU clocks (`CPUFREQ` 30 s lines, run 122 against 123) and the shared Core Animation memory (kind 1: 118b has 120's and 123's 16 imports and 58,048 KiB).
+  - **Cause or effect is open.** A slow first pull may make something time out and leave the sheet's image black; or a black boot may take another render path that makes heavier pipelines and longer GPU work. The counts cannot tell which. Runs 122 (normal) and 123 (black) are back-to-back boots of the same image with pulls at the same time after the boot, so their unified logs, compared format string by format string over the pulls, are the next thing to read.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
