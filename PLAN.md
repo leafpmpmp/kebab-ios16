@@ -4030,10 +4030,39 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **The APFS bridge holds its one lock for each request** (`KebabBlockStorageDevice::doAsyncReadWrite()`), and while held: XTS 95.7 s of the 114 s held (84 %), UFS 16.9 s (15 %), copies the rest. Every other APFS request waits: 714 s of waits, single reads up to 4.5 s. The system cryptex's worker queues behind it (647 s queued, a request up to 1 s).
   - **XTS runs at about 9 MiB/s** (562 MiB in 61.6 s, then 295 MiB in 34 s). `kebab_xts128_crypt()` calls `aes_encrypt()`/`aes_decrypt()` once per 16-byte block, and each call is a one-block CBC through BearSSL's constant-time `aes_ct` (`libkern/crypto/corecrypto_aes.c`, `kebab_aes_ct*.c`): about 1.7 µs a block. The A77/A55 cores have the ARMv8 AES instructions, which run AES at about a byte a cycle.
   - **Most of the contention is at boot:** 684 s of the 714 s of waits came in the first 200 s, when the shared cache, the apps and the shader cache are read.
-- **Next, to be asked: 0090, XTS on the CPU's AES instructions** (kernel only, one normal boot).
-  - `kebab_xts128_crypt()` does each 4 KiB unit with `AESE`/`AESMC` (`AESD`/`AESIMC` to decrypt), several blocks at a time, the key schedule once per call, when `ID_AA64ISAR0_EL1` reports AES. Otherwise, or if the boot's check fails, it keeps today's code.
-  - **Safety:** it encrypts what APFS writes, so a wrong block corrupts files. A boot check runs both versions over the XTS test vectors and random units, encrypt and decrypt, and falls back on any difference. The host test runs an AES-instruction stand-in against the software version over many keys, units and sizes. How the kernel may use the SIMD registers on this xnu is checked first.
-  - **Expected:** XTS from about 96 s a run to about 1 s, so the bridge's lock is held about 15–20 s instead of 114 s. The lock itself, the double copy and the UFS driver come after, if the next `UFS?` still shows waits.
+- **0090 built (kernel 122): XTS on the CPU's AES instructions.** `local-changes/0090-kebab-xts-ce.patch`, from `tools/patch-kebab-xts-ce.py`.
+  - **`osfmk/arm64/kebab_xts_ce.s`** (copied from `tools/kebab_xts_ce.s`) runs AES-128 on `AESE`/`AESMC`, or `AESD`/`AESIMC` to decrypt.
+    - The 11 round keys stay in v16–v26 for a whole 4 KiB unit. The tweak is doubled in general registers.
+    - The functions are leaf functions: no stack, and only caller-saved registers (v0, v1, v16–v26, x0–x10). They zero the keys and the tweak in the registers before returning.
+    - xnu saves every q register on each exception taken in the kernel (`SPILL_REGISTERS`), so an interrupt in the middle is safe.
+    - Blocks run one at a time. Interleaving could add 2–3× more, but it isn't needed while the gain over software is this large.
+  - **`bsd/kern/kebab_xts_ce.h`** (copied from `tools/kebab_xts_ce.h`) holds:
+    - the FIPS-197 key expansion, with SubWord done by `AESE`, so no table is indexed by a key byte;
+    - the decryption keys, made with `AESIMC`;
+    - XTS over whole units, done exactly as the software loop does it;
+    - `kxc_check()`.
+  - **`kebab_xts128_crypt()` now chooses the path.**
+    - The old code stays as `kebab_xts128_soft()`, with the same argument checks. They are now in `kfk_xts_args()`, which agreed with the old condition on 20 million argument sets.
+    - The choice is made once, on the first call that may block (`kfk_context()`).
+    - It stays in software if boot-arg `kebab_xts_ce=0` is set or `ID_AA64ISAR0_EL1` shows no AES.
+    - Otherwise it uses the instructions only if they match the software path in 24 cases and give the kernel's own XTS known answer (SHA-256 `e4419c20…`). The cases cover encrypt and decrypt, separate buffers and in place, unit numbers 0, 2^32−1, 2^63 and the last two possible, and one or two units.
+    - Calls made while the check runs use software.
+    - One line reports the choice: `KEBAB XTS: AES instructions (…; check N us)` or `KEBAB XTS: software (reason)`.
+  - **Host test `tools/host-tests/xts-ce/`** runs on the Mac, which has the AES instructions itself:
+    - FIPS-197 A.1 and C.1;
+    - SubWord and InvMixColumns on their own;
+    - 2,000 random keys, compared with CommonCrypto's AES both ways;
+    - the kernel's known answer;
+    - 3,000 random cases (1–4 units, unit numbers at the edges), compared with the software loop over CommonCrypto's AES, both ways and in place;
+    - 200 vectors from OpenSSL's XTS (`vectors.py`, through Python's cryptography);
+    - `kxc_check()` against software paths that refuse, swap the key halves or flip one bit. It names the failing case.
+    - Results: 22,421 checks under ASan/UBSan, and 16 of 16 mutants caught. The assembly builds with the kernel's own flags and for iOS arm64/arm64e. On the Mac it runs at about 10 GiB/s with sanitizers on. On the phone's cores, expect hundreds of MiB/s or more, against 9 MiB/s now.
+  - **Build:** kernel 122: kernel.macho `d78159ce…`, prelink `7a330520…`, unmuted `7154de64…`. The assembly assembles without warnings. The 7 warnings on added C lines all come from inside xnu's `kalloc_data`/`kfree_data` macros, the same ones the selftest's existing calls give. Image `out/kebab-p122g8l6.img` (`f3ee04c8…`, 74,199,040 B) has the same ADT, trust cache and kernel args as p121 (`build-records/payload-p122g8l6.json`). Kill switch: `out/kebab-p121g8l6.img`.
+- **Next, to be asked: run 139**, one normal boot of `out/kebab-p122g8l6.img`. This is a GPU step, because booting runs the plug-in.
+  - `KEBAB XTS:` should say AES instructions, with the check taking a few tens of ms. If it says software, the boot runs as 138 did.
+  - Read `UFS?` and `ACCEL?` at about 170–200 s and at the end. Compare with run 138: XTS time (95.7 s, 857 MiB), bridge lock waits (714 s), the SystemOS file queue (647 s), and the T pipeline (64 in 2,568 ms).
+  - **Stop on:** an APFS or file error, a panic, or a process that crashes reading files. Then boot `out/kebab-p121g8l6.img`, or add boot-arg `kebab_xts_ce=0`.
+  - **Expected:** the bridge lock held about 15–20 s instead of 114 s, and far shorter waits at boot. After that come the lock itself, the double copy and the UFS driver, if `UFS?` still shows waits.
   - Also still open: hj-0008 (the shader cache's scan later; 5.2 s in 138) and the mediaserverd abort.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
