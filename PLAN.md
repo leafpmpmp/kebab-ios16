@@ -3486,6 +3486,21 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
 
     The pipeline totals split cleanly (normal at most 1.9 s and 4.2 s, black at least 2.8 s and 5.0 s); the GPU span and commit-to-complete split too, but 118b sits close to the black ones. The pipelines' count is alike (74–86), and so are the shader cache's hits and misses (`V cache`), the CPU clocks (`CPUFREQ` 30 s lines, run 122 against 123) and the shared Core Animation memory (kind 1: 118b has 120's and 123's 16 imports and 58,048 KiB).
   - **Cause or effect is open.** A slow first pull may make something time out and leave the sheet's image black; or a black boot may take another render path that makes heavier pipelines and longer GPU work. The counts cannot tell which. Runs 122 (normal) and 123 (black) are back-to-back boots of the same image with pulls at the same time after the boot, so their unified logs, compared format string by format string over the pulls, are the next thing to read.
+- **The unified logs of runs 122 (normal) and 123 (black)** (owner: "Yes, pull the logs"; pulled in run 123 over the console: Persist `011e`–`011f` and Special `012f`–`0130` for 122, Persist `0120`–`0121` and Special `0131`–`0132` for 123, timesync and `version.plist`, 36 MB as sent; the shared cache's strings and backboardd's format-string files reused from run 117's archive. `logs/p122archive`, `logs/p123archive`, on the Mac `~/kebab/logs/p122.logarchive` and `p123.logarchive`, all gitignored). 850,418 and 1,117,223 events. Compared with run 117's (black) as well. Only format strings, process and subsystem names, counts and gesture positions were read.
+  - **The pulls:** backboardd's touch lines put them at 53–78 s after the log's first event in 122 and 82–106 s in 123, three bursts in each. The gestures were the same: every pull-down began at the top edge (y 24–39 pt) and every dismissal at the bottom edge (y 785–800 pt), at similar speeds.
+  - **What splits with the black: how SpringBoard takes the bottom-edge swipe back up.**
+
+    | | 117 (black) | 122 (normal) | 123 (black) |
+    |---|---|---|---|
+    | `Present gesture` (pull-down) | 15 | 15 | 12 |
+    | `Dismiss gesture` | 15 | 0 | 12 |
+    | `Dismiss Addendum gesture` | 0 | 15 | 0 |
+    | `_dismissGestureChangedWithGestureRecognizer gestureProgress` | 111 | 22 | 118 |
+    | icon animation completion groups | 22 | 1 | 20 |
+
+    On the black boots the sheet follows the finger back up (`Dismiss gesture`, a progress line each step, to 77–354 pt) and the home screen's icons animate in. On the normal boot the same swipe is the "addendum" recognizer's: it ends at 415–616 pt as a fling, with one icon animation in all. So identical swipes are taken by a different recognizer per boot. The heavier interactive path fits the black boots' longer pipelines and GPU spans; whether it also decides the pull-down's black is not known.
+  - **Not different:** the start of a pull-down (its first 60 SpringBoard, BackBoard and PaperBoard lines, in the same order; the rest not compared); the lock state (`Now all the way locked`/`unlocked` 6/6/5, each pull-down locks and each dismissal unlocks); the processes FrontBoard starts during the pulls (widgets and daemons, different each time).
+  - **Found on the way, not the black:** a CoreTelephony client (no modem here) retries its connection to its server in a loop after every boot: `Sending selectors to server`, `Updating selectors failed`, `Synchronous remote object proxy returned error`, all `NSCocoaErrorDomain` 4099. 10,600 times between 20 and 60 s in 122, 12,900 in 117, 42,100 between 20 and 100 s in 123 (up to about 800 a second). 117's pulls came after it ended as 122's did, so it does not decide the black; it is boot-time CPU and log load to remove later.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
