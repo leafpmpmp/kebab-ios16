@@ -3969,10 +3969,32 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **136a, staging:** `out/kebab-p120g8stage.img` (`68735851…`, 88,801,280 B), run 134a's arguments with a fresh clock. Records `payload-p120g8stage.json`, `boot-tail-p120g8stage.json`.
     - **136b and 137, normal:** `out/kebab-p120g8l6.img` (`c7fee626…`, 74,199,040 B), 134b's image with the generation-8 ADT and owner module 7. Record `payload-p120g8l6.json`.
     - The kill switch: `out/kebab-p120g7l6.img` (generation 7 stays on Preboot).
-- **Next, to be asked: runs 136a, 136b and 137** (GPU steps: the plug-in runs in backboardd). 136a stages generation 8 and panics deliberately; 136b boots it and 137 boots it again, the owner on the same screens each time.
-  - **What decides the fix** (137, the warm boot):
-    - `T pipeline` against `VT`'s `drv` and `rd`. A state's creation hands its predicted pipeline to the pool, so what `T pipeline` holds beyond the cache reads is the runtime's own work, mostly relinking each state's functions.
-    - `V vkpipe` against `VP`: shader parts from their records (`L`) against the link (`K`), parts without shaders (`I`), waits (`O`, `T`) and the rest. `drv` says how much of it the driver held.
+- **Run 136a** (owner: "Yes, run 136"; `out/kebab-p120g8stage.img`, `logs/p136a.log`): generation 8 checked against its manifest, `WRITTEN (0)` under `/private/preboot/.hios-gpu-8` (6 files, 42,239,123 bytes), `PASS (8 names listed)`, then the deliberate panic.
+- **Runs 136b and 137** (`out/kebab-p120g8l6.img` booted twice, no flash between; `logs/p136b.log`, `logs/p137.log`): `gpu_level=6; gpu_khz=587000`, generation 8 mounted. No GPU fault in either; the owner on the same screens each time.
+  - **Turnip's mtime is `0x2b` again** (`VD tm0000002b`), so the driver records kept their names: every record loaded read back unchanged (`ld` = `un`) in both boots. One making in 136b had no record and saved one (`M1`, `sv1`); none in 137.
+  - **The readings** (first at about 170 s of backboardd, last at the owner's end):
+
+    | Run | States: `T pipeline` | Makings: `V vkpipe` | `VT` driver (`drv`) | `VT` cache reads (`rd`) | `VT` cache thread (`off`) | `VP` parts from records (`L`) | `VP` link (`K`) | Slowest making (`VS`) |
+    |---|---|---|---|---|---|---|---|---|
+    | 136b first | 64 in 3,035 ms (max 1,351) | 67 in 2,069 ms | 12 ms | 2,828 ms | 9,097 ms | 82 in 2,044 ms (max 1,327) | 67 in 4 ms | 1,327 ms, `fs+1327` |
+    | 136b end (497 s) | 232 in 4,689 ms | 187 in 2,432 ms | 48 ms | 3,826 ms | 9,110 ms | 185 in 2,342 ms | 187 in 16 ms | the same |
+    | 137 first | 65 in 2,776 ms (max 411) | 68 in 1,284 ms | 11 ms | 2,507 ms | 6,977 ms | 83 in 1,259 ms (max 382) | 68 in 5 ms | 385 ms, `pr+382 fs+3` |
+    | 137 end (505 s) | 203 in 4,210 ms | 167 in 1,518 ms | 26 ms | 3,550 ms | 6,977 ms | 170 in 1,451 ms | 167 in 13 ms | the same |
+
+    No making had no record (`M` 0 or 1), none was a whole pipeline (`W0`), and no part waited on another caller (`O` n/0 ms); turns 0 ms. Compute pipelines' driver time (`cdrv`) 5–9 ms.
+  - **mediaserverd aborted once in each boot** (signal 6, the same stack as in 134b and 135): four boots of generations 7 and 8 in a row now. Not a client of the plug-in. Still not followed.
+- **What hj-0007 showed: the pipeline time is the disk, not the GPU.**
+  - **The driver is not the cost.** Its whole time inside `vkCreateGraphicsPipelines` (`device/compiles.rs` times each call, library parts and links included) is 11–48 ms per boot. The links are 4–16 ms of it.
+  - **The shader cache's file reads are.** 2.5–2.8 s of reads on the asking threads by 170 s, 3.6–3.8 s by the end. A shader part made from its record (`L`) is the record's read, the driver cache made from it and the part's driver call; with the driver's share this small, it is mostly the read. About 9–11 ms each by 170 s beside one slow part (1,327 ms in 136b, 382 ms in 137), about 2–3 ms each after.
+  - **The scan:** at device creation the cache thread surveys the whole directory, every build's entries, to keep it under its cap (`Store::sweep`): 7.0–9.1 s of I/O at the same time as the boot's reads.
+  - **The state creations** (`T pipeline`, 2.8–3.0 s by 170 s) read too: each stage's `holds_function` stat, each function's entry, the reflection and the variant record. What `rd` does not hold of them is the runtime's CPU work, relinking included. The slowest state in each boot (1,351 ms, 411 ms) is about the slowest making (1,327 ms, 385 ms), so a creation likely waits for its predicted pipeline at times.
+  - **Why reads are this slow: the kernel's UFS driver** (`bsd/dev/kebab_ufs.c`, from the boot bring-up). It issues "polled SCSI commands, one at a time": slot 0 only, under one global mutex (`kebab_ufs_lock`), with the calling thread busy-polling the doorbell (`delay(1)`) until the command completes. `kebab_ufs_strategy` runs each buffer's I/O inline on the thread that issued it, through a 1 MiB bounce buffer, with cache maintenance around each command.
+    - So every read and write of every process waits in one line, the thread with the lock spins a CPU core until its command completes, and nothing overlaps. The scan, the record reads, the access-time updates (a cache hit `touch`es its entry) and the rest of iOS's boot I/O queue behind each other.
+    - It likely slows more than pipelines (app launches, anything that reads files). Nothing measures it yet.
+- **Next, to be asked:**
+  1. **0089, UFS counters** (kernel only, read-only diagnostic; no overlay change, so one normal boot): count commands and bytes by direction, time each command and the wait for the lock, keep the longest of each, and a new read-only console command `UFS?` to print them. This shows how much of the phone's time goes to storage, and how long one command takes.
+  2. **hj-0008, the cache's scan later** (runtime): start the directory scan only once the device has been quiet for a while, not at its creation, so it stops competing with a boot's reads. Small, but a runtime rebuild and a new overlay generation.
+  3. **The UFS driver itself** (kernel, after 0089's numbers): several commands in flight and completion without a busy wait. The largest gain of the three if storage is the limit, and the riskiest: every write to the user data partition goes through it.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
