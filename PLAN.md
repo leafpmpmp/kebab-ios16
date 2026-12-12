@@ -3881,7 +3881,32 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
 - **Run 132** (owner: "Yes, compare at 305"; run 130b's image `out/kebab-p118g6.img` on boot_b again, kernel 118, 305 MHz; `logs/p132.log`): generation 6 mounted, the chain's 21 steps passed, backboardd drew (65 command buffers by 285 s, no fault).
   - **The owner: "Purple there too":** the app switcher's card pushed left and Safari's tab background are purple at 305 MHz as well. So the tint is a rendering fault of the stack (houji's "purple shadows"), not 0088's clock, and 587 MHz stays.
   - **The purple tint joins the wallpapers** as rendering faults to look at after the speed. Both places are layers iOS dims or blurs; which Core Animation filter or blend comes out purple is the first question.
-- **Next, to be asked:** run 131's image (`out/kebab-p120g6l6.img`, 587 MHz) back on boot_b as the image to use, then the shader cache (why its misses are not written back).
+- **Run 133** (owner: "Yes, 587 and cache"; run 131's image `out/kebab-p120g6l6.img` back on boot_b as the image to use; `logs/p133.log`): `gpu_level=6; gpu_khz=587000`, generation 6 mounted, the chain's 21 steps passed.
+- **The shader cache, read** (metal2vulkan-runtime's `shader_cache/`, the plug-in's `V` rows; no GPU command):
+  - **The misses are not meant to be written.** Each render state is first looked up as a whole pipeline (`Sources::render`), which misses: that whole artifact is stored only where relinking it would translate (`linked_render`). Its stages' translated functions are then found by key (`found_function`, the hits) and linked again, so nothing new is stored and `wr` (translations handed over) stays 0. Run 132: 101 pipelines, 101 misses.
+    - So the translation is already spared on a warm boot. What a boot still pays is the linking and the driver's compile (`V vkpipe`).
+  - **The driver's part should be spared too, and mostly is not.** The runtime keeps the driver's `VkPipelineCache` data as records, one per family of makings (`driver.rs`): written when a making added to the data, loaded at the family's first making. Turnip lists `VK_EXT_pipeline_creation_feedback`, so the runtime also counts the pipelines the driver says it found.
+  - **Each boot's first reading** (mostly the lock and home screens):
+
+    | Run | Pipelines | `T pipeline` total, slowest | `V vkpipe` total, slowest |
+    |---|---|---|---|
+    | 127 | 82 | 4,808 ms, 1,290 | 3,172 ms, 1,093 |
+    | 128 | 58 | 3,299 ms, 1,267 | 1,795 ms, 1,206 |
+    | 129 | 14 (66 by the crash) | 293 ms, 72 (375 ms, 36) | 69 ms, 14 (79 ms, 2) |
+    | 130b | 52 | 2,225 ms, 904 | 1,210 ms, 669 |
+    | 131 | 158 | 3,865 ms, 898 | 1,157 ms, 103 |
+    | 132 | 73 | 2,062 ms, 303 | 873 ms, 285 |
+
+    Only run 129 was warm: about 1 ms a making in the driver and 6 ms a pipeline. Every other boot compiles in the driver again, even screens the previous boot made (132 after 131). The stalls the owner feels (300 ms to 1.3 s for one pipeline) are these compiles.
+  - **Ruled out:**
+    - Lost writes at reboot: every `FASTBOOT` ran `VFS_SYNC + SYNCHRONIZE CACHE ok` (runs 128–132). The cache thread writes each entry as it is queued, not at the device's drop.
+    - hj-0005's `release_in_section`: it enters the exit guard as an ordinary section and marks nothing as exiting, which would stop the driver records' saves.
+    - The one-time `driver-pipeline-cache-kept` notice (run 118b): it says Turnip keeps its own cache beside the records (no `VK_KHR_pipeline_binary`), a performance note, not a failure.
+  - **Not known:** whether the records are saved, refused (`driver_data_truncated`, `driver_data_mismatched`), loaded (`driver_loads`), or loaded and not used (`driver_pipeline_misses`). The runtime counts all of it (`ShaderCacheStatistics`), but the plug-in's row shows only `hit`, `miss` and `wr`. A record's name includes Turnip's `pipelineCacheUUID`, so a UUID that changes between boots would also explain it.
+- **Next, to be asked: hj-0006, a diagnostic build of the plug-in** (no GPU command of its own; a new overlay generation, so a staging run and a normal run):
+  - Row 17's fixed text ("HOST transfer counts unavailable …") becomes the driver's records: loads, pipelines found and not found, saves, truncated, mismatched, unchanged, found, and the first 4 bytes of Turnip's `pipelineCacheUUID`.
+  - Row 33 gets the split by kind (function, compute, render hits and misses), writes queued and on the thread, write failures, rejected and unreadable entries, and evictions, within its 90 characters.
+  - Two boots in a row then show whether boot 2 loads what boot 1 saved, and if not, which step drops it.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
