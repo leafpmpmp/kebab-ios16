@@ -3545,7 +3545,14 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Kernel 114** (`rebuild.sh 114`; `ATH11K_SYMBOLS=805`; 943 warnings, the same as kernel 113's). Unmuted prelink `5744eb7f…`.
 - **Run 124's image:** `out/kebab-p114g5.img` (`a2aa8c9b…`, 74,199,040 B): 121b's with kernel 114. The ADT (`474650ec…`, generation 5), the owner module 4 trust cache (`c0b08871…`), the kernel arguments and the firmware (fw10) are 121b's. Record `payload-p114g5.json`.
   - **The recipe, checked first:** 121b's boot image rebuilt from its own payload is `83f66f9a…` again, byte for byte. Its payload rebuilt from the same inputs differs only in 7 bytes of FAT directory timestamps; the files are the same.
-- **Next: run 124**, to be asked: flash `boot_b`, boot, wait for the GPU chain, the owner pulls the sheet and says black or normal, then `ACCEL?`. Black has come on 4 of the last 7 boots, so it may take a few boots to have one of each.
+- **Run 124** (owner: "Yes, run 124"; `out/kebab-p114g5.img`; `logs/p124.log`): **black** (owner). Generation 5 mounted, the chain's 21 steps passed, no fault, no recovery, no panic.
+  - **Like the other black boots:** `T pipeline` 83, 9,172 ms in all, 2,249 ms at most; `V vkpipe` 5,302 ms; GPU span 42.9 ms on average; nothing dropped (DD/DS/DC 0 but `po1`).
+  - **The check:** every page readable (`unseen=0`), the lock had at once.
+    - **At 2 minutes, before the pulls:** 5 pinned imports, all small (8 to 48 pages), nearly all their pages with content.
+    - **After the pulls:** kind 1 (Core Animation's shared memory, file 0, share 5) had 19 pinned imports, 14,548 pages, **14,409 zero when pinned and 14,409 zero when freed**: not one page gained content in their lives. 10 are entirely blank from pin to free: two sets of five, 1,760, 5,040, 6,032, 6,880 and 9,072 KiB, each living 12.5–16.2 s. The small ones (8–32 pages) had content and kept it.
+    - So on a black boot the cover sheet's big buffers, the pages the GPU reads, stay all zeros for their whole lives (run 116's copies, 99 % zero and 10 of 23 blank, showed the same at the import alone).
+  - **Open:** whether a normal boot's buffers of these sizes hold the picture. If they do, the drawing reaches our pages only on normal boots; if they are blank there too, these buffers are not what goes black.
+- **Next: run 125**, to be asked: the same image, booted again until a normal boot, then the same pulls and `ACCEL?`.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
