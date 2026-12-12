@@ -1,0 +1,262 @@
+diff -ru a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-12 17:10:18
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-12 17:52:53
+@@ -2051,16 +2051,31 @@
+   (unsigned long long)gCompleted.load(),(unsigned long long)gPipelines.load(),(unsigned long long)gProblems.load(),(unsigned long long)gPasses.load(),
+   (unsigned long long)gDraws.load(),(unsigned long long)gFullScreenPasses.load(),(unsigned long long)(gBiggestPass.load()>>10),
+   (unsigned long long)gDispatches.load(),(unsigned long long)gBlits.load());
+- row("PR state=%u libraries=%u/%u pipelines=%u recent-commits=%u",
+-  __atomic_load_n(&native_prime_compiling,__ATOMIC_RELAXED),__atomic_load_n(&native_prime_libraries_done,__ATOMIC_RELAXED),
+-  __atomic_load_n(&native_prime_libraries_total,__ATOMIC_RELAXED),__atomic_load_n(&native_prime_made,__ATOMIC_RELAXED),
+-  __atomic_load_n(&native_prime_rate,__ATOMIC_RELAXED));
+- row("PR functions-resumed=%u",__atomic_load_n(&native_prime_functions_resumed,__ATOMIC_RELAXED));
++ // kebab hj-0007 (rows 1, 2 and 4 were the primer's PR rows and ASYNC, 0 on every boot without a prime list): where pipeline time
++ // goes. VT: the driver's time in vkCreateGraphicsPipelines (drv) and vkCreateComputePipelines (cdrv), the shader cache
++ // directory's reads (rd) and writes (wr) on the asking threads and its cache thread's time (off), in ms; variant pipelines made
++ // (var), of them linked from libraries (lk), render states' predicted-key pipelines (pred), functions translated (tr).
++ {uint64_t t[9]={};
++  if(gDevice && nmb_device_pipeline_time(gDevice,t))
++   row("VT drv%llu cdrv%llu rd%llu wr%llu off%llu var%llu lk%llu pred%llu tr%llu",(unsigned long long)(t[0]/1000000),
++    (unsigned long long)(t[1]/1000000),(unsigned long long)(t[2]/1000000),(unsigned long long)(t[3]/1000000),
++    (unsigned long long)(t[4]/1000000),(unsigned long long)t[5],(unsigned long long)t[6],(unsigned long long)t[7],
++    (unsigned long long)t[8]);
++  else row("VT unavailable");}
++ // VP: the creation log's per-making parts by kind, count/total ms[/longest ms]: L a shader library part made from its record,
++ // M one made with no record, O another caller's part (waited for), I a library part without shaders, K the link, W a whole
++ // pipeline; T the turns waited and R the rest (content, record, infos, kept), total ms.
++ {uint64_t p[18]={};nmb_pipeline_making_parts(p);
++  row("VP L%llu/%llu/%llu M%llu/%llu/%llu O%llu/%llu I%llu/%llu K%llu/%llu/%llu W%llu/%llu/%llu T%llu R%llu",
++   (unsigned long long)p[0],ms(p[1]),ms(p[2]),(unsigned long long)p[3],ms(p[4]),ms(p[5]),(unsigned long long)p[6],ms(p[7]),
++   (unsigned long long)p[8],ms(p[9]),(unsigned long long)p[10],ms(p[11]),ms(p[12]),(unsigned long long)p[13],ms(p[14]),ms(p[15]),
++   ms(p[16]),ms(p[17]));}
+  row("T pipeline n=%llu total=%llums max=%llums",(unsigned long long)gTimePipeline.count.load(),ms(gTimePipeline.total.load()),ms(gTimePipeline.slowest.load()));
+- row("ASYNC function=%llu render=%llu compute=%llu compiled=%llu callbacks=%llu wait=%llums max=%llums",
+-     (unsigned long long)gAsyncRequested[0].load(),(unsigned long long)gAsyncRequested[1].load(),
+-     (unsigned long long)gAsyncRequested[2].load(),(unsigned long long)gAsyncCompiled.load(),
+-     (unsigned long long)gAsyncCallbacks.load(),ms(gAsyncQueueWaitUs.load()),ms(gAsyncQueueWaitMaxUs.load()));
++ // kebab hj-0007 (was ASYNC): VS, the slowest making in ms and its parts of 1 ms or more: pr pre-rasterization, fs fragment
++ // shader, vi vertex input, fo fragment output library, P a whole pipeline (+ from its record, - with none, ~ another caller's);
++ // k link, c content, rc record, t turn, i infos, kp kept.
++ {char split[96]={};const uint64_t slowest=nmb_pipeline_slowest_split(split,sizeof split);
++  row("VS %llums%s",ms(slowest),split);}
+  row("XR pf553 pipelines=%llu failed=%llu two-plane-surfaces=%llu",(unsigned long long)gXr553Pipelines.load(),(unsigned long long)gXr553Failures.load(),(unsigned long long)gXrPlanarSurfaces.load());
+  row("TEX properties unoptimized=%llu swizzled=%llu views=%llu",(unsigned long long)gTextureUnoptimizedRequests.load(),(unsigned long long)gTextureSwizzledRequests.load(),(unsigned long long)gTextureSwizzledViews.load());
+  uint64_t patternProbe[2]={};nmb_pattern_probe_stats(patternProbe);
+diff -ru a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-12 17:10:18
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-12 17:52:53
+@@ -55,6 +55,19 @@
+ // misses (in that order, hits first), writes queued for the cache thread and written on the calling thread, bytes written,
+ // lookups answered from the queue, and makings handed a loaded driver record that the driver found there.
+ bool nmb_device_cache_detail(const NmbDevice *, uint64_t out[11]);
++// kebab hj-0007: where pipeline time goes, from the device's work counts: the driver's time in vkCreateGraphicsPipelines and
++// vkCreateComputePipelines, the shader cache directory's reads and writes on the asking threads and its cache thread's time
++// (nanoseconds); variant VkPipelines made, of them linked from libraries, render states' predicted-key pipelines, functions
++// translated.
++bool nmb_device_pipeline_time(const NmbDevice *, uint64_t out[9]);
++// kebab hj-0007: the creation log's per-making split summed by kind, in microseconds: a shader library part made from its record
++// (count, total, longest), one made with no record (count, total, longest), another caller's part (count, total), a library part
++// without shaders (count, total), the link (count, total, longest), a whole pipeline (count, total, longest), the turns waited
++// (total), the rest (total).
++void nmb_pipeline_making_parts(uint64_t out[18]);
++// kebab hj-0007: the slowest making's microseconds; its parts of 1 ms or more, as short names with whole milliseconds, into out
++// (len bytes, NUL-terminated).
++uint64_t nmb_pipeline_slowest_split(char *out, size_t len);
+ size_t nmb_last_warning(char *out, size_t size);
+ // kebab hj-0003: warning kind `index` (first seen first): count and first message; 0 past the last kind. Kinds past the kept six.
+ size_t nmb_warning_kind(size_t index, uint64_t *count, char *out, size_t size);
+diff -ru a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-12 17:10:18
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-12 17:52:53
+@@ -177,6 +177,126 @@
+ // creation log (METAL2VULKAN_LOG_PIPELINES) reports ("... made in <ms> ms[ after waiting <ms> ms for its turn]"), and the other
+ // messages by severity with the last warning's text.
+ static PIPELINE_MAKINGS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5]; // n, us, max us, waited us, failed
++
++// kebab hj-0007 parts: begin
++// The creation log's `; parts: ` split of each making (metal2vulkan-runtime `pipeline/creation_log.rs`: each part as `<name> <ms>
++// ms`, joined by ", "; a library part's name says `made`, `made, record loaded`, `made, record missed` or `another caller's`),
++// summed by kind: where a warm boot's makings spend their time. Words, microseconds: a shader library part made from its record
++// (0 count, 1 total, 2 longest), one made with no record (3, 4, 5), another caller's part (6, 7), a part without shaders (8, 9),
++// the link (10, 11, 12), a whole pipeline (13, 14, 15), the turns waited (16), the rest (17).
++const MAKING_PART_WORDS: usize = 18;
++static MAKING_PARTS: [std::sync::atomic::AtomicU64; MAKING_PART_WORDS] =
++    [const { std::sync::atomic::AtomicU64::new(0) }; MAKING_PART_WORDS];
++// The slowest making's microseconds and its parts of 1 ms or more, as `part_kind` names them.
++static SLOWEST_SPLIT: std::sync::Mutex<(u64, String)> = std::sync::Mutex::new((0, String::new()));
++// Each kind's first word in MAKING_PARTS, and whether it keeps a count and a longest.
++const PART_SLOTS: [(usize, bool, bool); 8] = [
++    (0, true, true),
++    (3, true, true),
++    (6, true, false),
++    (8, true, false),
++    (10, true, true),
++    (13, true, true),
++    (16, false, false),
++    (17, false, false),
++];
++
++/// The parts of a creation log line's split, each with its microseconds; none where the line has no split.
++fn making_parts(text: &str) -> Vec<(&str, u64)> {
++    const MARK: &str = "; parts: ";
++    let Some(at) = text.find(MARK) else {
++        return Vec::new();
++    };
++    let mut rest = &text[at + MARK.len()..];
++    let mut parts = Vec::new();
++    while let Some(end) = rest.find(" ms") {
++        let Some((name, value)) = rest[..end].rsplit_once(' ') else {
++            break;
++        };
++        let Ok(ms) = value.parse::<f64>() else {
++            break;
++        };
++        parts.push((name, (ms * 1000.0) as u64));
++        rest = &rest[end + 3..];
++        let Some(next) = rest.strip_prefix(", ") else {
++            break;
++        };
++        rest = next;
++    }
++    parts
++}
++
++/// A part's short name and its kind's slot in PART_SLOTS. `pr` pre-rasterization, `fs` fragment shader, `vi` vertex input, `fo`
++/// fragment output, `P` a whole pipeline; `+` made from its record, `-` made with none, `~` another caller's; `k` the link, `c`
++/// content, `rc` record, `t` turn, `i` infos, `kp` kept, `?` any other.
++fn part_kind(name: &str) -> (String, usize) {
++    let (base, how) = match name.find(" (") {
++        Some(at) => (&name[..at], &name[at..]),
++        None => (name, ""),
++    };
++    let short = match base {
++        "pre-rasterization library" => "pr",
++        "fragment shader library" => "fs",
++        "vertex input library" => "vi",
++        "fragment output library" => "fo",
++        "pipeline" => "P",
++        "link" => "k",
++        "content" => "c",
++        "record" => "rc",
++        "turn" => "t",
++        "infos" => "i",
++        "kept" => "kp",
++        _ => "?",
++    };
++    let mark = if how.contains("another caller") {
++        "~"
++    } else if how.contains("record loaded") {
++        "+"
++    } else if how.contains("record missed") {
++        "-"
++    } else {
++        ""
++    };
++    let slot = match (short, mark) {
++        (_, "~") => 2,
++        ("pr" | "fs", "+") => 0,
++        ("pr" | "fs", "-") => 1,
++        ("pr" | "fs" | "vi" | "fo", _) => 3,
++        ("k", _) => 4,
++        ("P", _) => 5,
++        ("t", _) => 6,
++        _ => 7,
++    };
++    (format!("{short}{mark}"), slot)
++}
++
++/// Sum a making's split into MAKING_PARTS, and keep it as SLOWEST_SPLIT where the making, `us` long, is the slowest yet.
++fn note_making_parts(text: &str, us: u64) {
++    use std::sync::atomic::Ordering::Relaxed;
++    let mut split = String::new();
++    for (name, took) in making_parts(text) {
++        let (short, slot) = part_kind(name);
++        let (at, counted, longest) = PART_SLOTS[slot];
++        if counted {
++            MAKING_PARTS[at].fetch_add(1, Relaxed);
++            MAKING_PARTS[at + 1].fetch_add(took, Relaxed);
++            if longest {
++                MAKING_PARTS[at + 2].fetch_max(took, Relaxed);
++            }
++        } else {
++            MAKING_PARTS[at].fetch_add(took, Relaxed);
++        }
++        if took >= 1000 {
++            split.push_str(&format!(" {short}{}", (took + 500) / 1000));
++        }
++    }
++    if let Ok(mut slowest) = SLOWEST_SPLIT.lock() {
++        if us > slowest.0 {
++            *slowest = (us, split);
++        }
++    }
++}
++// kebab hj-0007 parts: end
+ static OTHER_MESSAGES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];      // info, warning or worse
+ static LAST_WARNING: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+ 
+@@ -256,6 +376,7 @@
+         if made.is_none() {
+             PIPELINE_MAKINGS[4].fetch_add(1, Relaxed);
+         }
++        note_making_parts(&message.text, us);
+         return;
+     }
+     if message.severity >= MessageSeverity::Warning {
+@@ -365,6 +486,56 @@
+         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), out, words.len()) };
+         Ok(true)
+     })
++}
++
++/// kebab hj-0007: where pipeline time went, from the device's work counts, into the caller's nine words in the header's order.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_device_pipeline_time(device: *const NmbDevice, out: *mut u64) -> bool {
++    guard(false, || {
++        if out.is_null() {
++            return Err("null pipeline time".into());
++        }
++        let w = get(device)?.0.work_counts();
++        let words = [
++            w.render_pipeline_create_nanos, w.compute_pipeline_create_nanos,
++            w.shader_cache_read_nanos, w.shader_cache_write_nanos, w.shader_cache_off_thread_nanos,
++            w.variant_pipelines_made, w.pipelines_linked, w.creation_render_pipelines_made, w.functions_translated,
++        ];
++        // SAFETY: the header's nine writable words.
++        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), out, words.len()) };
++        Ok(true)
++    })
++}
++
++/// kebab hj-0007: MAKING_PARTS into the caller's eighteen words.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_pipeline_making_parts(out: *mut u64) {
++    use std::sync::atomic::Ordering::Relaxed;
++    if out.is_null() {
++        return;
++    }
++    let words: [u64; MAKING_PART_WORDS] = std::array::from_fn(|i| MAKING_PARTS[i].load(Relaxed));
++    // SAFETY: the header's eighteen writable words.
++    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), out, words.len()) };
++}
++
++/// kebab hj-0007: the slowest making's microseconds, and its split (SLOWEST_SPLIT) into the caller's `len` bytes, NUL-terminated.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_pipeline_slowest_split(out: *mut c_char, len: usize) -> u64 {
++    if out.is_null() || len == 0 {
++        return 0;
++    }
++    let (us, split) = match SLOWEST_SPLIT.lock() {
++        Ok(slowest) => (slowest.0, slowest.1.clone()),
++        Err(_) => (0, String::new()),
++    };
++    let n = split.len().min(len - 1);
++    // SAFETY: the caller's `len` writable bytes; `n` < `len` leaves room for the NUL. The split is ASCII.
++    unsafe {
++        std::ptr::copy_nonoverlapping(split.as_ptr(), out.cast::<u8>(), n);
++        *out.add(n) = 0;
++    }
++    us
+ }
+ 
+ /// kebab hj-0003: warning kind `index`: its count into `*count` and its first message (code, then text) into `out` as a C string;

@@ -1,0 +1,17 @@
+{
+  "out": "out/kebab-p120g8stage.img",
+  "bytes": 88801280,
+  "sha256": "687358512f4e7692128db4e74145de3b4b2fa8eb385b7d19943db9fc44ddd49a",
+  "image": {
+    "file": "out/kebab-p120g8stage-base.img",
+    "bytes": 74199040,
+    "sha256": "a6e3ac447c436d46dbeacff6dec60478570ef7432e1c705f5d14ae240725549f"
+  },
+  "blob": {
+    "file": "work/gpu-overlay/gpu-overlay-8.zlib",
+    "bytes": 13301245,
+    "sha256": "05877ec58387865a0c1eae74273f80a5ba56289db18815d50e343659de81ea08",
+    "offset": 75497472
+  },
+  "partition_bytes": 100663296
+}
