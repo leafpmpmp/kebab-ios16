@@ -3859,6 +3859,24 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - `GPUSPEED` (a GPU command, asked separately) would confirm the clock.
   - **Then the shader cache:** why the misses are not written back, so a screen's first-use pipelines cost once rather than every boot.
   - **After those:** Turnip's wait before each submission (`tu_knl_darwin.cc`), so the host submits while the GPU runs; then the per-submission flushes (0065).
+- **Run 131** (owner: "Yes, run 131"; `out/kebab-p120g6l6.img` on boot_b; `logs/p131.log`; `ACCEL?` and `CPU?` every 3 minutes): **the GMU runs the GPU at 587 MHz.**
+  - `KEBAB GMUINIT: end; result=0; phase=4; cached=0; gpu_level=6; gpu_khz=587000`: the GMU accepted the 7-level table and the level-6 vote. Generation 6 mounted (8 names listed); the chain's 21 steps passed; backboardd (57) drew through the GPU.
+  - No GPU fault, recovery or loss, no RUNTIME EXIT, no panic (GPUSERVE: `recoveries=0,0 lost=0`).
+  - **The owner: "The speed is almost on par with the CPU render."**
+  - **The numbers at 380 s** (3,693 command buffers), against run 130b's whole run (3,905):
+
+    | | Run 130b, 305 MHz | Run 131, 587 MHz |
+    |---|---|---|
+    | GPU span per command buffer, mean / max | 29.0 / 242 ms | 21.6 / 119 ms |
+    | Commit to complete, mean | 89.7 ms | 45.6 ms |
+    | Host submit, mean | 6.8 ms | 5.6 ms |
+    | GPU time per draw | 493 µs | 412 µs (307 µs at 156 s) |
+
+    The workloads differ, so the factor is loose. The GPU's own time fell by 1.2–1.6 times, less than the clock's 1.92: part of it does not scale with the GPU's core clock (memory, at 1,353 MHz DDR, is the first suspect). Waiting behind earlier command buffers fell more: commit-to-complete halved.
+  - **Heat:** `CPU?` read 40–51 °C across TSENS0 with the CPUs busy at full speed, then 34–38 °C (run 130b idle: 30–33 °C). The guard did not act.
+  - **The owner, with a photo of the app switcher:** "I do see some purple tint when an app is pushed to the left on the app switcher. And the safari tabs background is also purple now." In the photo, the card to the left (an App Store purchase sheet) is tinted purple; the Files and Settings cards beside it look normal. (The vertical green and magenta lines are the panel's own fault, as before.)
+    - **Most likely not the clock:** houji's own desktop on this stack was rated with "a purple tint" and "purple shadows" before we used it (see the related-projects notes), and both places are dimmed or blurred layers, not ordinary content. A clock fault would more likely show as random corruption, faults or hangs, and there are none.
+    - **Not yet shown:** whether run 130b (305 MHz) tints the same places. The owner had not reported it there.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
