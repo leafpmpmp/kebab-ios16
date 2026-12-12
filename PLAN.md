@@ -3719,10 +3719,33 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - File names: the last component kept, UUIDs and long hex runs masked, unprintable bytes shown as `?`, cut at 39 characters, nothing written past the buffer.
   - **Kernel 118** (`rebuild.sh 118`; `ATH11K_SYMBOLS=805`, prelink and loader check passed): the Mac's patched files are byte for byte the host-tested ones. 1,907 warnings against 1,853, all from `kern_exit.c` being compiled again (its existing macros, and the existing `RUNTIME EXIT` line's `cs=0x%x` given a 64-bit value); none from the new code but C99-compatibility notes.
 - **Run 129's image:** `out/kebab-p118g5.img` (`26dae048…`, 74,199,040 B): run 128's with kernel 118 (prelink unmuted `58071940…`); ADT, trust cache, kernel arguments and firmware unchanged. Record `payload-p118g5.json`.
-- **Next, to be asked: run 129.** Flash `kebab-p118g5.img` and use the phone as in run 128: the same dynamic wallpaper, the cover sheet pulled down now and then. The console records the climb itself (`peak` lines); `ACCEL?` after boot and every few minutes adds the rest.
-  - A steady climb in one process's `live`, with one size dominating its `top`, is a leak: allocations or imports, and their size, point to the object.
-  - A crash again would come with `full` and `closed` lines, and the PCs named by file and offset.
-  - If `live` stays flat instead, the 4,096 objects were a burst, and the timing of the `peak` lines shows when.
+- **Run 129** (owner: "Yes, run 129"; `out/kebab-p118g5.img` flashed to `boot_b`; `logs/p129.log`; `ACCEL?` every 3 minutes from the console): **backboardd leaked GPU allocations until its table was full, then crashed: "freezes"** (owner). Generation 5 mounted, the chain's 21 steps passed, GPUSERVE up as in run 128.
+  - **The climb** (backboardd 57's second connection; its first, opened at device creation, closes empty after 3 calls in every boot). Live objects by the connection's age:
+
+    | age | live | allocations made / held | imports made / held |
+    |---|---|---|---|
+    | 8 s | 36 | 34 / 34 | 2 / 2 |
+    | 42 s | 512 | | |
+    | 65 s | 1,024 | | |
+    | 202 s | 1,132 (peak 1,177) | | |
+    | 284 s | 2,048 | | |
+    | 382 s | 2,728 (peak 2,925) | 2,766 / 2,726 | 2,665 / 2 |
+    | 570 s | 3,072 | 3,034 / 2,819 | 3,828 / 253 |
+    | 577 s | 4,096 | 4,052 / 3,835 | 3,847 / 261 |
+
+  - **It is allocations (BoAlloc) that are not freed:** 4,052 made, 217 freed. Imports come and go (3,847 made, 261 held). Every allocation held was GPU-mapped and CPU-mapped.
+  - **What was held at 4,096:** 1.41 GiB of allocations. By size: 2,637 of 16 KiB, 419 of 512 KiB, 347 of 256 KiB (15 exact sizes; by class 2,637 up to 16 KiB, 300 up to 64 KiB, 431 up to 256 KiB, 446 up to 1 MiB, 2, 2, 17 between 16 and 64 MiB).
+    - 16 KiB is Turnip's first block for a command stream (4,096 dwords), and its streams grow by doubling, so the 256 and 512 KiB ones fit grown streams. The likeliest leak is command buffers, or their streams, that are never freed or reset.
+  - **Not a steady leak but bursts:** between 382 and 570 s, the 16 KiB objects went from 1,790 to 1,771 while the 512 KiB ones rose. **From 570 to 577 s, about 1,000 allocations in 7 seconds** (866 of them 16 KiB), after several quick swipes mid-screen and a swipe up from the bottom edge.
+  - **The crash, at the first refusals for a full table** (`full=1`, then 2 at the close): `KEBAB RUNTIME EXIT: name=backboardd pid=57 signal=11 … exception=1 code=0x1 subcode=0x0`, **a read through a null pointer** (no FAULT lines: address 0). The new crash lines named every frame's file; looked up with `atos` in our builds (generation 5 carries `metal-kebab4`, the hj-0004 plug-in, SHA-256 `6bdda9bf…`; Turnip's frames in its unstripped build-directory copy, the same build by its build ID):
+    - 0–2, `libvulkan_freedreno.dylib` (Turnip): `tu_emit_subpass_begin<A6XX>+0x360` ← `tu_CmdBeginRenderPass2<A6XX>+0x53c` ← `vk_common_CmdBeginRenderPass+0x40`.
+    - 3–9, `NativeAdrenoMetal`: `metal2vulkan_runtime::render::pass_steps::PassSteps::begin` (pass_steps.rs:225) ← `RenderLowering::end_pass` (render.rs:5318, 5331, through `EncoderCore::command`) ← `RenderLowering::end_encoding` (render.rs:3900) ← `RenderCommandEncoder::end` (deferral.rs:851) / `end_encoding` (render.rs:10833) ← `nmb_encoder_end` ← `-[NBEncoder endEncoding]`.
+    - 10–11: the shared region (dispatch).
+    - Turnip, beginning a render pass for a deferred encoder's end, could not grow its command stream and wrote through a null stream pointer: it does not survive an allocation refused mid-recording.
+    - **Run 128 crashed on the same path:** its frames 6–9 sit at the same offsets in the plug-in (`+0x416700`, `+0x446794`, `+0x51808`, `+0x1ea14` from a base of `0x1045c0000`).
+  - Then RunningBoard killed SpringBoard (`backboardd respawn`) and backboardd came back as pid 759.
+  - **The gray after a wallpaper change** (owner, before the freeze: "changed to a color one, gray for the first few pulls then normal after that"): every scaler copy after the change had content (the new colour, `bgra=254,171,115`, in both the 282 × 609 and the 94 × 203 copies). SpringBoard made the new backdrop only after the first pulls, so those showed the old one. Its snapshot came late; no empty copy this time.
+- **Next, to be asked: find the leak in the plug-in stack** (no phone needed): how metal2vulkan (`metal2vulkan_runtime`, in `NativeAdrenoMetal`) makes, submits and frees Vulkan command buffers and pools, and what else allocates device memory per frame or per encoder. Look for one not freed or reset after its work completes (an MTLCommandBuffer's completion, a deferred render encoder). Then a plug-in patch that frees them (hj-0005), with the census to show `live` staying flat. Turnip's failure on a refused allocation is a second, smaller fix: with the leak gone it should not be reached.
   - **Later, the root of the boot-time black:** a faster first frame from the wallpaper extension. On a real iPhone X it would have drawn long before SpringBoard looks; here its first instance needs more than 5 s and the second draws nothing until a render session. The levers are the ones already listed for the low FPS: the GPU clock (asked first) and the first-use pipeline time.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
