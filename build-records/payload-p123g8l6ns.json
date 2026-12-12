@@ -1,0 +1,22 @@
+{
+  "payload": "out/payload-p123g8l6ns.img",
+  "bytes": 67108864,
+  "sha256": "763ce2be58cd1ab1ededdbbf5c0a399fbb522c93c7b33055b09b45cfe10fe2bd",
+  "label": "KEBABESP",
+  "menu_timeout": 3,
+  "files": [
+    "::/EFI/",
+    "::/EFI/UniXNU/",
+    "::/EFI/UniXNU/Payloads/",
+    "::/EFI/UniXNU/unixnu.toml",
+    "::/EFI/UniXNU/Payloads/kernel.macho.trustcache",
+    "::/EFI/UniXNU/Payloads/kernel.macho.adt",
+    "::/EFI/UniXNU/Payloads/kernel.macho"
+  ],
+  "kernel_args": "debug=0x14e cpus=8 rd=ufsroot0 kebabusb=1 kebabusb_early=1 kebab_pmgr_nub=1 kebab_pon_write=1 ufsmedia=1 ufsmedia_root=2 kebab_cs=15 -cf kebab_qsee_utc=1796654765 kebab_apfs_tool=12 ufsrw=1 kebab_apfs_probe=17 kebab_data_root=2 kebab_file_keys_test=9 kebab_aks_fs=1 kebab_aks_fv=1 kebab_cpx_xts=1 kebab_owner_fast=1 kebab_owner_startup=1 kebab_owner_dsc=1 kebab_owner_os=1 kebab_dsc=1 kebab_dsc_map=1 kebab_cryptex_media=1 kebab_boot_firmware=2 kebab_qsee_probe=1 kebab_keymaster_version=1 kebab_wrapped_key_probe=1 kebab_qsee_time=1 kebab_touch=1 kebab_touch_boot=1 kebab_touch_power=1 kebab_vrm_write=1",
+  "kernel_args_bytes": 604,
+  "kernel_sha256": "92ae44b3d7a6fd757de07717e165cdf084caf67a199d4738c7377a0d3dfedf69",
+  "adt_sha256": "c8679ebcbb97c9ef71522cb5ba0f0a585c1fc8907ed3a199c2e0b7cb7b6d8571",
+  "trust_cache_sha256": "dd0e20250f840c88a6d5939ce64f77eda77321291d9a6acce9e08c266a18e594",
+  "hardware_tested": false
+}

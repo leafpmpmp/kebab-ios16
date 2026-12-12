@@ -4113,6 +4113,37 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - The console log has no time stamps, so we haven't measured how much sooner the boot reaches the lock screen.
   - **In use, storage barely waits any more.** The bridge lock waited 0.7 s in all over the whole session of use. The pipelines took a third of 138's time, and the slowest took 77 ms instead of 635 ms.
   - **The GPU's submission latency did not change and is now the largest cost in use.** A command buffer takes 86 ms on average from commit to completion, of which the GPU runs 22 ms and the host's submit 8 ms. The rest is waiting behind earlier command buffers. Turnip's Darwin backend also waits on the CPU before each submission (runs 113–120 and 130).
+- **The submission path, traced (2026-12-12, owner: "GPU submission path … can you take it on your own"; nothing on the phone).**
+  - **The runtime:** metal2vulkan submits each batch on its own (its grouping needs a driver fact that Turnip lacks). Its completion waiter waits on the queue's timeline in 100 ms slices.
+  - **Turnip:** timelines are emulated, so Mesa submits in the caller's thread (`DEFERRED`). Before each submission, `darwin_queue_submit` waits on the CPU for every fence it waits on, in 1 ms kernel slices.
+  - **The kernel did most of the waiting.** Run 139's GPUSERVE counts: between the boot reading and the reading in use, 2,075 submissions made 3,986,972 import flushes, about 1,900 a submission.
+    - Each submission cleans and invalidates every import of its space mapped writable or pinned (0065, 0082).
+    - Each wait that returns does it again for every import mapped writable (0065's `KUCWaitFlush`), though nothing may have retired since the last time.
+    - Both run under `kuc_lock`, so a long flush also holds back other submissions and waits.
+    - A frame waits several times: Turnip before its submission, the runtime's completion waiter, and polls.
+    - In use, backboardd's writable imports were IOSurfaces of about 6 MB each (274 over the session); the framebuffer swap's flush of one 11 MB surface takes about 0.8 ms (GPUSURF's `flush_us_avg=795`). One pass over all of them is tens of MB of cache maintenance.
+- **0091 built (kernel 123): the imports' cache flushes, timed and fewer.** `local-changes/0091-kebab-gpu-flush-skip.patch`, from `tools/patch-kebab-gpu-flush-skip.py`. Kernel only; no GPU command or register changes.
+  - **Each import remembers its last whole flush:** `kgf_retired` as read just before the flush began, and `kuc_next_fence` then. Both sides count, since both clean and invalidate to the point of coherency.
+  - **A wait's flush of an import is skipped when `kgf_retired` still reads that value** and fewer than 2^31 fences were issued since.
+    - Then no fence has retired since that flush began. Everything the GPU wrote that is now due was already complete then, so that flush brought it into the CPU's view.
+    - `kgf_retired` only moves forward (the fence interrupt stores a value between retired and submitted). The 2^31 bound stops a 32-bit wrap from matching.
+    - `KUCSeen()` still runs for a skipped import. Its meaning (0070: `seen` is set when a flush began after `written` had retired) holds, since the skipped import's flush began at the same `kgf_retired`.
+  - **The submission side is unchanged.** The kernel doesn't track CPU writes, so each submission still cleans.
+  - **Off switch:** `/chosen` `hios-gpu-flush-skip`, a 32-bit word read at each run's start; 0 turns the skip off. Absent, on.
+  - **Counted**, and printed by console `ACCEL?` in three lines (`KEBAB GPUSERVE: flush submit;`, `flush wait;`, `waits;`):
+    - each side's passes, imports flushed, bytes, time in the flushes and the longest pass, time to get `kuc_lock` and the longest;
+    - the submission's time holding the lock and waiting for the ring's room;
+    - the wait side's skipped imports;
+    - the fence waits' calls, polls, returns, time-outs, other errors and time blocked.
+  - **Host test `tools/host-tests/gpu-flush-skip/`:**
+    - It lifts the patched code out of the headers and runs it against a model that keeps each import's submissions and the retired count each real flush began with.
+    - After every wait it checks what must hold, as before 0091: each writable import's retired submissions had all retired before a flush of it began. It also checks 0070's `seen` and `kuc_dirty`.
+    - It runs a frame's pattern step by step, the 2^31 bound, unmapped imports and closing spaces, and 12 random runs of 20,000 steps, half across the 32-bit fence wrap and half with the skip off.
+    - With the skip on, it skipped about 5 of every 6 wait-side flushes. With it off, every wait flushed every writable import, as before.
+    - A skip that allowed one retirement is caught. The report's lines fit the kernel's 255 bytes with 16-digit counts.
+  - **Build:** kernel 123: kernel.macho `3ea2cded…`, prelink `18472632…`, unmuted `92ae44b3…`. No diagnostics on added lines (the GPU unit recompiled from its compile record; 16 diagnostics, all on old lines).
+    - `out/kebab-p123g8l6.img` (`7e0e0dcb…`, 74,199,040 B): same ADT, trust cache and kernel args as p122 (`build-records/payload-p123g8l6.json`).
+    - `out/kebab-p123g8l6ns.img` (`95123ef4…`): the same with the skip off, ADT `kernel.macho-gpu-overlay8-metal2-level6-noskip.adt` (`c8679ebc…`, `build-records/adt-gpu-flush-noskip.json`). It is also the kill switch with the same kernel; `out/kebab-p122g8l6.img` is the one without 0091.
 - **Next, to be asked (speed):**
   - **The GPU submission path:** why command buffers queue (86 ms against 22 ms of GPU time), and whether Turnip's CPU wait before each submission can overlap the GPU's work. Measure first; this is a GPU step.
   - hj-0008: move the shader cache's scan later (5.2 s in 138).
