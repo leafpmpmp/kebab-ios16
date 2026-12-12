@@ -3802,7 +3802,7 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **130a, staging:** `out/kebab-p118g6stage.img` (`69cbc99f…`, 88,797,184 B): run 121a's arguments with a fresh clock, on kernel 118. Records `payload-p118g6stage.json`, `boot-tail-p118g6stage.json`.
     - **130b, normal:** `out/kebab-p118g6.img` (`b46c4a66…`, 74,199,040 B): run 129's image with the generation-6 ADT and owner module 5; the same kernel and arguments. Record `payload-p118g6.json`.
     - The kill switch: run 129's image `out/kebab-p118g5.img` (generation 5 stays on Preboot).
-- **Next, to be asked: runs 130a and 130b.**
+- **Runs 130a and 130b** (owner: "Yes, run 130").
   - 130a stages generation 6 and panics deliberately; 130b boots it.
   - `ACCEL?` after the boot and every 3 minutes; it prints each connection's census (`conn N open` lines). The monitor watches the `peak`/`full`/`closed` lines, crashes and panics.
   - The owner uses the phone as in run 129: pulls, quick swipes, the wallpaper.
@@ -3810,6 +3810,30 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - The plug-in's `commit-to-complete` against run 129's (mean 68 ms) tells whether making pools anew costs anything visible.
   - Turnip's crash on a refused allocation mid-recording (`tu_emit_subpass_begin`) is a second, smaller fix: with the bound it should not be reached.
   - **Later, the root of the boot-time black:** a faster first frame from the wallpaper extension. On a real iPhone X it would have drawn long before SpringBoard looks; here its first instance needs more than 5 s and the second draws nothing until a render session. The levers are the ones already listed for the low FPS: the GPU clock (asked first) and the first-use pipeline time.
+- **Run 130a** (`out/kebab-p118g6stage.img`; `logs/p130a.log`): **passed.** boot_b read whole with the header seen; the compressed SHA-256, the archive and every file matched; `WRITTEN (0) under /private/preboot/.hios-gpu-6: directories 3 made, 0 there; files 6 written (42222419 bytes)`, `PASS (8 names listed)`, the durable flush (0, 0), the deliberate panic.
+- **Run 130b** (`out/kebab-p118g6.img`; `logs/p130b.log`; `ACCEL?` every 3 minutes): **the leak is gone.** Generation 6 mounted (8 names listed), the chain's 21 steps passed, GPUSERVE up. The owner used the phone, the wallpaper gallery among it.
+  - **backboardd's live objects** (pid 57, conn 1), against run 129's at about the same age:
+
+    | Age | Run 130b | Run 129 |
+    |---|---|---|
+    | 40 s | 225 (peak 385) | 512 |
+    | 225 s | 226 | about 1,132 (202 s) |
+    | 344 s | 1,024 (a burst) | about 2,048 (284 s) |
+    | 405 s | 864 (peak 1,106) | 2,728 (382 s) |
+    | 585 s | 392 | 4,096 at 577 s, then the crash |
+
+    The count now falls back after a burst. No RUNTIME EXIT of any process, no fault, no panic; the table never full.
+  - **What it costs:** pools made anew go through houji's BO cache. In about 10 minutes, 59,287 BO requests: 44,273 reused, 15,014 new, 14,634 evicted (run 129, 577 s: 6,334, 3,404, 2,930 and 187). Commit-to-complete averaged 110 ms (run 129: 68 ms), but the GPU's own span averaged 30 ms (36 ms) and the host's submit span 8.0 ms (6.1 ms). The workloads differ (the gallery's pipelines: up to 904 ms each), so the two runs don't settle whether the remaking costs anything visible. A bound of 16 spares a family would halve the remaking if it does.
+  - **The owner:** "a lot of included wallpaper/theme sets are not rendering correctly, and the freeze mostly come from here if I try to use one of them"; the gallery's photo shows Weather's previews drawn, Astronomy's and Emoji's gray or empty. "I'd like to mitigate the speed and optimization issues first … Unless these are related I'd like to move on for now."
+    - **Most likely not related to the speed:** only backboardd may use the GPU (`NativeAdrenoMetal.clients`), and only backboardd opened the accelerator this boot. The posters are drawn by their own extension processes. Astronomy's is a rendered 3D scene, which needs a Metal device those processes don't get; Emoji's empty preview may have another cause. To be checked when the wallpapers come up again: what those processes ask of Metal, and whether to list them as clients.
+- **The speed: where the time goes** (run 130b's table, about 10 minutes):
+  - The GPU's own time is the largest part of each command buffer: 30 ms on average, 242 ms at most (`GPU timestamp-span`). The host's submit is 8 ms; the rest of commit-to-complete (110 ms) is command buffers waiting behind earlier ones. Turnip's Darwin backend waits on the CPU before each submission, so the GPU also idles while the host submits (runs 113–120's finding).
+  - First-use pipeline making stalls the screen that needs it: 184 pipelines in 3.7 s, the slowest 904 ms (`T pipeline`); the driver's part 1.6 s, the slowest 669 ms (`V vkpipe`). The shader cache hit 122 times and missed 141, and wrote nothing this boot (`wr0`; run 129 wrote 11).
+  - The draw recording on backboardd's thread: 150,573 draws in 48 s of wall time (0.32 ms each).
+- **Next, to be asked: the GPU clock (0088), then the shader cache.**
+  1. **0088, the GPU's clock**, as designed above (first called 0083, then 0084): the GMU's performance table gets 305–587 MHz, and a boot argument (`kebab_gpu_level`) picks the level; without it, 305 MHz as now. The first run asks 587 MHz, 1.92 times today's clock; the kill switch is the argument dropped. More GMU levels are a new kind of hardware write, so this waits for the owner's word. Watch: GPU faults, hangs and recoveries; heat by the owner's hand (Android also runs this level, with ACD; Linux runs it without).
+  2. **Then the shader cache:** why the misses are not written back, so a screen's first-use pipelines cost once rather than every boot.
+  3. **After those:** Turnip's wait before each submission (`tu_knl_darwin.cc`), so the host submits while the GPU runs; then the per-submission flushes (0065).
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
