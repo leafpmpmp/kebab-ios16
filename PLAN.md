@@ -3898,6 +3898,7 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     | 132 | 73 | 2,062 ms, 303 | 873 ms, 285 |
 
     Only run 129 was warm: about 1 ms a making in the driver and 6 ms a pipeline. Every other boot compiles in the driver again, even screens the previous boot made (132 after 131). The stalls the owner feels (300 ms to 1.3 s for one pipeline) are these compiles.
+    - **Corrected by runs 134b and 135 (hj-0006, below): the driver does not compile again.** Every record loads and comes back unchanged, and the stalls stay. Run 129's first reading came before backboardd's first commit (`S c0`), with nothing else running.
   - **Ruled out:**
     - Lost writes at reboot: every `FASTBOOT` ran `VFS_SYNC + SYNCHRONIZE CACHE ok` (runs 128–132). The cache thread writes each entry as it is queued, not at the device's drop.
     - hj-0005's `release_in_section`: it enters the exit guard as an ordinary section and marks nothing as exiting, which would stop the driver records' saves.
@@ -3923,13 +3924,34 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **134a, staging:** `out/kebab-p120g7stage.img` (`d9a40945…`, 88,797,184 B): run 130a's arguments with a fresh clock. Records `payload-p120g7stage.json`, `boot-tail-p120g7stage.json`.
     - **134b, normal:** `out/kebab-p120g7l6.img` (`89a6ac6a…`, 74,199,040 B): run 133's image with the generation-7 ADT and owner module 6; the same kernel and arguments. Record `payload-p120g7l6.json`.
     - The kill switch: run 133's image `out/kebab-p120g6l6.img` (generation 6 stays on Preboot).
-- **Next, to be asked: runs 134a, 134b and 135** (GPU steps: the plug-in runs in backboardd).
-  - 134a stages generation 7 and panics deliberately; 134b boots it. The owner uses the phone as before, including screens visited in runs 131 to 133 and some new ones, then `FASTBOOT` (it syncs).
-  - 135 boots 134b's image again, with no change, and the owner visits the same screens.
-  - **What decides it:**
-    - 134b: `sv` (records saved) against `wf` (write failures), `tr` and `mm`;
-    - 135: `ld` and `fd` (loaded and found) against `V vkpipe`'s time, and whether `tm` is the same as 134b's.
-    - If `tm` differs between boots, the overlay hands Turnip a new mtime each boot, so every record is under another name.
+- **Run 133, the end** (`logs/p133.log`): at 897 s, 104 commits, 80 pipeline states in 4,916 ms (slowest 1,339), 85 driver makings in 2,539 ms (slowest 1,292); no GPU fault.
+  - **One SpringBoard crash** at its launch, the first of its kind (run 119's was a SIGSEGV elsewhere): SIGBUS, a jump to `0x1e1d71e50`, the shared cache's writable data (tag 35, not executable).
+  - Symbolized with `/tmp/dsc_sym.py` on the Mac against the mounted OS cryptex (slide 0). LaunchServices' `-[_LSLocalizedStringRecord stringValueWithPreferredLocalizations:]` ← `-[LSBundleRecord(LocalizedName) localizedName]` ← FrontBoardServices' `-[FBSBundleInfo _initWithBundleProxy:…]`, in `-[FBSApplicationLibrary _load]`'s `dispatch_apply`.
+  - So a bad method or function pointer while SpringBoard loads its app list on several threads; nothing of the GPU path. SpringBoard relaunched by itself.
+- **Run 134a** (owner: "Yes, run 134"; `out/kebab-p120g7stage.img`, `logs/p134a.log`): generation 7 checked against its manifest, `WRITTEN (0)` under `/private/preboot/.hios-gpu-7` (6 files, 42,222,467 bytes), the every-boot check `PASS (8 names listed)`, then the deliberate panic (`staged on Preboot, durable`).
+- **Run 134b** (`out/kebab-p120g7l6.img`, `logs/p134b.log`): `gpu_level=6; gpu_khz=587000`, generation 7 mounted (check 717 ms). No GPU fault over 694 s of the owner's use, run 133's screens and new ones.
+  - **First reading** (backboardd at 184 s): `VD ld114 fd0 h0 m0 sv0 un114 tr0 mm0 tm0000002b b0k`; `V cache hit89 miss96 wr0 f89/0 c0/0 r0/96`. 96 states in 3,512 ms (slowest 307), 101 driver makings in 1,635 ms (slowest 249).
+  - **At the end:** `VD ld174 fd0 h0 m0 sv4 un174 tr0 mm0 tm0000002b b48k`; `V cache hit138 miss177 wr4 f138/4 r0/173 q26 wf0`. 219 states in 5,289 ms, 180 driver makings in 2,067 ms. The new screens' 4 new functions and 4 new driver records, written with no failure.
+  - **mediaserverd aborted once** (signal 6): an uncaught exception in a dispatch block (`std::terminate` ← `_dispatch_client_callout`); the thrower is past the 12 frames kept.
+- **Run 135** (the same image booted again, no flash; `logs/p135.log`): the same clock and mount, no GPU fault, the owner on the same screens.
+  - **First reading** (backboardd at 169 s): `VD ld80 fd0 sv0 un80 tm0000002b b0k`. 61 states in 4,759 ms (slowest 1,034), 64 driver makings in 1,495 ms (slowest 417), every function from the cache (`f61/0`).
+  - **At the end** (450 s): `VD ld161 fd0 sv0 un161 tm0000002b b0k`, `V cache hit128 miss152 wr0 f128/0 r0/152 wf0`. 207 states in 5,998 ms, 158 driver makings in 1,748 ms.
+  - **mediaserverd aborted again**, the same 12 frames, just after the WebKit GPU process made surfaces (Safari). Generation 7's boots only, but mediaserverd is not a client of the plug-in (`NativeAdrenoMetal.clients` is `backboardd`); a page with media is the likelier common cause. Not followed further.
+- **What hj-0006 showed:**
+  - **Turnip's ID is stable.** `tm` is `0x2b` on both boots: the overlay's files keep the mtime the staging wrote, 43 s after the epoch, so Mesa's `pipelineCacheUUID` is the same each boot. Generation 6's Turnip had the same, since 134b, the first boot of generation 7, already loaded 114 records. A generation staged at another second would cost one boot of compiles.
+  - **The driver is not compiling again.** Every record loads, and its data reads back byte-identical after the making (`un` = `ld`, `sv` only for makings that had no record). Turnip adds every shader it compiles to the cache it is handed (`tu_pipeline.cc` 2051, `tu_pipeline_cache_insert`), so unchanged data means it found them. The one other way, a loaded entry failing to load and recompiling to the same bytes, needs `tu_shader_deserialize` to fail, which it does only on an allocation or upload failure.
+  - **Why `fd`, `h` and `m` stay 0:** render pipelines are linked from two library parts, each made through its own record. The runtime chains no creation feedback to library parts, and the plug-in's device does not enable `VK_EXT_pipeline_creation_feedback`. Linking without link-time optimization compiles nothing (`tu_pipeline.cc` 4541: "Compile and upload shaders unless a library has already done that").
+  - **The writes work:** 4 records and 4 functions written in 134b, no write failure, none truncated or mismatched.
+  - **So the time is elsewhere.** A warm boot still spends about 6 s on pipeline states (slowest about 1 s) and 1.5–2 s on driver makings (slowest 250–420 ms), with every record loaded.
+    - **`T pipeline`** times `nmb_render_pipeline_new_with_options`. Every boot misses the whole render pipeline by design and relinks its stages' functions on the program's thread (`Sources::linked_render`: the linked artifact is stored only where relinking would translate, a trade measured on a Mac). The state's creation also makes its predicted key's `VkPipeline` (`creation_render_pipelines_made`).
+    - **`V vkpipe`** is the creation log's whole making: loading the two parts' records (`vkCreatePipelineCache`, where Mesa imports and uploads every shader in the data), the parts, the link, keeping.
+    - The runtime counts what would split these (`render_pipeline_create_nanos`, the time inside the driver; `shader_cache_read_nanos`; `pipelines_linked`; `creation_render_pipelines_made`), and the creation log's lines carry each making's `parts:` (each library part `made, record loaded` or `missed`, or another caller's, then `link`). The bridge exposes none of these, and the plug-in reads only each line's total.
+    - The plug-in's own primer (`PrimeShaders.h`) needs a prime list, and this build has none, so its `PR` rows stay 0. The runtime's warm pass (`DeviceOptions::pipeline_records`, `Device::warm`) is not used by the plug-in.
+  - The image in use is now 134b's, `out/kebab-p120g7l6.img`.
+- **Next, to be asked: hj-0007, a plug-in diagnostic of where pipeline time goes** (bridge and frontend only, no runtime change; a new overlay generation, so a staging run and two normal boots again).
+  - The bridge adds the runtime's driver time, cache read and write time, pipelines linked, predicted-key pipelines and functions translated. It also sums the creation log's `parts:` by kind: record-loaded parts, record-missed parts, another caller's, link, and the rest. It keeps the slowest making's split.
+  - Three rows that read 0 on every boot (`PR` ×2, `ASYNC`) give their places to these, so the table keeps its 48 rows.
+  - What decides the fix: `T pipeline` against the driver time and the cache reads (the rest is the runtime's relinking), and in `V vkpipe`, loaded parts against the link and the rest.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
