@@ -4058,12 +4058,49 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - `kxc_check()` against software paths that refuse, swap the key halves or flip one bit. It names the failing case.
     - Results: 22,421 checks under ASan/UBSan, and 16 of 16 mutants caught. The assembly builds with the kernel's own flags and for iOS arm64/arm64e. On the Mac it runs at about 10 GiB/s with sanitizers on. On the phone's cores, expect hundreds of MiB/s or more, against 9 MiB/s now.
   - **Build:** kernel 122: kernel.macho `d78159ce…`, prelink `7a330520…`, unmuted `7154de64…`. The assembly assembles without warnings. The 7 warnings on added C lines all come from inside xnu's `kalloc_data`/`kfree_data` macros, the same ones the selftest's existing calls give. Image `out/kebab-p122g8l6.img` (`f3ee04c8…`, 74,199,040 B) has the same ADT, trust cache and kernel args as p121 (`build-records/payload-p122g8l6.json`). Kill switch: `out/kebab-p121g8l6.img`.
-- **Next, to be asked: run 139**, one normal boot of `out/kebab-p122g8l6.img`. This is a GPU step, because booting runs the plug-in.
-  - `KEBAB XTS:` should say AES instructions, with the check taking a few tens of ms. If it says software, the boot runs as 138 did.
-  - Read `UFS?` and `ACCEL?` at about 170–200 s and at the end. Compare with run 138: XTS time (95.7 s, 857 MiB), bridge lock waits (714 s), the SystemOS file queue (647 s), and the T pipeline (64 in 2,568 ms).
-  - **Stop on:** an APFS or file error, a panic, or a process that crashes reading files. Then boot `out/kebab-p121g8l6.img`, or add boot-arg `kebab_xts_ce=0`.
-  - **Expected:** the bridge lock held about 15–20 s instead of 114 s, and far shorter waits at boot. After that come the lock itself, the double copy and the UFS driver, if `UFS?` still shows waits.
-  - Also still open: hj-0008 (the shader cache's scan later; 5.2 s in 138) and the mediaserverd abort.
+- **Run 139** (owner: "Yes, run 139"; `out/kebab-p122g8l6.img`, `logs/p139.log`):
+  - `KEBAB XTS: AES instructions (ID_AA64ISAR0_EL1 AES=2; 24 cases and the known answer agree; check 42591 us)`. Generation 8 was mounted.
+  - No panic, GPU fault, UFS error or file error.
+  - **No process exited, so mediaserverd did not abort.** This is the first boot in six without that abort.
+  - The one failed UFS command is again the boot's TEST UNIT READY.
+  - Nobody used the phone. The camera shows the lock screen, idle, with its clock (`captures/p139/screen-idle.jpg`).
+  - **`UFS?`**, next to run 138's reading at a similar point of the boot. 139's first reading came earlier (159 s after the first command, against 200 s), but by then it had read about as much.
+
+    | | 138 at 200 s | 139 at 159 s | 139 at 718 s (idle) |
+    |---|---|---|---|
+    | Device busy | 12,523 ms (6.2 %) | 11,893 ms (7.4 %) | 13,333 ms (1.8 %) |
+    | Reads | 71,184 commands, 2,156 MiB | 67,884, 2,075 MiB | 72,491, 2,200 MiB |
+    | Writes | 18,236, 305 MiB | 12,613, 265 MiB | 19,942, 367 MiB |
+    | APFS reads in the call | 55,236 requests, 607,565 ms (longest 4.48 s) | 52,630, 31,121 ms (longest 114 ms) | 56,415, 32,306 ms |
+    | APFS writes in the call | 16,011, 153,619 ms (longest 3.57 s) | 10,345, 2,742 ms (longest 54 ms) | 16,916, 3,628 ms |
+    | Bridge lock waits | 684,338 ms (longest 4.48 s) | 19,062 ms (longest 114 ms) | 19,407 ms |
+    | XTS | 562 MiB, 61,630 ms | 527 MiB, 507 ms | 643 MiB, 671 ms |
+    | UFS calls from the bridge | 13,768 ms | 13,184 ms | 14,592 ms |
+    | SystemOS file | queued 646,901 ms (longest 987 ms); read 43,090 ms | queued 145,539 ms (longest 66 ms); read 11,738 ms | 145,557 ms; 12,168 ms |
+    | `kebab_ufs_lock` | 12 waits, 1 ms | 13 waits, 1 ms | the same |
+
+  - **`ACCEL?`** at 159 s, against 138's at 172 s:
+    - `T pipeline`: 65 in 549 ms (longest 38 ms), against 64 in 2,568 ms;
+    - the shader cache's reads `VT rd`: 287 ms, against 2,270;
+    - `V vkpipe`: 70 in 124 ms, against 69 in 977 ms;
+    - `drv`: 13, against 12.
+  - At the end, with the phone idle: 75 pipelines in 614 ms and 110 GPU submissions. Run 138 had 2,623 submissions because the owner was using the phone, so its end reading can't be compared with this one.
+- **What 0090 showed: at boot, storage is no longer the bottleneck.**
+  - **XTS runs at about 1 GiB/s** (527 MiB in 0.51 s), about 110 times the software's 9 MiB/s. The instructions matched the software in all 24 cases and in the known answer, and the boot had no file error.
+  - **The bridge lock no longer stalls the boot.**
+    - Waits fell from 684 s to 19 s, and the longest from 4.5 s to 0.11 s.
+    - APFS reads spent 31 s in the call, against 608 s.
+  - **The bridge now holds its lock mostly for the UFS calls** (about 13 s by 159 s) and its copies. The device is busy 7.4 % of the time.
+  - **The SystemOS file queue** (146 s summed, longest 66 ms) is its one worker thread reading one request at a time.
+  - **The pipelines, the first cost the user sees, are 4.7 times faster** (549 ms against 2,568 ms for the same 64–65), and the shader cache's reads are 8 times faster.
+  - **mediaserverd's abort may have been caused by the slow storage.** It aborted (signal 6) in five boots in a row and not in this one. One boot is not proof.
+  - The console log has no time stamps, so we haven't measured how much sooner the boot reaches the lock screen.
+- **Next, to be asked:**
+  - **An in-use reading in this boot.** The owner uses the phone as in 138 (unlock, the same screens), then `UFS?` and `ACCEL?`. This compares with 138's 496 s reading and shows the pipelines and hj-0008's scan while the phone is in use.
+  - Then, for speed:
+    - hj-0008 (move the shader cache's scan later; 5.2 s in 138);
+    - host time stamps on the console log, so boots can be timed;
+    - the bridge's lock and copies, only if in-use readings still show waits.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
