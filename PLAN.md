@@ -4144,8 +4144,44 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Build:** kernel 123: kernel.macho `3ea2cded…`, prelink `18472632…`, unmuted `92ae44b3…`. No diagnostics on added lines (the GPU unit recompiled from its compile record; 16 diagnostics, all on old lines).
     - `out/kebab-p123g8l6.img` (`7e0e0dcb…`, 74,199,040 B): same ADT, trust cache and kernel args as p122 (`build-records/payload-p123g8l6.json`).
     - `out/kebab-p123g8l6ns.img` (`95123ef4…`): the same with the skip off, ADT `kernel.macho-gpu-overlay8-metal2-level6-noskip.adt` (`c8679ebc…`, `build-records/adt-gpu-flush-noskip.json`). It is also the kill switch with the same kernel; `out/kebab-p122g8l6.img` is the one without 0091.
+- **Runs 140 and 141** (owner: "can you take it on your own"; kernel 123, nobody using the phone: each boot sat at the lock screen and was read twice with `UFS?` and `ACCEL?`):
+  - Run 140: `out/kebab-p123g8l6.img`, skip on, `logs/p140.log`. Run 141: `out/kebab-p123g8l6ns.img`, the same kernel with the skip off, `logs/p141.log`.
+  - Both mounted generation 8, checked XTS (`AES instructions`), and showed the lock screen as in run 139 (`captures/p140/`, `captures/p141/`). No panic, GPU fault or process exit.
+
+    | | Run 139 (kernel 122) | Run 141 (skip off) | Run 140 (skip on) |
+    |---|---|---|---|
+    | First reading, s of serving | 161 | 168 | 166 |
+    | Command buffers | 52 | 95 | 124 |
+    | Commit-to-complete, mean / longest | 117.0 / 693 ms | 84.7 / 792 ms | **26.9 / 84 ms** |
+    | GPU span / host submit span, mean | 13.2 / 7.1 ms | 14.1 / 9.0 ms | 13.4 / 4.8 ms |
+    | Import flushes | 70,494 | 73,143 | 7,835 |
+    | Second reading, s of serving | 720 | 763 | 787 |
+    | Command buffers | 110 | 174 | 147 |
+    | Commit-to-complete, mean / longest | 118.0 / 693 ms | 183.6 / 792 ms | **28.8 / 84 ms** |
+    | GPU span / host submit span, mean | 14.1 / 7.1 ms | 15.7 / 9.2 ms | 14.0 / 5.1 ms |
+    | Import flushes | 187,008 | 483,314 | 9,736 |
+    | Wait side, by the second reading | | 476,857 imports flushed: 439 GiB in 25.9 s | 4,582 flushed (5.9 GiB, 0.46 s), 204,002 skipped |
+    | Submission side, by the second reading | | 179 passes: 7.1 GiB in 0.55 s | 156 passes: 6.4 GiB in 0.49 s |
+
+- **What 0091 showed: the waits' flushes were most of the queueing.**
+  - **With the skip, a command buffer completes 4 to 6 times sooner at boot** (27–29 ms against 85–184 ms on average), and the slowest in 84 ms instead of 693–792 ms. The GPU's own time is unchanged (13–16 ms).
+  - **The skip removed 98 % of the wait side's flushes** (204,002 of 208,584 by 787 s).
+  - **Without it, the wait side cleaned and invalidated 439 GiB in 763 s,** at about 17 GiB/s for 25.9 s, all under `kuc_lock`. Each wait that returned flushed about 35 imports, though nothing had retired since the last wait.
+  - **What remains per command buffer at boot,** under the lock:
+    - one submission-side pass: about 3.1 ms for 31 imports and 42 MiB;
+    - about one wait-side pass after each retirement, about 2.9 ms.
+  - **In use these passes grow with the imports.** In run 139's use, backboardd's writable imports were about 20 IOSurfaces of 6 MB at a time, plus pinned read-only ones. The skip still removes the repeated waits there, but each remaining pass covers all of them.
+  - **The waits themselves:** by 787 s in run 140, 9,368 calls (7,645 of them polls with no time), 5,995 returned, 3,373 timed out (Turnip's 1 ms slices), 1.9 s blocked in all.
+  - **Not yet measured in use:** nothing in the console can drive the UI, so this needs the owner's use.
+- **Run 142** (`out/kebab-p123g8l6.img`, skip on, `logs/p142.log`) was booted for the owner's use and left running with its console.
+  - At 159 s of serving it repeated run 140: 126 command buffers at 25.2 ms mean (longest 70 ms), GPU span 12.9 ms, 85,094 wait-side flushes skipped and 4,259 done. No panic, GPU fault or process exit.
 - **Next, to be asked (speed):**
-  - **The GPU submission path:** why command buffers queue (86 ms against 22 ms of GPU time), and whether Turnip's CPU wait before each submission can overlap the GPU's work. Measure first; this is a GPU step.
+  - **The owner's use on run 142,** as in run 139, then `ACCEL?`. Compare commit-to-complete (run 139 in use: 86 ms mean) and the three flush lines.
+  - **The submission side's cleaning, the largest flush cost left.** Every submission cleans every writable or pinned import, because the kernel can't tell which ones the CPU wrote. Options, to be researched before asking:
+    - GPU mappings that snoop the CPU's caches (IO coherency), if the A650's path through the SMMU on SM8250 supports it. Neither side would then flush. It would mean new SMMU attribute writes, a new kind of hardware write.
+    - Cleaning only the pages the CPU wrote, from the VM's modified bits. Clearing those bits would hide writes from the VM's own dirty tracking, so it needs care.
+    - Turnip naming the imports each submission uses: an ABI change, and Turnip's Darwin backend would have to track them.
+  - **Turnip's CPU wait before each submission** (`darwin_queue_submit`). It no longer flushes each time, but it is still a kernel round trip per submission in 1 ms slices. A wait on the GPU could replace it: CP_WAIT_FOR_IDLE or CP_WAIT_REG_MEM on the previous fence at the head of the kernel's submission, with an ABI flag Turnip reads. This changes the GPU's command stream, so it is asked first.
   - hj-0008: move the shader cache's scan later (5.2 s in 138).
   - Host time stamps on the console log, so boots can be timed. This is a tool change, not a phone step.
   - The bridge's lock and copies are no longer worth doing for now.
