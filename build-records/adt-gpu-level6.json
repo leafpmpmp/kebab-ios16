@@ -1,0 +1,17 @@
+{
+  "note": "kebab 0088: run 130b's normal device tree (GPU overlay generation 6, switch 2) with /chosen/hios-gpu-level = 6 (587 MHz); the property is a little-endian u32",
+  "normal_switch2_level6": {
+    "input_sha256": "a3135745c71159b73794d7eb108a4307170998695082791d6149e95c08e21788",
+    "output": "work/payload/kernel.macho-gpu-overlay6-metal2-level6.adt",
+    "bytes": 4058172,
+    "sha256": "6678e0e269078792b179bc530448de2b94f06eb6aa222fbe0f838864ba465b24",
+    "added": {
+      "hios-gpu-level": {
+        "bytes": 4,
+        "sha256": "7aa8ca4a02506da9133d8f889678b76f716ce45d02e22fdb7b70a15e56a0eff8"
+      }
+    },
+    "replaced": {},
+    "command": "kebab-adt-chosen.py --in work/payload/kernel.macho-gpu-overlay6-metal2.adt --out work/payload/kernel.macho-gpu-overlay6-metal2-level6.adt --prop hios-gpu-level=work/gpu-overlay/u32-6.bin"
+  }
+}

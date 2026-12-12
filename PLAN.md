@@ -3830,10 +3830,35 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - The GPU's own time is the largest part of each command buffer: 30 ms on average, 242 ms at most (`GPU timestamp-span`). The host's submit is 8 ms; the rest of commit-to-complete (110 ms) is command buffers waiting behind earlier ones. Turnip's Darwin backend waits on the CPU before each submission, so the GPU also idles while the host submits (runs 113–120's finding).
   - First-use pipeline making stalls the screen that needs it: 184 pipelines in 3.7 s, the slowest 904 ms (`T pipeline`); the driver's part 1.6 s, the slowest 669 ms (`V vkpipe`). The shader cache hit 122 times and missed 141, and wrote nothing this boot (`wr0`; run 129 wrote 11).
   - The draw recording on backboardd's thread: 150,573 draws in 48 s of wall time (0.32 ms each).
-- **Next, to be asked: the GPU clock (0088), then the shader cache.**
-  1. **0088, the GPU's clock**, as designed above (first called 0083, then 0084): the GMU's performance table gets 305–587 MHz, and a boot argument (`kebab_gpu_level`) picks the level; without it, 305 MHz as now. The first run asks 587 MHz, 1.92 times today's clock; the kill switch is the argument dropped. More GMU levels are a new kind of hardware write, so this waits for the owner's word. Watch: GPU faults, hangs and recoveries; heat by the owner's hand (Android also runs this level, with ACD; Linux runs it without).
-  2. **Then the shader cache:** why the misses are not written back, so a screen's first-use pipelines cost once rather than every boot.
-  3. **After those:** Turnip's wait before each submission (`tu_knl_darwin.cc`), so the host submits while the GPU runs; then the per-submission flushes (0065).
+- **0088, the GPU's clock** (`tools/patch-kebab-gpu-clock.py`, `local-changes/0088-kebab-gpu-clock.patch`, 119 lines; owner: "Yes, build 0088"). Built on the Mac; nothing on the phone yet.
+  - **The change**, as designed above (first called 0083, then 0084), with one difference: the device tree picks the level, not a boot argument. Run 130b's arguments take 604 of the 607 bytes xnu-8796 keeps (`BOOT_LINE_LENGTH` 608), so ` kebab_gpu_level=6` (18 bytes) does not fit, and `kebab-payload.py` refuses a line that long.
+    - `KHIPERF` lists 7 GPU levels: off, 305, 400, 441.6, 490, 525 and 587 MHz. The votes run from `0x00400202` to `0x01000507`, with no ACD. The GMU's 2 levels are unchanged, and levels 0 and 1 have the same words as before.
+    - The start vote asks the level that `/chosen/hios-gpu-level` names (u32, 1–6). If the property is absent, too short or out of range, it asks level 1 (305 MHz), as before. `KHIDcvs(level)` is `KHIDCVS` with the level in word 2.
+    - Both senders use it: the init (`KebabGmuHfiInitialize()`, through the context's new `gpu_level`, which the init owner sets) and 0063's power cycle (`KGYSend()`).
+    - `KEBAB GMUINIT: end` adds `; gpu_level=N; gpu_khz=K`.
+  - **Host test** (`tools/host-tests/gpu-clock/`): the patched headers compiled under ASan/UBSan, 66 checks, all pass.
+    - Each level's vote is recomputed as Linux's `a6xx_gmu_rpmh_arc_votes_init()` makes it, from the command DB levels lifted out of `KebabGmuHfiInitMetadataCheck()`.
+    - It also checks the table's layout and `KHIDcvs()` for levels 0–11 and a huge value.
+    - The property is read through stand-in device-tree calls (with xnu's `kSuccess` = 1). Cases: absent, no `/chosen`, 3 or 0 bytes, 0, 7, huge, 2, 3 and 6, and an 8-byte property.
+    - A wrong 587 MHz vote fails it, and so does a dropped size check.
+  - **Fixed on the way:** three of the five files have CRLF line endings, and the script's first version wrote them back as LF (a 602-line patch). The script now keeps each file's line endings. The tree was restored from its copies and patched again.
+  - **Kernel 120.** Kernel 119 was the boot-argument version; it was built and then set aside.
+    - `ATH11K_SYMBOLS=805`, `BUILD_EXIT=0`, `PRELINK_EXIT=0`; no warning on a changed line.
+    - The new table is in the kernel 3 times (once per file that includes it) and the old one is gone. The 7-row start-vote table is there twice, and `hios-gpu-level` once.
+    - Unmuted prelink `1d897440…`.
+  - **ADT:** `work/payload/kernel.macho-gpu-overlay6-metal2-level6.adt` (`6678e0e2…`, 4,058,172 B). It is run 130b's normal ADT (`a3135745…`) plus `hios-gpu-level` = 6 (4 bytes, `work/gpu-overlay/u32-6.bin`). Record `build-records/adt-gpu-level6.json`.
+  - **Image:** `out/kebab-p120g6l6.img` (`a9524714…`, 74,199,040 B). It is run 130b's image with kernel 120 and this ADT. The arguments, owner module 5 and trust caches are unchanged: the payload records differ only in the kernel and the ADT. Record `payload-p120g6l6.json`. Generation 6 stays on Preboot, so no staging run is needed.
+  - **Kill switch:** run 130b's image, `out/kebab-p118g6.img`.
+- **Next, to be asked: run 131, the 587 MHz image** (a GPU step; more GMU levels are a new kind of hardware write).
+  - At 587 MHz the clock is 1.92 times today's. If the clock bounds the GPU, run 130b's 30 ms of GPU time per command buffer would become about 16 ms.
+  - **Watch:**
+    - `KEBAB GMUINIT: end; … gpu_level=6; gpu_khz=587000` and the chain's 21 steps;
+    - GPU faults, hangs and recoveries;
+    - `ACCEL?`'s `GPU timestamp-span` against run 130b's;
+    - heat: `CPU?` (read-only) and the owner's hand. Our thermal guard reads only the CPUs' sensors. Android also runs this level, with ACD; Linux runs it without.
+  - `GPUSPEED` (a GPU command, asked separately) would confirm the clock.
+  - **Then the shader cache:** why the misses are not written back, so a screen's first-use pipelines cost once rather than every boot.
+  - **After those:** Turnip's wait before each submission (`tu_knl_darwin.cc`), so the host submits while the GPU runs; then the per-submission flushes (0065).
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)

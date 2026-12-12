@@ -1,0 +1,119 @@
+diff -ruN a/bsd/dev/KebabGmuHfiInitOwner.inc b/bsd/dev/KebabGmuHfiInitOwner.inc
+--- a/bsd/dev/KebabGmuHfiInitOwner.inc	2026-12-12 16:18:04
++++ b/bsd/dev/KebabGmuHfiInitOwner.inc	2026-12-12 16:21:40
+@@ -41,6 +41,7 @@
+  __atomic_store_n(&kebab_gmu_hfi_active,1,__ATOMIC_RELEASE);
+  kebab_gmu_hfi_init_called=1;
+  memset(&c,0,sizeof c);c.io=io;c.session=&kebab_gmu_hfi_session;c.book=&kebab_gmu_hfi_init_book;c.r=out;
++ c.gpu_level=KebabGpuLevel(); /* kebab 0088 */
+  e=KebabGmuHfiInitialize(&c);
+  out->io.result=e; /* Includes early validation returns before Core done. */
+  if(e && kebab_gmu_hfi_init_book.attempted)kebab_gmu_boot_quarantine((unsigned)e);
+diff -ruN a/iokit/Kernel/arm/KebabNativeA650Cycle.h b/iokit/Kernel/arm/KebabNativeA650Cycle.h
+--- a/iokit/Kernel/arm/KebabNativeA650Cycle.h	2026-12-12 16:18:04
++++ b/iokit/Kernel/arm/KebabNativeA650Cycle.h	2026-12-12 16:21:40
+@@ -602,6 +602,9 @@
+ {
+     auto *m = &d->message[which];
+     const uint32_t *words = kgy_messages[which].words, size = kgy_messages[which].size;
++    if (words == KHIDCVS) {
++        words = KHIDcvs(KebabGpuLevel());   /* kebab 0088: the boot's GPU level, as stage 1 asked it */
++    }
+     uint32_t rd[3] = {}, wr[3] = {}, info = 0, v = 0, packet[19] = {};
+     int error = KGYTable(d);
+     if (!error) {
+diff -ruN a/iokit/Kernel/arm/KebabNativeGmuHfiInitHold.h b/iokit/Kernel/arm/KebabNativeGmuHfiInitHold.h
+--- a/iokit/Kernel/arm/KebabNativeGmuHfiInitHold.h	2026-12-12 16:18:04
++++ b/iokit/Kernel/arm/KebabNativeGmuHfiInitHold.h	2026-12-12 16:21:40
+@@ -35,7 +35,9 @@
+   * never replaced by this once cache; a repeat cannot execute another CORE. */
+  kebab_gmu_init_hold_cache=r;kebab_gmu_init_hold_result=e;
+  __atomic_store_n(&kebab_gmu_init_hold_state,2,__ATOMIC_RELEASE);
+- printf("KEBAB GMUINIT: end; result=%d; phase=%u; cached=0\n",e,r?r->phase:0);
++ /* kebab 0088: the level the start vote asked (/chosen's hios-gpu-level, as KebabGpuLevel() reads it) */
++ printf("KEBAB GMUINIT: end; result=%d; phase=%u; cached=0; gpu_level=%u; gpu_khz=%u\n",e,r?r->phase:0,
++  KebabGpuLevel(),KHIGpuKhz(KebabGpuLevel()));
+ }
+ static int kebab_native_gmu_init_hold_snapshot(KebabGmuHfiInitRecord *out)
+ {
+diff -ruN a/osfmk/kern/KebabGmuHfiInitCore.h b/osfmk/kern/KebabGmuHfiInitCore.h
+--- a/osfmk/kern/KebabGmuHfiInitCore.h	2026-12-12 16:18:04
++++ b/osfmk/kern/KebabGmuHfiInitCore.h	2026-12-12 16:21:40
+@@ -17,6 +17,7 @@
+ typedef struct {
+  const KebabGmuHfiInitIo *io;KebabGmuHfiSession *session;KebabGmuHfiInitBook *book;KebabGmuHfiInitRecord *r;
+  uint64_t begin,ack_begin;uint32_t ack_active;
++ uint32_t gpu_level; /* kebab 0088: the start vote's GPU level (KHIDcvs(); 0 is level 1) */
+ } KebabGmuHfiInitContext;
+ enum {KHI_EMPTY=0,KHI_PERF_ACCEPTED=1,KHI_BW_ACCEPTED=2,KHI_CORE_ACCEPTED=3,KHI_DCVS_ACCEPTED=4,KHI_QUARANTINED=5};
+ static inline void KebabGmuHfiInitRecordInit(KebabGmuHfiInitRecord *r)
+@@ -154,7 +155,7 @@
+  if((e=KHISend(c,0,KHIPERF,59)))goto done;c->r->perf_ack=1;c->r->phase=KHI_PERF_ACCEPTED;
+  if((e=KHISend(c,1,KHIBW,160)))goto done;c->r->bw_ack=1;c->r->phase=KHI_BW_ACCEPTED;
+  if((e=KHISend(c,2,KHICOREFWSTART,2)))goto done;c->r->core_ack=1;c->r->io.hfi_initialized=1;c->r->phase=KHI_CORE_ACCEPTED;
+- if((e=KHISend(c,3,KHIDCVS,4)))goto done;c->r->dcvs_ack=1;c->r->phase=KHI_DCVS_ACCEPTED;c->book->complete=1;e=0;
++ if((e=KHISend(c,3,KHIDcvs(c->gpu_level),4)))goto done;c->r->dcvs_ack=1;c->r->phase=KHI_DCVS_ACCEPTED;c->book->complete=1;e=0;
+ done:
+  /* The final clock callback is an observation too: never publish success
+   * after total-budget expiry or a backwards final sample. */
+diff -ruN a/osfmk/kern/KebabGmuHfiInitTables.h b/osfmk/kern/KebabGmuHfiInitTables.h
+--- a/osfmk/kern/KebabGmuHfiInitTables.h	2026-12-12 16:18:04
++++ b/osfmk/kern/KebabGmuHfiInitTables.h	2026-12-12 16:21:40
+@@ -4,13 +4,18 @@
+ #include <stdint.h>
+ /* Closed policy: counts2/4, waitmask1, ACVbit3. Not OTA qualification.
+  * Generated exact words from sealed design502a; sequence added only live. */
++/* kebab 0088: the GPU levels 0 off, 1 = 305 MHz (the only one before), 2 = 400, 3 = 441.6, 4 = 490,
++ * 5 = 525, 6 = 587: the phone's own gpu-opp-table_v2 up to speed bin 0's top. Votes as Linux's
++ * a6xx_gmu_rpmh_arc_votes_init() makes them from RPMh levels 64, 128, 144, 192, 224, 256 and the
++ * command DB's gfx.lvl and mx.lvl (KebabGmuHfiInitMetadataCheck() holds them); no ACD. */
++enum {KHI_GPU_LEVELS=7};
+ static const uint32_t KHIPERF[59]={
+- 0x00003b04u,0x00000002u,0x00000002u,0x00000000u,0xffffffffu,0x00000000u,0x00400202u,0xffffffffu,
+- 0x0004a768u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,
++ 0x00003b04u,0x00000007u,0x00000002u,0x00000000u,0xffffffffu,0x00000000u,0x00400202u,0xffffffffu,
++ 0x0004a768u,0x00800203u,0xffffffffu,0x00061a80u,0x00900304u,0xffffffffu,0x0006bd00u,0x00c00305u,
++ 0xffffffffu,0x00077a10u,0x00e00406u,0xffffffffu,0x000802c8u,0x01000507u,0xffffffffu,0x0008f4f8u,
+  0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,
+  0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,
+  0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,
+- 0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,
+  0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00400202u,0x00030d40u,0x00000000u,
+  0x00000000u,0x00000000u,0x00000000u,
+ };
+@@ -42,4 +47,35 @@
+ static const uint32_t KHIDCVS[4]={
+  0x0000041eu,0x00000001u,0x00000001u,0x00000003u,
+ };
++/* kebab 0088: the start vote of each GPU level (KHIDCVS with the level in word 2; row 0 is level 1's) */
++static const uint32_t KHIDCVS_AT[KHI_GPU_LEVELS][4]={
++ {0x0000041eu,0x00000001u,0x00000001u,0x00000003u},
++ {0x0000041eu,0x00000001u,0x00000001u,0x00000003u},
++ {0x0000041eu,0x00000001u,0x00000002u,0x00000003u},
++ {0x0000041eu,0x00000001u,0x00000003u,0x00000003u},
++ {0x0000041eu,0x00000001u,0x00000004u,0x00000003u},
++ {0x0000041eu,0x00000001u,0x00000005u,0x00000003u},
++ {0x0000041eu,0x00000001u,0x00000006u,0x00000003u},
++};
++/* kebab 0088: the start vote of GPU level `level`; level 1's (305 MHz) for 0 or one past the table */
++static inline const uint32_t *KHIDcvs(uint32_t level)
++{return KHIDCVS_AT[level>=1 && level<KHI_GPU_LEVELS?level:1];}
++/* kebab 0088: the clock of GPU level `level` in kHz, from KHIPERF (0 for none) */
++static inline uint32_t KHIGpuKhz(uint32_t level)
++{return level<KHI_GPU_LEVELS?KHIPERF[3+3*level+2]:0;}
++#ifdef KERNEL
++#include <pexpert/device_tree.h>
++/* kebab 0088: the GPU level the start vote asks: /chosen's hios-gpu-level, a 32-bit word, 1 to 6; absent,
++ * short or out of range, 1 (305 MHz), as before 0088. Read at each call, so the init and every power
++ * cycle (0063) ask the same. */
++static inline uint32_t KebabGpuLevel(void)
++{
++ DTEntry entry;const void *data=NULL;unsigned int size=0;uint32_t level=1;
++ if(SecureDTLookupEntry(NULL,"/chosen",&entry)==kSuccess &&
++    SecureDTGetProperty(entry,"hios-gpu-level",&data,&size)==kSuccess && data && size>=sizeof(level))
++  __builtin_memcpy(&level,data,sizeof(level));
++ if(level<1 || level>=KHI_GPU_LEVELS)level=1;
++ return level;
++}
++#endif
+ #endif
