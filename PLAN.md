@@ -4004,9 +4004,37 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Kernel 121** (`rebuild.sh 121`; `ATH11K_SYMBOLS=805`, `BUILD_EXIT=0`, `PRELINK_EXIT=0`, the storage ABI audit passed). The three changed files compiled again; 1,759 warnings, none on an added line. `kernel.macho` `3cb46bee…`, prelink `50cc8fa2…`, unmuted `d05b97ac…`.
   - **Image:** `out/kebab-p121g8l6.img` (`02553b8d…`, 74,199,040 B): run 137's image with kernel 121. The payload records differ only in the kernel. Record `build-records/payload-p121g8l6.json`. Generation 8 stays on Preboot, so no staging run.
   - **Kill switch:** `out/kebab-p120g8l6.img`.
-- **Next, to be asked: run 138**, one normal boot of `out/kebab-p121g8l6.img` (the plug-in runs in backboardd as in 137). `UFS?` and `ACCEL?` at about 170 s and at the owner's end, on the same screens as 136b and 137.
-  - **What it decides:** how much of the boot the device is busy (if it is busy most of the time, the device or its one-command queue is the limit); how long one read takes at each size; whether threads wait on `kebab_ufs_lock` or on the bridge's lock; and what XTS and the cryptex files' queues cost.
-  - **Then, by what it shows:** hj-0008 (the shader cache's scan later); XTS with the CPU's AES instructions over whole blocks; the bridge's lock and copies; the UFS driver with several commands in flight.
+- **Run 138** (owner: "Yes, run 138"; `out/kebab-p121g8l6.img`, `logs/p138.log`): `gpu_level=6; gpu_khz=587000`, generation 8 mounted, Turnip `tm0000002b`. No GPU fault. mediaserverd aborted once again (signal 6), a fifth boot in a row. The one failed UFS command is the boot's first TEST UNIT READY (NOT READY, 2/04/02), which the driver answers with START STOP UNIT as always.
+  - **`UFS?`** (first at 200 s after the first command, last at 496 s, the owner on the same screens as 136b and 137):
+
+    | | 200 s | 496 s |
+    |---|---|---|
+    | Device busy | 12,523 ms (6.2 %) | 15,337 ms (3.0 %) |
+    | Reads | 71,184 commands, 2,156 MiB; device 11,194 ms (longest 7.1 ms) | 83,268, 2,539 MiB; 12,903 ms |
+    | Writes | 18,236, 305 MiB; 1,022 ms (longest 31.9 ms) | 25,553, 493 MiB; 2,068 ms |
+    | Syncs | 584; 306 ms | 697; 365 ms |
+    | Read sizes (4 / 16 / 64 KiB) | 16,649 / 23,125 / 31,410 | 19,409 / 26,803 / 37,056 |
+    | `kebab_ufs_lock` | 90,008 taken, 12 waits, 1 ms | 109,522, 12, 1 ms |
+    | APFS reads in the call | 55,236 requests, 607,565 ms (longest 4.48 s) | 63,796, 645,689 ms |
+    | APFS writes in the call | 16,011, 153,619 ms (longest 3.57 s) | 21,739, 182,916 ms |
+    | Bridge lock waits | 684,338 ms (longest 4.48 s) | 714,231 ms |
+    | XTS | 24,190 requests, 562 MiB, 61,630 ms | 32,368, 857 MiB, 95,687 ms |
+    | UFS calls from the bridge | 13,768 ms | 16,907 ms |
+    | SystemOS file | 12,291 requests, 1,222 MiB; queued 646,901 ms (longest 987 ms); read 43,090 ms | 13,245, 1,345 MiB; 647,068 ms; 46,238 ms |
+    | AppOS file | 84 requests; read 114 ms | the same |
+
+    Times on many threads are added up, so a figure can pass the run's length: 684 s of bridge-lock waits in 200 s means about 3.4 threads waiting on average.
+  - **`ACCEL?`** as in 137: `T pipeline` 64 in 2,568 ms by 172 s (222 in 4,633 ms at the end), `VT rd2270` (3,570), `drv12` (51), `V vkpipe` 69 in 977 ms.
+- **What 0089 showed: the bridge's software XTS is the storage bottleneck, not the UFS device or its driver.**
+  - **The device is idle 94–97 % of the time.** A 64 KiB read takes about 0.2 ms at the device. The UFS lock waited 12 times in 109,522.
+  - **The APFS bridge holds its one lock for each request** (`KebabBlockStorageDevice::doAsyncReadWrite()`), and while held: XTS 95.7 s of the 114 s held (84 %), UFS 16.9 s (15 %), copies the rest. Every other APFS request waits: 714 s of waits, single reads up to 4.5 s. The system cryptex's worker queues behind it (647 s queued, a request up to 1 s).
+  - **XTS runs at about 9 MiB/s** (562 MiB in 61.6 s, then 295 MiB in 34 s). `kebab_xts128_crypt()` calls `aes_encrypt()`/`aes_decrypt()` once per 16-byte block, and each call is a one-block CBC through BearSSL's constant-time `aes_ct` (`libkern/crypto/corecrypto_aes.c`, `kebab_aes_ct*.c`): about 1.7 µs a block. The A77/A55 cores have the ARMv8 AES instructions, which run AES at about a byte a cycle.
+  - **Most of the contention is at boot:** 684 s of the 714 s of waits came in the first 200 s, when the shared cache, the apps and the shader cache are read.
+- **Next, to be asked: 0090, XTS on the CPU's AES instructions** (kernel only, one normal boot).
+  - `kebab_xts128_crypt()` does each 4 KiB unit with `AESE`/`AESMC` (`AESD`/`AESIMC` to decrypt), several blocks at a time, the key schedule once per call, when `ID_AA64ISAR0_EL1` reports AES. Otherwise, or if the boot's check fails, it keeps today's code.
+  - **Safety:** it encrypts what APFS writes, so a wrong block corrupts files. A boot check runs both versions over the XTS test vectors and random units, encrypt and decrypt, and falls back on any difference. The host test runs an AES-instruction stand-in against the software version over many keys, units and sizes. How the kernel may use the SIMD registers on this xnu is checked first.
+  - **Expected:** XTS from about 96 s a run to about 1 s, so the bridge's lock is held about 15–20 s instead of 114 s. The lock itself, the double copy and the UFS driver come after, if the next `UFS?` still shows waits.
+  - Also still open: hj-0008 (the shader cache's scan later; 5.2 s in 138) and the mediaserverd abort.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
