@@ -4085,6 +4085,22 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - `V vkpipe`: 70 in 124 ms, against 69 in 977 ms;
     - `drv`: 13, against 12.
   - At the end, with the phone idle: 75 pipelines in 614 ms and 110 GPU submissions. Run 138 had 2,623 submissions because the owner was using the phone, so its end reading can't be compared with this one.
+  - **In use** (owner: "Done, go on"). The owner used the phone as in 138, then `UFS?` and `ACCEL?` were read at 1,683 s after the first command:
+
+    | | 138 at 496 s (in use) | 139 at 1,683 s (in use) |
+    |---|---|---|
+    | `T pipeline` | 222 in 4,633 ms (longest 635 ms) | 221 in 1,539 ms (longest 77 ms) |
+    | Shader cache reads `VT rd`; driver `drv` | 3,570 ms; 51 ms | 708 ms; 26 ms |
+    | APFS reads in the call | 63,796 requests, 645,689 ms | 62,908, 34,432 ms |
+    | APFS writes in the call | 21,739, 182,916 ms | 22,542, 5,534 ms |
+    | Bridge lock waits | 714,231 ms | 20,094 ms (687 ms of them after the idle reading) |
+    | XTS | 857 MiB, 95,687 ms | 896 MiB, 930 ms |
+    | SystemOS file queue | 647,068 ms | 145,617 ms |
+    | GPU submissions | 2,623 | 2,174 |
+    | Mean commit-to-complete / GPU span / host submit | 79.3 / 20.2 / 9.3 ms | 85.8 / 22.0 / 7.7 ms |
+
+    - No panic, GPU fault, file error or process exit.
+    - backboardd's connection reached 1,022 objects at a capacity of 1,024 (the table grows to 4,096), with `full=0` and `grow_failed=0`.
 - **What 0090 showed: at boot, storage is no longer the bottleneck.**
   - **XTS runs at about 1 GiB/s** (527 MiB in 0.51 s), about 110 times the software's 9 MiB/s. The instructions matched the software in all 24 cases and in the known answer, and the boot had no file error.
   - **The bridge lock no longer stalls the boot.**
@@ -4095,12 +4111,13 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **The pipelines, the first cost the user sees, are 4.7 times faster** (549 ms against 2,568 ms for the same 64–65), and the shader cache's reads are 8 times faster.
   - **mediaserverd's abort may have been caused by the slow storage.** It aborted (signal 6) in five boots in a row and not in this one. One boot is not proof.
   - The console log has no time stamps, so we haven't measured how much sooner the boot reaches the lock screen.
-- **Next, to be asked:**
-  - **An in-use reading in this boot.** The owner uses the phone as in 138 (unlock, the same screens), then `UFS?` and `ACCEL?`. This compares with 138's 496 s reading and shows the pipelines and hj-0008's scan while the phone is in use.
-  - Then, for speed:
-    - hj-0008 (move the shader cache's scan later; 5.2 s in 138);
-    - host time stamps on the console log, so boots can be timed;
-    - the bridge's lock and copies, only if in-use readings still show waits.
+  - **In use, storage barely waits any more.** The bridge lock waited 0.7 s in all over the whole session of use. The pipelines took a third of 138's time, and the slowest took 77 ms instead of 635 ms.
+  - **The GPU's submission latency did not change and is now the largest cost in use.** A command buffer takes 86 ms on average from commit to completion, of which the GPU runs 22 ms and the host's submit 8 ms. The rest is waiting behind earlier command buffers. Turnip's Darwin backend also waits on the CPU before each submission (runs 113–120 and 130).
+- **Next, to be asked (speed):**
+  - **The GPU submission path:** why command buffers queue (86 ms against 22 ms of GPU time), and whether Turnip's CPU wait before each submission can overlap the GPU's work. Measure first; this is a GPU step.
+  - hj-0008: move the shader cache's scan later (5.2 s in 138).
+  - Host time stamps on the console log, so boots can be timed. This is a tool change, not a phone step.
+  - The bridge's lock and copies are no longer worth doing for now.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
