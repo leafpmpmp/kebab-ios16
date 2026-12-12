@@ -3903,10 +3903,33 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - hj-0005's `release_in_section`: it enters the exit guard as an ordinary section and marks nothing as exiting, which would stop the driver records' saves.
     - The one-time `driver-pipeline-cache-kept` notice (run 118b): it says Turnip keeps its own cache beside the records (no `VK_KHR_pipeline_binary`), a performance note, not a failure.
   - **Not known:** whether the records are saved, refused (`driver_data_truncated`, `driver_data_mismatched`), loaded (`driver_loads`), or loaded and not used (`driver_pipeline_misses`). The runtime counts all of it (`ShaderCacheStatistics`), but the plug-in's row shows only `hit`, `miss` and `wr`. A record's name includes Turnip's `pipelineCacheUUID`, so a UUID that changes between boots would also explain it.
-- **Next, to be asked: hj-0006, a diagnostic build of the plug-in** (no GPU command of its own; a new overlay generation, so a staging run and a normal run):
-  - Row 17's fixed text ("HOST transfer counts unavailable …") becomes the driver's records: loads, pipelines found and not found, saves, truncated, mismatched, unchanged, found, and the first 4 bytes of Turnip's `pipelineCacheUUID`.
-  - Row 33 gets the split by kind (function, compute, render hits and misses), writes queued and on the thread, write failures, rejected and unreadable entries, and evictions, within its 90 characters.
-  - Two boots in a row then show whether boot 2 loads what boot 1 saved, and if not, which step drops it.
+- **hj-0006: the plug-in shows the shader cache's layers** (owner: "Yes, build hj-0006"; `local-changes/hj-0006-plugin-cache-layers.patch`, 117 lines, on top of hj-0004; the runtime is hj-0005's copy, unchanged). Built on the Mac; nothing on the phone yet.
+  - **Turnip's UUID, read without the runtime:** Turnip was built without `TU_BUILD_ID_OVERRIDE`, and Apple's linker has no `--build-id`. So on Darwin `tu_device_get_cache_uuid()` hashes the library's `st_mtime` (`disk_cache_get_function_identifier()` → `disk_cache_get_function_timestamp()`: `dladdr`, `stat`, a `uint32_t`), with the chip id, flags and `uche_trap_base`. The plug-in reads that mtime the same way, from a symbol of Turnip's (`tu_darwin_bo_cache_stats`), once at device open. The runtime does not expose `pipelineCacheUUID`, and this needs no runtime change.
+  - **The bridge:** `nmb_device_cache_detail()` gives what `nmb_device_shader_cache_stats()` leaves out: function, compute and render hits and misses, writes queued and written on the thread, bytes written, queue hits, and makings whose loaded driver record held them.
+  - **The rows** (the table keeps its 48 rows):
+    - Row 17, the fixed "HOST transfer counts unavailable" text, becomes `VD ld fd h m sv un tr mm tm b`: driver records loaded, makings found in a loaded record, pipelines the driver reported found and compiled, records saved, reads unchanged, refused as truncated or mismatched, Turnip's mtime (hex; `tm-` if not read), and KiB written.
+    - `V cache` keeps `hit miss wr` and adds `f c r` (hits/misses by kind), `q t` (writes queued, on the thread), `wf rj rf ev qh`, then the warnings (`| w`); `msg i` (always 0) goes.
+  - **Row check** (`tools/host-tests/hj-0006-rows/check.py`, the patched file's own format strings, cut at 90 characters): run 130b-like values fit whole (58 and 81 characters). A day's values cut only the warning count, and seven-digit values cut more.
+  - **The plug-in:** `build-metal.py` as for hj-0005, output `~/kebab/work/build/metal-kebab6`; offline, Rust 1.98.0 only, and no toolchain installed.
+    - The build record differs only in the plug-in's and the runtime archive's hashes (the archive holds the bridge).
+    - The same 3 compiler warnings (the one fixed-string row moved) and the same 444 imports (`dladdr` and `stat` already imported).
+    - Info.plist, Turnip, `_CodeSignature/CodeResources` and the clients file are byte-identical.
+    - 24,943,808 bytes, cdhash `dc91baf1…`, SHA-256 `24ca2bd8…`. Record `build-records/metal-build-6.json`.
+  - **Owner module generation 6:** rebuilding generation 5 first gave it byte for byte. `work/payload/kernel.macho-app-owner6.trustcache`: 68,588 B, `dcc0879f…`, entries `dc91baf1…` and `e148c441…`. It passes the ValidTrustCaches port and differs from generation 5 only inside the owner module (36 bytes). Record `build-records/trust-bundle-owner6.json`.
+  - **Overlay generation 7:** generation 6's 8 entries with only the plug-in changed. Files 42,222,467 B; manifest 716 B (`342fd271…`), stage record 64 B (`38b900f9…`), blob 13,296,982 B (`e550111c…`). On the phone: `/private/preboot/.hios-gpu-7`; generations 1–6 stay beside it. Record `build-records/gpu-overlay-7.json`.
+    - **Host test:** 0072's test with generation 7's real files: 591 checks passed; staged, rechecked (`PASS (8 names listed)`) and mounted.
+  - **ADTs** (`build-records/adt-gpu-overlay7.json`), made as generation 6's: staging `81e1bb91…` (70 bytes from generation 6's), normal (switch 2) `d2ae4aee…`, and normal with `hios-gpu-level` = 6 `3ff5bbe4…` (34 bytes from run 133's).
+  - **Images** (kernel 120, owner module 6):
+    - **134a, staging:** `out/kebab-p120g7stage.img` (`d9a40945…`, 88,797,184 B): run 130a's arguments with a fresh clock. Records `payload-p120g7stage.json`, `boot-tail-p120g7stage.json`.
+    - **134b, normal:** `out/kebab-p120g7l6.img` (`89a6ac6a…`, 74,199,040 B): run 133's image with the generation-7 ADT and owner module 6; the same kernel and arguments. Record `payload-p120g7l6.json`.
+    - The kill switch: run 133's image `out/kebab-p120g6l6.img` (generation 6 stays on Preboot).
+- **Next, to be asked: runs 134a, 134b and 135** (GPU steps: the plug-in runs in backboardd).
+  - 134a stages generation 7 and panics deliberately; 134b boots it. The owner uses the phone as before, including screens visited in runs 131 to 133 and some new ones, then `FASTBOOT` (it syncs).
+  - 135 boots 134b's image again, with no change, and the owner visits the same screens.
+  - **What decides it:**
+    - 134b: `sv` (records saved) against `wf` (write failures), `tr` and `mm`;
+    - 135: `ld` and `fd` (loaded and found) against `V vkpipe`'s time, and whether `tm` is the same as 134b's.
+    - If `tm` differs between boots, the overlay hands Turnip a new mtime each boot, so every record is under another name.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)

@@ -1,0 +1,117 @@
+diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-12 17:09:52
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-12 17:10:18
+@@ -25,6 +25,7 @@
+ #include <mach/mach.h>
+ #include <cmath>
+ #include <unistd.h>
++#include <sys/stat.h>
+ #include "bridge/NativeMetalObjects.h"
+ #include "NativeBridgeMetalFrontend.h"
+ #include "NativeMetalAsync.h"
+@@ -63,6 +64,9 @@
+ static Timed gTimeWaitScheduled,gTimeWaitCompleted;
+ static Timed gTimeResourceWait;
+ static std::atomic<uint64_t> gResourceChecks,gResourceSkipped;
++// kebab hj-0006: the Turnip library's st_mtime as Mesa hashes it into the pipeline cache UUID on Darwin (no build id:
++// dladdr, stat, a uint32_t), bit 32 set once read. A value that differs between boots makes every driver record unfindable.
++static std::atomic<uint64_t> gTurnipMtime;
+ static std::atomic<uint64_t> gResidencyCompute,gResidencyRender,gBarrierCompute,gBarrierRender,gResourceApiFailures;
+ static Timed gTimeSurfaceFlush;
+ static std::atomic<uint64_t> gSurfaceFlushBytes,gSurfaceFlushDuplicates;
+@@ -1885,6 +1889,9 @@
+   void *driver=dlopen(loader,RTLD_NOW|RTLD_LOCAL);
+   if(driver)gDriverCacheStats.store((void (*)(uint64_t *))dlsym(driver,"tu_darwin_bo_cache_stats"));
+   if(driver)gDriverCacheFitStats.store((void (*)(uint64_t *))dlsym(driver,"tu_darwin_bo_cache_fit_stats"));
++  // kebab hj-0006: read as disk_cache_get_function_timestamp() reads it, from the library a symbol of Turnip's lies in.
++  if(void *symbol=driver?dlsym(driver,"tu_darwin_bo_cache_stats"):nullptr){Dl_info info={};struct stat st={};
++   if(dladdr(symbol,&info) && info.dli_fname && !stat(info.dli_fname,&st))gTurnipMtime.store((1ull<<32)|(uint32_t)st.st_mtime);}
+  }
+  if(!gDevice){NBLOG(@"native-metal: device refused: %s",nmb_last_error());return nil;}
+  if(!strcmp(getprogname(),"backboardd")){
+@@ -2070,7 +2077,18 @@
+  row("HOST submit-span n=%llu total=%llums max=%llums mean=%lluus unavailable=%llu",(unsigned long long)gTimeSubmitSpan.count.load(),ms(gTimeSubmitSpan.total.load()),ms(gTimeSubmitSpan.slowest.load()),(unsigned long long)(gTimeSubmitSpan.count.load()?gTimeSubmitSpan.total.load()/gTimeSubmitSpan.count.load():0),(unsigned long long)gSubmitTimesUnavailable.load());
+  row("API draw n=%llu wall=%llums max=%lluus end=%llums",(unsigned long long)gTimeDraw.count.load(),ms(gTimeDraw.total.load()),(unsigned long long)gTimeDraw.slowest.load(),ms(gTimeEncoderEnd.total.load()));
+  row("API pass=%llums commit=%llums | wait-native=%llums handlers=%llums",ms(gTimePass.total.load()),ms(gTimeCommitCall.total.load()),ms(gTimeWaitNative.total.load()),ms(gTimeWaitHandlers.total.load()));
+- row("HOST transfer counts unavailable: mutating runtime getter excluded");
++ // kebab hj-0006 (was the fixed "HOST transfer counts unavailable" row): the driver's pipeline cache records: loaded (ld),
++ // makings whose loaded record held them (fd), pipelines the driver reported found (h) or compiled (m), records saved (sv),
++ // reads that changed nothing (un), reads refused as truncated (tr) or mismatched (mm); Turnip's mtime as its UUID hashes it
++ // (tm-: not read); KiB the cache wrote, every kind.
++ {NmbShaderCacheStats c={};uint64_t d[11]={};
++  if(gDevice && nmb_device_shader_cache_stats(gDevice,&c) && nmb_device_cache_detail(gDevice,d)){
++   const uint64_t tm=gTurnipMtime.load();char mt[12]="-";if(tm>>32)snprintf(mt,sizeof mt,"%08llx",(unsigned long long)(tm&0xffffffffu));
++   row("VD ld%llu fd%llu h%llu m%llu sv%llu un%llu tr%llu mm%llu tm%s b%lluk",(unsigned long long)c.driver_loads,
++    (unsigned long long)d[10],(unsigned long long)c.driver_hits,(unsigned long long)c.driver_misses,(unsigned long long)c.driver_saves,
++    (unsigned long long)c.driver_unchanged,(unsigned long long)c.driver_truncated,(unsigned long long)c.driver_mismatched,mt,
++    (unsigned long long)(d[8]>>10));
++  } else row("VD unavailable");}
+  row("J scheduled wait n=%llu total=%llums max=%llums",(unsigned long long)gTimeWaitScheduled.count.load(),ms(gTimeWaitScheduled.total.load()),ms(gTimeWaitScheduled.slowest.load()));
+  row("J completed wait n=%llu total=%llums max=%llums",(unsigned long long)gTimeWaitCompleted.count.load(),ms(gTimeWaitCompleted.total.load()),ms(gTimeWaitCompleted.slowest.load()));
+  row("J resource wait n=%llu total=%llums max=%llums",(unsigned long long)gTimeResourceWait.count.load(),ms(gTimeResourceWait.total.load()),ms(gTimeResourceWait.slowest.load()));
+@@ -2115,8 +2133,18 @@
+  if(gDevice && nmb_device_work_stats(gDevice,work)) {
+   row("V vkpipe n=%llu total=%llums max=%llums waited=%llums failed=%llu",
+    (unsigned long long)work[0],ms(work[1]),ms(work[2]),ms(work[3]),(unsigned long long)work[4]);
+-  row("V cache hit%llu miss%llu wr%llu | msg i%llu w%llu",(unsigned long long)work[7],(unsigned long long)work[8],(unsigned long long)work[9],(unsigned long long)work[5],
+-   (unsigned long long)work[6]);
++  // kebab hj-0006: and by kind (f function, c compute, r render: hits/misses), writes queued (q) and written on the thread (t),
++  // write failures (wf), entries rejected (rj) and unreadable (rf), evictions (ev), lookups the queue answered (qh); warnings last.
++  NmbShaderCacheStats c={};uint64_t d[11]={};
++  if(nmb_device_shader_cache_stats(gDevice,&c) && nmb_device_cache_detail(gDevice,d))
++   row("V cache hit%llu miss%llu wr%llu f%llu/%llu c%llu/%llu r%llu/%llu q%llu t%llu wf%llu rj%llu rf%llu ev%llu qh%llu | w%llu",
++    (unsigned long long)work[7],(unsigned long long)work[8],(unsigned long long)work[9],(unsigned long long)d[0],(unsigned long long)d[1],
++    (unsigned long long)d[2],(unsigned long long)d[3],(unsigned long long)d[4],(unsigned long long)d[5],(unsigned long long)d[6],
++    (unsigned long long)d[7],(unsigned long long)c.write_failures,(unsigned long long)c.rejected,(unsigned long long)c.read_failures,
++    (unsigned long long)c.evictions,(unsigned long long)d[9],(unsigned long long)work[6]);
++  else
++   row("V cache hit%llu miss%llu wr%llu | msg i%llu w%llu",(unsigned long long)work[7],(unsigned long long)work[8],(unsigned long long)work[9],(unsigned long long)work[5],
++    (unsigned long long)work[6]);
+  }
+  {
+   std::lock_guard<std::mutex> lock(gProblemLock);
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-12 17:09:52
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-12 17:10:18
+@@ -51,6 +51,10 @@
+     uint64_t driver_loads, driver_hits, driver_misses, driver_saves, driver_truncated, driver_mismatched, driver_unchanged;
+ };
+ bool nmb_device_shader_cache_stats(const NmbDevice *, struct NmbShaderCacheStats *);
++// kebab hj-0006: what nmb_device_shader_cache_stats() leaves out: function, compute pipeline and render pipeline hits and
++// misses (in that order, hits first), writes queued for the cache thread and written on the calling thread, bytes written,
++// lookups answered from the queue, and makings handed a loaded driver record that the driver found there.
++bool nmb_device_cache_detail(const NmbDevice *, uint64_t out[11]);
+ size_t nmb_last_warning(char *out, size_t size);
+ // kebab hj-0003: warning kind `index` (first seen first): count and first message; 0 past the last kind. Kinds past the kept six.
+ size_t nmb_warning_kind(size_t index, uint64_t *count, char *out, size_t size);
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-12 17:09:52
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-12 17:10:18
+@@ -346,6 +346,27 @@
+     })
+ }
+ 
++/// kebab hj-0006: what `nmb_device_shader_cache_stats` leaves out, into the caller's eleven words in the header's order.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_device_cache_detail(device: *const NmbDevice, out: *mut u64) -> bool {
++    guard(false, || {
++        if out.is_null() {
++            return Err("null cache detail".into());
++        }
++        let stats = get(device)?.0.shader_cache_statistics();
++        let words = [
++            stats.function_hits, stats.function_misses,
++            stats.compute_pipeline_hits, stats.compute_pipeline_misses,
++            stats.render_pipeline_hits, stats.render_pipeline_misses,
++            stats.writes_queued, stats.writes_on_thread, stats.written_bytes,
++            stats.queued_hits, stats.driver_data_found,
++        ];
++        // SAFETY: the header's eleven writable words.
++        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), out, words.len()) };
++        Ok(true)
++    })
++}
++
+ /// kebab hj-0003: warning kind `index`: its count into `*count` and its first message (code, then text) into `out` as a C string;
+ /// returns the message's length, 0 past the last kind. kebab hj-0004: `index` counts from the most counted kind; of kinds counted
+ /// alike, the one first seen latest comes first.
