@@ -3745,7 +3745,32 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **Run 128 crashed on the same path:** its frames 6–9 sit at the same offsets in the plug-in (`+0x416700`, `+0x446794`, `+0x51808`, `+0x1ea14` from a base of `0x1045c0000`).
   - Then RunningBoard killed SpringBoard (`backboardd respawn`) and backboardd came back as pid 759.
   - **The gray after a wallpaper change** (owner, before the freeze: "changed to a color one, gray for the first few pulls then normal after that"): every scaler copy after the change had content (the new colour, `bgra=254,171,115`, in both the 282 × 609 and the 94 × 203 copies). SpringBoard made the new backdrop only after the first pulls, so those showed the old one. Its snapshot came late; no empty copy this time.
-- **Next, to be asked: find the leak in the plug-in stack** (no phone needed): how metal2vulkan (`metal2vulkan_runtime`, in `NativeAdrenoMetal`) makes, submits and frees Vulkan command buffers and pools, and what else allocates device memory per frame or per encoder. Look for one not freed or reset after its work completes (an MTLCommandBuffer's completion, a deferred render encoder). Then a plug-in patch that frees them (hj-0005), with the census to show `live` staying flat. Turnip's failure on a refused allocation is a second, smaller fix: with the leak gone it should not be reached.
+- **The leak, found in the sources** (owner: "Yes, look for it"; read-only, the tree the plug-in is built from, `~/kebab/work/src/houji/.deps/metal2vulkan`, and houji's Turnip in `~/kebab/work/src/mesa`). **It is the runtime's spare command pools: a high-water mark that never goes down.**
+  - **metal2vulkan never releases a command pool while the device lives** (`metal2vulkan-runtime/src/spares.rs`, its module notes and `Spares::give_command_pool`, "Never released here"):
+    - a Metal command buffer takes a spare pool of its queue family, or makes one where none is free;
+    - when it completes, or is dropped, it gives the pool back with every Vulkan command buffer the pool ever made (`CommandPool::made`), and they are reused at the next take by their begin's implicit reset;
+    - giving back also makes the pool a secondary command buffer if it has none (`stock`), and a primary may be begun ahead (`begin_ahead`).
+  - So the device keeps as many pools as Metal command buffers were ever uncompleted at once (up to 64 a queue, `queue.rs`; the bridge gives every queue 64, `newCommandQueueWithMaxCommandBufferCount:` ignores its count). Each pool keeps as many Vulkan command buffers as its busiest user needed.
+  - The notes say why: it used to release a pool given back past 8 spares, or one that had made more than 64 command buffers. That was removed because `vkDestroyCommandPool` on NVIDIA's driver 615.71.09 sometimes never returned. That doesn't apply to Turnip.
+  - **Turnip turns each kept command buffer into kept memory objects** (`tu_cmd_buffer.cc`, `tu_cs.cc`):
+    - each command buffer has up to seven command streams, starting at 4,096 dwords (16 KiB), or 2,048 for the tile-store and sub streams;
+    - a stream that fills takes a new block twice the size;
+    - a reset keeps each stream's last, largest block (`tu_cs_reset`).
+
+    So a kept command buffer holds a 16 KiB block per stream it has used, or a 256 or 512 KiB one once grown. That is run 129's census: 2,637 of 16 KiB, then 32 KiB to 1 MiB in falling numbers.
+  - **Why the bursts:** a heavy stretch (swipes, many passes a frame, the GPU behind) keeps more command buffers uncompleted at once, and uses more Vulkan command buffers in each. That makes new pools and grows the old ones, and none of it is given back. Run 129's 1,000 allocations in 7 s came after quick swipes.
+  - **Not the cause:**
+    - houji's BO cache (`tu_knl_darwin.cc`, the plug-in's `BO reuse` row): 3,700 BOs put back, 3,404 reused, 187 evicted, 109 cached (28.5 MB), so it keeps little;
+    - the descriptor pools: bounded already, 256 spares and 2^18 descriptors.
+  - **The 1.06 GiB is something else:** the 17 objects between 16 and 64 MiB are the runtime's own memory blocks (`memory.rs`, `BLOCK_BYTES` 64 MiB), what its live buffers and textures are placed in. Few objects but most of the bytes; a separate question for later.
+- **Next, to be asked: hj-0005, a bound on the spare command pools** (the plug-in's metal2vulkan, `spares.rs` only).
+  - In `give_command_pool`, release the pool (`release_in_section`, as the descriptor pools past their bound already are) instead of keeping it:
+    - when 8 spares of its queue family are already kept;
+    - or when it has made more than 32 command buffers.
+  - What this restores: upstream's earlier behaviour, on the thread that completed the command buffer, with nothing of the pool pending (given back only once its work ended).
+  - What stays: the cost is a pool made anew after a heavy stretch (tens of microseconds). The kernel's limit of 4,096 stays as the tripwire.
+  - Then overlay generation 6 with the new plug-in, and a run used as run 129. The census should show backboardd's live objects falling back after bursts and staying far under 4,096.
+  - Turnip's crash on a refused allocation mid-recording (`tu_emit_subpass_begin`) is a second, smaller fix: with the bound it should not be reached.
   - **Later, the root of the boot-time black:** a faster first frame from the wallpaper extension. On a real iPhone X it would have drawn long before SpringBoard looks; here its first instance needs more than 5 s and the second draws nothing until a render session. The levers are the ones already listed for the low FPS: the GPU clock (asked first) and the first-use pipeline time.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
