@@ -3876,7 +3876,12 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Heat:** `CPU?` read 40–51 °C across TSENS0 with the CPUs busy at full speed, then 34–38 °C (run 130b idle: 30–33 °C). The guard did not act.
   - **The owner, with a photo of the app switcher:** "I do see some purple tint when an app is pushed to the left on the app switcher. And the safari tabs background is also purple now." In the photo, the card to the left (an App Store purchase sheet) is tinted purple; the Files and Settings cards beside it look normal. (The vertical green and magenta lines are the panel's own fault, as before.)
     - **Most likely not the clock:** houji's own desktop on this stack was rated with "a purple tint" and "purple shadows" before we used it (see the related-projects notes), and both places are dimmed or blurred layers, not ordinary content. A clock fault would more likely show as random corruption, faults or hangs, and there are none.
-    - **Not yet shown:** whether run 130b (305 MHz) tints the same places. The owner had not reported it there.
+    - **Settled by run 132: not the clock.** At 305 MHz the same places are purple.
+  - Run 131's last readings (555 s): unchanged since 380 s (the phone idle), no fault; sensors 31–34 °C, the Wi-Fi chip 32 °C.
+- **Run 132** (owner: "Yes, compare at 305"; run 130b's image `out/kebab-p118g6.img` on boot_b again, kernel 118, 305 MHz; `logs/p132.log`): generation 6 mounted, the chain's 21 steps passed, backboardd drew (65 command buffers by 285 s, no fault).
+  - **The owner: "Purple there too":** the app switcher's card pushed left and Safari's tab background are purple at 305 MHz as well. So the tint is a rendering fault of the stack (houji's "purple shadows"), not 0088's clock, and 587 MHz stays.
+  - **The purple tint joins the wallpapers** as rendering faults to look at after the speed. Both places are layers iOS dims or blurs; which Core Animation filter or blend comes out purple is the first question.
+- **Next, to be asked:** run 131's image (`out/kebab-p120g6l6.img`, 587 MHz) back on boot_b as the image to use, then the shader cache (why its misses are not written back).
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
