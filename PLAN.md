@@ -3488,7 +3488,7 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Cause or effect is open.** A slow first pull may make something time out and leave the sheet's image black; or a black boot may take another render path that makes heavier pipelines and longer GPU work. The counts cannot tell which. Runs 122 (normal) and 123 (black) are back-to-back boots of the same image with pulls at the same time after the boot, so their unified logs, compared format string by format string over the pulls, are the next thing to read.
 - **The unified logs of runs 122 (normal) and 123 (black)** (owner: "Yes, pull the logs"; pulled in run 123 over the console: Persist `011e`–`011f` and Special `012f`–`0130` for 122, Persist `0120`–`0121` and Special `0131`–`0132` for 123, timesync and `version.plist`, 36 MB as sent; the shared cache's strings and backboardd's format-string files reused from run 117's archive. `logs/p122archive`, `logs/p123archive`, on the Mac `~/kebab/logs/p122.logarchive` and `p123.logarchive`, all gitignored). 850,418 and 1,117,223 events. Compared with run 117's (black) as well. Only format strings, process and subsystem names, counts and gesture positions were read.
   - **The pulls:** backboardd's touch lines put them at 53–78 s after the log's first event in 122 and 82–106 s in 123, three bursts in each. The gestures were the same: every pull-down began at the top edge (y 24–39 pt) and every dismissal at the bottom edge (y 785–800 pt), at similar speeds.
-  - **What splits with the black: how SpringBoard takes the bottom-edge swipe back up.**
+  - **At first it looked as if SpringBoard took the bottom-edge swipe back up differently on the black boots** (lines in the pull window; three lines per gesture):
 
     | | 117 (black) | 122 (normal) | 123 (black) |
     |---|---|---|---|
@@ -3498,9 +3498,34 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     | `_dismissGestureChangedWithGestureRecognizer gestureProgress` | 111 | 22 | 118 |
     | icon animation completion groups | 22 | 1 | 20 |
 
-    On the black boots the sheet follows the finger back up (`Dismiss gesture`, a progress line each step, to 77–354 pt) and the home screen's icons animate in. On the normal boot the same swipe is the "addendum" recognizer's: it ends at 415–616 pt as a fling, with one icon animation in all. So identical swipes are taken by a different recognizer per boot. The heavier interactive path fits the black boots' longer pipelines and GPU spans; whether it also decides the pull-down's black is not known.
+    `Dismiss gesture` is the home-gesture system's (`SBHomeGesturePanGestureRecognizer`, `SBHomeGestureDismissableCoverSheetViewController`): the sheet follows the finger and the icons animate in. `Dismiss Addendum gesture` is a plain bottom-edge pan (`SBScreenEdgePanGestureRecognizer`) that flings the sheet away (20H392's SpringBoard.framework, from the shared cache extracted on the Mac earlier, read as data).
+  - **Refuted with three more boots** (owner, on run 123 15 minutes after the boot: **"Still black"**; the logs of 118b, 119 and 120 were still on the phone: Persist `0110`–`0115`, pulled the same way, `logs/p118barchive`, `p119archive`, `p120archive`). Gestures begun over each whole log:
+
+    | boot | sheet | pull-downs | `Dismiss gesture` | `Dismiss Addendum gesture` |
+    |---|---|---|---|---|
+    | 117 | black | 5 | 5 | 0 |
+    | 119 | black | 6 | 6 | 0 |
+    | 120 | black | 5 | 3 | 3 |
+    | 123 | black | 7 | 8 | 0 |
+    | 118b | normal | 5 | 3 | 2 |
+    | 122 | normal | 5 | 0 | 5 |
+
+    Both recognizers come on a black boot (120) and on a normal one (118b), so the recognizer does not decide the black. On run 123 the late pulls (15 minutes after the boot) were black like the early ones: **the black holds for the whole boot.**
+  - **Across all six boots, two lines are in every black boot and in no normal one** (by subsystem and format string over the whole log, and again by error-like message text). Both come at boot, before any pull:
+    - **SpringBoard did not take messages for over a second at 43–48 s:** an Accessibility client's 1 s send to `AXSpringBoardServer` timed out (`0x10004003`, a Mach send timeout), once or twice.
+    - **FrontBoard ignored a late registration** (`Ignoring invalid source registration for <pid>`) from SpringBoard's copy of the lock screen's wallpaper extension (WallpaperKit `CollectionsPoster`), 1–3 s after that copy was ended.
+    - The only other such entry is a launchd label carrying one Metal compiler client's pid (170); 60 to 80 processes are such clients each boot, and the service's use is alike (124 to 165 lines a boot).
+  - **The wallpaper extension, followed on all six boots** (FrontBoard's lines for SpringBoard's copies and their `PosterKit` scenes; scene identifiers compared only within a boot, not printed):
+    - Every boot starts SpringBoard's copy at 41–54 s, and FrontBoard ends the first one at its 5 s launch limit. On the black boots it had connected late (after 4.2–4.8 s) and was ended 0.2–1.2 s later (`workspace client connection invalidated`, in 117 `process exited`). On 122 it never connected (`launch failed`). 118b had both: a first copy that never connected, then a second ended 0.4 s after connecting, as on the black boots, but with no late registration after it. The next copy always lives.
+    - On every boot the poster scene that lives on is the one SpringBoard switches on and off during the pulls (432 to 1,030 activity changes from the first pull-down, black and normal alike). So the wallpaper scene is alive on the black boots.
+    - **Reading:** the two lines show a slower boot around 45–60 s on the black boots (SpringBoard stalled, the extension's copy ended in a later state), which fits their slower pipelines and GPU spans. They do not show what decides the black.
   - **Not different:** the start of a pull-down (its first 60 SpringBoard, BackBoard and PaperBoard lines, in the same order; the rest not compared); the lock state (`Now all the way locked`/`unlocked` 6/6/5, each pull-down locks and each dismissal unlocks); the processes FrontBoard starts during the pulls (widgets and daemons, different each time).
   - **Found on the way, not the black:** a CoreTelephony client (no modem here) retries its connection to its server in a loop after every boot: `Sending selectors to server`, `Updating selectors failed`, `Synchronous remote object proxy returned error`, all `NSCocoaErrorDomain` 4099. 10,600 times between 20 and 60 s in 122, 12,900 in 117, 42,100 between 20 and 100 s in 123 (up to about 800 a second). 117's pulls came after it ended as 122's did, so it does not decide the black; it is boot-time CPU and log load to remove later.
+- **Also ruled out on run 123 (black):**
+  - **The memory clock:** `DDR?` (read-only) shows what every boot shows, 1,555 MHz for the first 275 ms and no other level left since (so DDR sits at 1,353 MHz), and the same bandwidth: A55 memcpy 3,853 and read 5,237 MB/s, A77 memcpy 9,682 and read 18,661 MB/s (baseline 3,738 / 5,221 / 9,359 / 18,881).
+  - **The file-backed copies** (kinds 2–4): the same imports and the same few zero pages on black and normal boots (in the 31–32-import kind of 3–6 MB: 28, 42, 39 and 50 black; 35, 37 and 50 normal). The pinned shared memory (kind 1) has the same imports and sizes too (118b normal: 16 imports, 58,048 KiB, as 120 and 123 black).
+- **Where that leaves the black:** it is decided per boot, holds for the whole boot, is drawn with nothing dropped, and comes with slower pipeline making and GPU work. Run 116 found the sheet's memory (kind 1, shared from another process) 99 % zero when imported; 0082 pins it and reads it live. **Nothing checks whether those pinned pages still hold zeros when the GPU reads them**: `zero_pages` is counted only for copies. If they do on black boots, the other process's drawing lands in other pages than ours; if not, the black is made on the GPU side.
+  - **Next, to be asked:** a read-only kernel diagnostic: for each pinned read-only import, count the zero pages among the very pages the GPU reads (its `pa[]` list, read through the kernel's physical-address map; a pinned import has no kernel mapping of its own, and the flush works by physical address too) at pin time, at each `ACCEL?`, and when it is freed (the content at the end of its life), in the `ro kind` lines. Then one black and one normal boot.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
