@@ -1,0 +1,121 @@
+diff -ruN a/iokit/Kernel/arm/KebabGpuSurfaceNote.h b/iokit/Kernel/arm/KebabGpuSurfaceNote.h
+--- a/iokit/Kernel/arm/KebabGpuSurfaceNote.h	1970-01-01 08:00:00
++++ b/iokit/Kernel/arm/KebabGpuSurfaceNote.h	2026-12-12 14:39:32
+@@ -0,0 +1,18 @@
++/*
++ * kebab 0086: what kebab_gpu_surface_ready() (KebabNativeA650Surface.h, 0070) did for one surface, in its own
++ * header so the CPU scaler (KebabScalerWait.h) can read it without the GPU core's header. The includer brings
++ * the integer types.
++ */
++#ifndef KEBAB_GPU_SURFACE_NOTE_H
++#define KEBAB_GPU_SURFACE_NOTE_H
++
++struct kebab_gpu_surface_note {
++    uint32_t looked, dirty, apart, waited, flushed, marked, all, stuck, busy;
++    int32_t wait_error;
++    uint64_t fence, walk_us, wait_us, flush_us;
++};
++
++extern "C" int kebab_gpu_surface_ready(void *memory, uintptr_t kernel, uint64_t bytes, uint64_t budget_ns,
++    struct kebab_gpu_surface_note *note);
++
++#endif /* KEBAB_GPU_SURFACE_NOTE_H */
+diff -ruN a/iokit/Kernel/arm/KebabNativeA650Surface.h b/iokit/Kernel/arm/KebabNativeA650Surface.h
+--- a/iokit/Kernel/arm/KebabNativeA650Surface.h	2026-12-12 14:39:32
++++ b/iokit/Kernel/arm/KebabNativeA650Surface.h	2026-12-12 14:39:32
+@@ -49,11 +49,7 @@
+     KSF_APART = 0, KSF_SOME = 1, KSF_INSIDE = 2,
+ };
+ 
+-struct kebab_gpu_surface_note {
+-    uint32_t looked, dirty, apart, waited, flushed, marked, all, stuck, busy;
+-    int32_t wait_error;
+-    uint64_t fence, walk_us, wait_us, flush_us;
+-};
++#include "KebabGpuSurfaceNote.h"     /* kebab 0086: struct kebab_gpu_surface_note, for the scaler too */
+ 
+ static struct {
+     uint64_t calls, looked, apart, waits, timeouts, lost, stuck, busy, flushes, all, marked;
+diff -ruN a/iokit/Kernel/arm/KebabScalerWait.h b/iokit/Kernel/arm/KebabScalerWait.h
+--- a/iokit/Kernel/arm/KebabScalerWait.h	1970-01-01 08:00:00
++++ b/iokit/Kernel/arm/KebabScalerWait.h	2026-12-12 14:39:32
+@@ -0,0 +1,48 @@
++/*
++ * kebab 0086 (stage 3 step 5b): the CPU scaler waits for the GPU's writes to its source before it copies.
++ *
++ * Run 127: SpringBoard's snapshots of a new wallpaper were empty when the scaler copied them and had content
++ * 100 ms later; the GPU drew them after the copy. Apple's scaler waits for a surface's GPU writes; ours copied
++ * at once. Now kebab_gpu_surface_ready() runs on the source first, as for the framebuffer's swap (0077): it
++ * waits within KSC_GPU_WAIT_MS for the latest fence of the GPU's writes to the source's pages, then cleans and
++ * invalidates them. No GPU command, no register. Whatever it returns, the scaler copies.
++ *
++ * A line for every transfer (`KEBAB SCALER WAIT`), before its COLOUR line and with the same number.
++ * Included once, by KebabSoftwareScaler.cpp, after KebabScalerColour.h. KSC_HOST: the host test brings
++ * stand-ins for kebab_gpu_surface_ready(), kebab_gpu_dirty_now() and IOLog().
++ */
++#ifndef _KEBAB_SCALER_WAIT_H
++#define _KEBAB_SCALER_WAIT_H
++
++#include "KebabGpuSurfaceNote.h"
++
++enum { KSC_GPU_WAIT_MS = 200 };
++
++struct ksc_wait {
++    int result;
++    uint32_t dirty_before, dirty_after;     /* the GPU core's dirty imports (kuc_dirty, no lock) around the wait */
++    struct kebab_gpu_surface_note note;
++};
++
++/* The source's GPU writes waited for and its pages made the CPU's view; the caller copies whatever this says */
++static void
++ksc_source_wait(void *memory, uintptr_t kernel, uint64_t bytes, struct ksc_wait *w)
++{
++    memset(w, 0, sizeof(*w));
++    w->dirty_before = kebab_gpu_dirty_now();
++    w->result = kebab_gpu_surface_ready(memory, kernel, bytes, (uint64_t)KSC_GPU_WAIT_MS * 1000000ull, &w->note);
++    w->dirty_after = kebab_gpu_dirty_now();
++}
++
++static void
++ksc_wait_report(uint64_t seq, uint32_t sid, const struct ksc_wait *w)
++{
++    const struct kebab_gpu_surface_note *n = &w->note;
++    IOLog("KEBAB SCALER WAIT: n=%llu src=%u result=%d dirty=%u,%u looked=%u busy=%u imports=%u apart=%u fence=%llu "
++        "waited=%u,%lluus stuck=%u flushed=%u,%lluus marked=%u all=%u\n", (unsigned long long)seq, sid,
++        w->result, w->dirty_before, w->dirty_after, n->looked, n->busy, n->dirty, n->apart,
++        (unsigned long long)n->fence, n->waited, (unsigned long long)n->wait_us, n->stuck, n->flushed,
++        (unsigned long long)n->flush_us, n->marked, n->all);
++}
++
++#endif /* _KEBAB_SCALER_WAIT_H */
+diff -ruN a/iokit/Kernel/arm/KebabSoftwareScaler.cpp b/iokit/Kernel/arm/KebabSoftwareScaler.cpp
+--- a/iokit/Kernel/arm/KebabSoftwareScaler.cpp	2026-12-12 14:39:32
++++ b/iokit/Kernel/arm/KebabSoftwareScaler.cpp	2026-12-12 14:39:32
+@@ -15,6 +15,7 @@
+ #include "KebabScalerCore.h"
+ #include <kern/thread_call.h>
+ #include "KebabScalerColour.h"             /* kebab 0085 */
++#include "KebabScalerWait.h"               /* kebab 0086 */
+ extern "C" int kebab_scaler_start(IOService *provider);
+ 
+ class AppleM2ScalerCSCDriver : public IOService {
+@@ -194,13 +195,15 @@
+     if(si.format==KPF_W40A || di.format==KPF_W40A)
+         (void)ksc_source_opaque(&si,(const uint8_t *)(uintptr_t)sm->getVirtualAddress(),&alpha_rejected);
+     if(fCompleted<2)ksc_report_storage(&si,(const uint8_t *)(uintptr_t)sm->getVirtualAddress(),"source");
+-    {   /* kebab 0085: the source as the copy reads it */
+-        struct ksc_colour sc,dc;const uint32_t dirty=kebab_gpu_dirty_now();
++    {   /* kebab 0085: the source as the copy reads it; kebab 0086: once the GPU's writes to it are waited for */
++        struct ksc_colour sc,dc;struct ksc_wait w;
++        const uint64_t seq=__atomic_add_fetch(&ksc_transfers,1,__ATOMIC_RELAXED);
++        ksc_source_wait(s->memory,(uintptr_t)sm->getVirtualAddress(),sm->getLength(),&w);
+         ksc_colour_of(&si,(const uint8_t *)(uintptr_t)sm->getVirtualAddress(),&sc);
+         ksc_run(&plan,&si,&di,(const uint8_t *)(uintptr_t)sm->getVirtualAddress(),(uint8_t *)(uintptr_t)dm->getVirtualAddress());
+         ksc_colour_of(&di,(const uint8_t *)(uintptr_t)dm->getVirtualAddress(),&dc);
+-        const uint64_t seq=__atomic_add_fetch(&ksc_transfers,1,__ATOMIC_RELAXED);
+-        ksc_colour_report(seq,ksc_u32(q),&si,&sc,ksc_u32(q+4),&di,&dc,dirty);
++        ksc_wait_report(seq,ksc_u32(q),&w);
++        ksc_colour_report(seq,ksc_u32(q),&si,&sc,ksc_u32(q+4),&di,&dc,w.dirty_after);
+         ksc_later_add(s,&si,ksc_u32(q),seq);
+     }
+     if(fCompleted<2)ksc_report_storage(&di,(const uint8_t *)(uintptr_t)dm->getVirtualAddress(),"destination");
