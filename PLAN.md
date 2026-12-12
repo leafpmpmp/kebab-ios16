@@ -3763,13 +3763,51 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - houji's BO cache (`tu_knl_darwin.cc`, the plug-in's `BO reuse` row): 3,700 BOs put back, 3,404 reused, 187 evicted, 109 cached (28.5 MB), so it keeps little;
     - the descriptor pools: bounded already, 256 spares and 2^18 descriptors.
   - **The 1.06 GiB is something else:** the 17 objects between 16 and 64 MiB are the runtime's own memory blocks (`memory.rs`, `BLOCK_BYTES` 64 MiB), what its live buffers and textures are placed in. Few objects but most of the bytes; a separate question for later.
-- **Next, to be asked: hj-0005, a bound on the spare command pools** (the plug-in's metal2vulkan, `spares.rs` only).
-  - In `give_command_pool`, release the pool (`release_in_section`, as the descriptor pools past their bound already are) instead of keeping it:
-    - when 8 spares of its queue family are already kept;
-    - or when it has made more than 32 command buffers.
-  - What this restores: upstream's earlier behaviour, on the thread that completed the command buffer, with nothing of the pool pending (given back only once its work ended).
-  - What stays: the cost is a pool made anew after a heavy stretch (tens of microseconds). The kernel's limit of 4,096 stays as the tripwire.
-  - Then overlay generation 6 with the new plug-in, and a run used as run 129. The census should show backboardd's live objects falling back after bursts and staying far under 4,096.
+- **hj-0005: the spare command pools bounded again** (owner: "Yes, build hj-0005"; `local-changes/hj-0005-spare-command-pool-bound.patch`, 176 lines). Built on the Mac; nothing on the phone yet.
+  - **Where:** metal2vulkan-runtime's `spares.rs` (and its tests) only, in a copy of the assembly, `~/kebab/work/build/m2v-hj0005`. The assembly in houji's `.deps` is untouched; the copy's `.kebab-assembly.json` names the patch.
+  - **The change:** `Spares::give_command_pool` releases a pool given back instead of keeping it (`release_in_section`, as the descriptor pools past their bounds already are):
+    - where 8 spares of its queue family are kept already (`COMMAND_POOLS`);
+    - or where it made more than 32 command buffers, of both levels, a primary begun ahead counted (`COMMAND_BUFFERS`; the checks are `keeps` and `room_for`).
+  - **Details:**
+    - A pool that will be released is not stocked with a secondary first.
+    - The room is checked again under the spares' lock once the pool is stocked, so threads giving back at once keep no more than 8.
+    - A pool taken out to begin a primary ahead comes back unbounded, as before.
+    - The release runs on the thread that completed the command buffer, at the unchanged call sites (under the command buffer's own state lock, with no lock of the spares held). Nothing of the pool is pending there. A command buffer of it still recording may be freed with it: Vulkan asks only that none is pending.
+    - The comment at the call site ("never released on this thread") is in a file from houji's overlay and is left as it is; the module notes in `spares.rs` say what changed.
+  - **Host test** (`tools/host-tests/hj-0005-spares/`): the patched `spares.rs` compiled alone against stand-ins. `descriptor_arena.rs`'s `SetNeeds` and `Room` are lifted from the tree; the stand-in device records what is made, reset and released.
+    - It runs the runtime's own 9 spares tests, the new bound test among them.
+    - It adds 4 tests through `give_command_pool` itself:
+      - the 9th spare of a family is released and not stocked; another family's is kept; there is room again after a take;
+      - a pool past 32 is released with room left;
+      - an unsettled pool is kept and reset by its taker;
+      - 8 threads giving back 4,000 pools keep at most 8, and none is released twice.
+    - Results: 13 pass, no warnings, offline with Rust 1.98.0.
+    - The runtime's own test build was not run: it needs `metal2vulkan-devtools`, which the sparse assembly lacks, and fetching it is a download.
+  - **An unasked download, undone:**
+    - A first `cargo test` in the runtime copy made rustup install Rust 1.98.1, 455 MB from Rust's server. The tree's `rust-toolchain.toml` pins that version, and `CARGO_NET_OFFLINE` does not stop rustup.
+    - The owner chose to delete it ("Delete it, continue"); `rustup toolchain uninstall` left 1.98.0 as it was.
+    - Every cargo call now names `+1.98.0` and sets `RUSTUP_AUTO_INSTALL=0`.
+  - **The plug-in:** `build-metal.py` as for hj-0004, with `--runtime ~/kebab/work/build/m2v-hj0005`; output `~/kebab/work/build/metal-kebab5`; offline, and no toolchain installed.
+    - The build record differs from hj-0004's only in the runtime archive's hash (`f230a7d0…`) and the plug-in's.
+    - The same 2 warnings and the same 444 imports (the lists are identical).
+    - Info.plist, Turnip, `_CodeSignature/CodeResources` and the clients file are byte-identical.
+    - The dSYM has the new `room_for` and one more `keeps`.
+    - 24,943,760 bytes, cdhash `7890257a…`, SHA-256 `950be57d…`. Record `build-records/metal-build-5.json`.
+    - Its `runtime_id` is still the lock's (hj-0001's sparse path); the archive hash is what tells the two runtimes apart.
+  - **Owner module generation 5:** rebuilding generation 4 first gave it byte for byte. `work/payload/kernel.macho-app-owner5.trustcache`: 68,588 B, `d95194de…`, entries `7890257a…` and `e148c441…`. It passes the ValidTrustCaches port and differs from generation 4 only inside the owner module (34 bytes). Record `build-records/trust-bundle-owner5.json`.
+  - **Overlay generation 6:** generation 5's 8 entries with only the plug-in changed. Files 42,222,419 B; manifest 716 B (`9a1d16e0…`), stage record 64 B (`f8431720…`), blob 13,296,648 B (`84be6f09…`). On the phone: `/private/preboot/.hios-gpu-6`; generations 1–5 stay beside it. Record `build-records/gpu-overlay-6.json`.
+    - **Host test:** 0072's test as for generation 5, with generation 6's real files: 591 checks passed; staged, rechecked (`PASS (8 names listed)`) and mounted.
+  - **ADTs** (`build-records/adt-gpu-overlay6.json`), made as generation 5's from the same inputs. Each differs from generation 5's only inside the overlay records (71 and 35 bytes): staging `03bdad29…`, normal (switch 2) `a3135745…`.
+  - **Images** (kernel 118, owner module 5):
+    - **130a, staging:** `out/kebab-p118g6stage.img` (`69cbc99f…`, 88,797,184 B): run 121a's arguments with a fresh clock, on kernel 118. Records `payload-p118g6stage.json`, `boot-tail-p118g6stage.json`.
+    - **130b, normal:** `out/kebab-p118g6.img` (`b46c4a66…`, 74,199,040 B): run 129's image with the generation-6 ADT and owner module 5; the same kernel and arguments. Record `payload-p118g6.json`.
+    - The kill switch: run 129's image `out/kebab-p118g5.img` (generation 5 stays on Preboot).
+- **Next, to be asked: runs 130a and 130b.**
+  - 130a stages generation 6 and panics deliberately; 130b boots it.
+  - `ACCEL?` after the boot and every 3 minutes; it prints each connection's census (`conn N open` lines). The monitor watches the `peak`/`full`/`closed` lines, crashes and panics.
+  - The owner uses the phone as in run 129: pulls, quick swipes, the wallpaper.
+  - **Pass:** backboardd's live objects stay far under 4,096 and fall back after bursts (run 129: 1,132 at 202 s, 2,728 at 382 s, full at 577 s), with no RUNTIME EXIT.
+  - The plug-in's `commit-to-complete` against run 129's (mean 68 ms) tells whether making pools anew costs anything visible.
   - Turnip's crash on a refused allocation mid-recording (`tu_emit_subpass_begin`) is a second, smaller fix: with the bound it should not be reached.
   - **Later, the root of the boot-time black:** a faster first frame from the wallpaper extension. On a real iPhone X it would have drawn long before SpringBoard looks; here its first instance needs more than 5 s and the second draws nothing until a render session. The levers are the ones already listed for the low FPS: the GPU clock (asked first) and the first-use pipeline time.
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.

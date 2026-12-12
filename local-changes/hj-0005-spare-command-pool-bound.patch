@@ -1,0 +1,176 @@
+diff -ruN a/crates/metal2vulkan-runtime/src/spares.rs b/crates/metal2vulkan-runtime/src/spares.rs
+--- a/crates/metal2vulkan-runtime/src/spares.rs	2026-12-12 15:44:06
++++ b/crates/metal2vulkan-runtime/src/spares.rs	2026-12-12 15:44:06
+@@ -17,6 +17,13 @@
+ //!   buffer; on NVIDIA's driver 615.71.09 that `vkDestroyCommandPool` intermittently never returned
+ //!   (the driver spinning, with its own `[vkrt] Analysis` thread), so the command buffer never
+ //!   completed and its queue stalled.
++//! - **kebab hj-0005: bounded again, for Turnip.** A pool given back is released instead of kept,
++//!   on the thread giving it back, where [`COMMAND_POOLS`] spares of its queue family are kept
++//!   already, or where it made more than [`COMMAND_BUFFERS`] command buffers ([`keeps`]). Turnip
++//!   keeps each command stream's last block through a command buffer's reset (`tu_cs_reset`), so
++//!   every kept command buffer holds one to seven of the device's memory objects, 16 KiB and up:
++//!   a window server's bursts left thousands of them for good (kebab run 129: 4,052 made, 217
++//!   freed, the kernel's table of 4,096 full in under 10 minutes). The hang above is NVIDIA's.
+ //! - **Descriptor pools are bounded.** At most [`DESCRIPTOR_POOLS`] descriptor pools of at most
+ //!   [`DESCRIPTORS`] descriptors together; a descriptor pool given back past them releases the
+ //!   oldest spares first, so the spares follow the shapes in use. The descriptors bound the
+@@ -116,6 +123,14 @@
+ /// The most descriptors the spare descriptor pools hold together.
+ pub(super) const DESCRIPTORS: u64 = 1 << 18;
+ 
++/// kebab hj-0005: the most spare command pools a device keeps of each queue family (the module
++/// docs): the former bound.
++pub(super) const COMMAND_POOLS: usize = 8;
++
++/// kebab hj-0005: the most command buffers a spare command pool may have made, of both levels,
++/// a primary begun ahead counted (the module docs).
++pub(super) const COMMAND_BUFFERS: usize = 32;
++
+ /// The index of `level`'s list in a [`CommandPool`]: primary 0, secondary 1.
+ fn level_index(level: vk::CommandBufferLevel) -> usize {
+     usize::from(level == vk::CommandBufferLevel::SECONDARY)
+@@ -175,6 +190,11 @@
+     pub(super) fn handed_out(&self) -> usize {
+         self.handed[0] + self.handed[1]
+     }
++    /// kebab hj-0005: the command buffers made from the pool, of both levels, a primary begun
++    /// ahead among them.
++    pub(super) fn command_buffers(&self) -> usize {
++        self.made[0].len() + self.made[1].len() + usize::from(self.begun.is_some())
++    }
+ 
+     /// `buffer`, of `level`, was just made from the pool, and is handed out.
+     pub(super) fn made(&mut self, level: vk::CommandBufferLevel, buffer: vk::CommandBuffer) {
+@@ -336,7 +356,9 @@
+     /// submitted: nothing of it is pending, and nothing else holds it; `settled` where the
+     /// command buffer completed and ended every command buffer of it handed out, so none is
+     /// recording (the module docs). A pool that made no secondary command buffer makes one
+-    /// first. Never released here.
++    /// first. kebab hj-0005: released here instead, with no lock of the spares held, where the
++    /// spares would not keep it ([`keeps`]; checked again once it is stocked, as another thread
++    /// may have given one back meanwhile).
+     pub(super) fn give_command_pool(
+         &self,
+         device: &DeviceShared,
+@@ -344,8 +366,19 @@
+         settled: bool,
+     ) {
+         pool.recording = !settled;
+-        pool.stock(device);
+-        keep_command_pool(&mut lock(&self.command_pools), pool);
++        if keeps(&lock(&self.command_pools), &pool) {
++            pool.stock(device);
++            let mut pools = lock(&self.command_pools);
++            if room_for(&pools, pool.family) {
++                keep_command_pool(&mut pools, pool);
++                return;
++            }
++        }
++        // SAFETY: nothing of the pool is pending (its command buffer's work ended, or it was
++        // never submitted), and nothing else holds it; a command buffer of it still recording may
++        // be freed with it (`VUID-vkDestroyCommandPool-commandPool-00041` asks only that none is
++        // pending).
++        unsafe { release_in_section(device, pool.raw) };
+     }
+ 
+     /// Begin a primary ahead in the spare command pool `raw` of `device`, where it is still a
+@@ -474,9 +507,24 @@
+ }
+ 
+ /// Keep `pool` among the spare command pools `pools`, newest last: every one, however many
+-/// command buffers it made and however many spares there are (the module docs).
++/// command buffers it made and however many spares there are (the module docs). kebab hj-0005:
++/// [`Spares::give_command_pool`] asks [`keeps`] first; a pool taken out to begin a primary ahead
++/// comes back here unasked.
+ pub(super) fn keep_command_pool(pools: &mut Vec<CommandPool>, pool: CommandPool) {
+     pools.push(pool);
++}
++
++/// kebab hj-0005: whether the spare command pools `pools` hold fewer than [`COMMAND_POOLS`] made
++/// for queue family `family`.
++pub(super) fn room_for(pools: &[CommandPool], family: u32) -> bool {
++    pools.iter().filter(|kept| kept.family == family).count() < COMMAND_POOLS
++}
++
++/// kebab hj-0005: whether `pool`, given back, is kept among the spare command pools `pools`: it
++/// made at most [`COMMAND_BUFFERS`] command buffers, and they have room for its queue family
++/// ([`room_for`]). Otherwise it is released.
++pub(super) fn keeps(pools: &[CommandPool], pool: &CommandPool) -> bool {
++    pool.command_buffers() <= COMMAND_BUFFERS && room_for(pools, pool.family)
+ }
+ 
+ /// The newest of the spare descriptor pools `pools` (oldest first) with room for one set of
+diff -ruN a/crates/metal2vulkan-runtime/src/tests/spares.rs b/crates/metal2vulkan-runtime/src/tests/spares.rs
+--- a/crates/metal2vulkan-runtime/src/tests/spares.rs	2026-12-12 15:44:06
++++ b/crates/metal2vulkan-runtime/src/tests/spares.rs	2026-12-12 15:44:06
+@@ -3,8 +3,9 @@
+ 
+ use crate::descriptor_arena::{Room, SetNeeds};
+ use crate::spares::{
+-    keep_command_pool, keep_descriptor_pool, take_command_pool, take_descriptor_pool,
+-    take_to_begin, CommandPool, DescriptorPool, DESCRIPTORS, DESCRIPTOR_POOLS,
++    keep_command_pool, keep_descriptor_pool, keeps, room_for, take_command_pool,
++    take_descriptor_pool, take_to_begin, CommandPool, DescriptorPool, COMMAND_BUFFERS,
++    COMMAND_POOLS, DESCRIPTORS, DESCRIPTOR_POOLS,
+ };
+ use ash::vk::{self, Handle};
+ use std::collections::VecDeque;
+@@ -163,6 +164,8 @@
+ /// Every command pool given back is kept, past the former bounds too (8 spares, and a pool that
+ /// made more than 64 command buffers, each released on the completing handler thread before),
+ /// and each is taken again, newest first: the runtime never releases one while the device lives.
++/// kebab hj-0005: `keep_command_pool` itself still keeps every one; the bounds are asked before it
++/// (`keeps`, below).
+ #[test]
+ fn every_command_pool_given_back_is_kept() {
+     let mut pools = Vec::new();
+@@ -283,4 +286,48 @@
+     assert!(take_to_begin(&mut pools, vk::CommandPool::from_raw(1)).is_none());
+     assert!(take_to_begin(&mut pools, vk::CommandPool::from_raw(3)).is_none());
+     assert_eq!(pools.len(), 2, "a pool that may not begin one stays");
++}
++
++/// kebab hj-0005: a pool given back is kept only while fewer than `COMMAND_POOLS` spares of its
++/// queue family are kept, and only where it made at most `COMMAND_BUFFERS` command buffers, its
++/// secondary and a primary begun ahead counted; another family's spares leave room, and a spare
++/// taken makes room again.
++#[test]
++fn a_command_pool_given_back_is_kept_within_the_bounds() {
++    let mut pools = Vec::new();
++    for n in 0..COMMAND_POOLS as u64 {
++        let pool = CommandPool::new(vk::CommandPool::from_raw(n + 1), 0);
++        assert!(keeps(&pools, &pool), "spare {n} kept");
++        keep_command_pool(&mut pools, pool);
++    }
++    let past = CommandPool::new(vk::CommandPool::from_raw(100), 0);
++    assert!(!room_for(&pools, 0));
++    assert!(!keeps(&pools, &past), "past the spares of its family");
++    let other = CommandPool::new(vk::CommandPool::from_raw(101), 1);
++    assert!(keeps(&pools, &other), "another family's spares leave room");
++    keep_command_pool(&mut pools, other);
++    assert!(!keeps(&pools, &past), "still past them");
++    let taken = take_command_pool(&mut pools, 0).expect("a spare of family 0");
++    assert_eq!(taken.raw, vk::CommandPool::from_raw(COMMAND_POOLS as u64));
++    assert!(keeps(&pools, &past), "room again once one is taken");
++
++    let mut large = CommandPool::new(vk::CommandPool::from_raw(200), 1);
++    for n in 0..COMMAND_BUFFERS as u64 - 1 {
++        large.made(
++            vk::CommandBufferLevel::PRIMARY,
++            vk::CommandBuffer::from_raw(n + 1),
++        );
++    }
++    large.stock_secondary(vk::CommandBuffer::from_raw(1000));
++    assert_eq!(large.command_buffers(), COMMAND_BUFFERS);
++    assert!(keeps(&pools, &large), "at the bound");
++    large.begun = Some(vk::CommandBuffer::from_raw(1001));
++    assert_eq!(large.command_buffers(), COMMAND_BUFFERS + 1);
++    assert!(!keeps(&pools, &large), "a primary begun ahead counts");
++    large.begun = None;
++    large.made(
++        vk::CommandBufferLevel::SECONDARY,
++        vk::CommandBuffer::from_raw(1002),
++    );
++    assert!(!keeps(&pools, &large), "past the bound");
+ }

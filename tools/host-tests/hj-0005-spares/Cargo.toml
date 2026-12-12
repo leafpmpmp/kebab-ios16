@@ -1,0 +1,13 @@
+[package]
+name = "hj0005-spares"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+ash = { version = "=0.38.0", default-features = false, features = ["std"] }
+
+[workspace]
