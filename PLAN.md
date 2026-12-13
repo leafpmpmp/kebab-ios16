@@ -4398,11 +4398,28 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - Two busy loops: Mesa's ANY wait over emulated timelines spins with no sleep (`vk_sync.c:411`), used by metal2vulkan's scheduler for up to 100 ms (`scheduler/mod.rs:1036`). Turnip's ANY wait polls with `usleep(200)`.
     - Turnip's 1 ms slices could be longer: our decoder drops the connection lock before it waits (`KebabGpuAbiDecoder.h:586`), and the kernel's wait holds no lock while it sleeps.
   - **What this means:** the GPU's own time is the lever (it also sets the queueing), and two causes in it are each plausibly several ms: the per-overlap flush and the shadow copies. The completion path costs a few ms at most.
+- **hj-0009 built: the plug-in answers Turnip's linear pitch** (owner: "Yes, build hj-0009"; `local-changes/hj-0009-plugin-turnip-linear-alignment.patch`, 133 lines, on top of hj-0007; the runtime is hj-0005's copy, unchanged). Built on the Mac; nothing on the phone yet.
+  - **The rule** (Mesa's `fd6_layout.c`, read as data): a linear image whose layout the caller gives is refused unless its pitch is a multiple of 64 bytes for a texel of up to 4 bytes, 128 for 8 and 256 for 16 (another size as its next power of two).
+  - **The bridge** (`NativeMetalObjects.rs`):
+    - `minimumLinearTextureAlignmentForPixelFormat:` answers the runtime's 16 bytes raised to that pitch for the format's texel. The texel is the Vulkan format's block that the runtime holds a texture over a buffer in (`metal2vulkan::metal::format::byte_format`). `A8Unorm`'s first candidate is a 1-byte format either way.
+    - The device's alignment counts, which name no format (`deviceLinearTextureAlignmentBytes`, `linearTextureAlignmentBytes`, `iosurfaceTextureAlignmentBytes`, `iosurfaceReadOnlyTextureAlignmentBytes`, and the bridge's own `deviceLinearReadOnlyTextureAlignmentBytes`), answer 128. That covers texels up to 8 bytes (`RGBA16Float`).
+    - Which of these Core Animation reads is not known, so all of them change.
+  - **The frontend** counts how often each is asked: `LA f d l s r o` at the end of the `DC` row (`f` per format, then the five counts in that order). A function-local static, not `std::call_once`, so the imports stay those of build 7.
+  - **Host test** (`tools/host-tests/hj-0009-align/`): `build.sh` copies the patched bridge's marked block and runs `test.rs` against `fd6_layout.c`'s rule written out. Four tests pass: known sizes; for texels of 1 to 32 bytes and widths up to 4,096, rows at the answer are taken and half of it is refused for some width; run 120's 1080-pixel rows and the 1125-pixel ones; the counts. Six mutants all fail it.
+  - **The plug-in:** `metal-kebab8`, offline, Rust 1.98.0 only. Only the plug-in's and the runtime archive's hashes differ from build 7. The same 3 warnings, the same 444 imports and 7,240 exports. Info.plist, Turnip, CodeResources and the clients file unchanged. 24,960,480 bytes, cdhash `987fe2ed…`, SHA-256 `719c6912…`. Record `build-records/metal-build-8.json`.
+  - **Owner module generation 8:** generation 7 rebuilt byte for byte first. `work/payload/kernel.macho-app-owner8.trustcache`: 68,588 B, `10950b7b…`, entries `987fe2ed…` and `e148c441…`, ValidTrustCaches port passed, 36 bytes from generation 7, all in the owner module; Apple's three modules unchanged. Record `build-records/trust-bundle-owner8.json`.
+  - **Overlay generation 9:** generation 8's 8 entries with only the plug-in changed. Files 42,239,139 B; manifest `faf0cfa1…`, stage record `7d5324ac…`, blob 13,301,161 B (`9ec96b2a…`). On the phone `/private/preboot/.hios-gpu-9`. 0072's host test on its real files: 591 passed. Record `build-records/gpu-overlay-9.json`.
+  - **ADTs** (`build-records/adt-gpu-overlay9.json`), from generation 8's inputs: staging `2f244df1…`, normal (switch 2) `7b30ba5c…`, with `hios-gpu-level` = 6 `124325b8…`.
+  - **Images** (kernel 125, owner module 8):
+    - **145a, staging:** `out/kebab-p125g9stage.img` (`8caef2c2…`, 88,801,280 B): run 136a's arguments with a fresh clock. Records `payload-p125g9stage.json`, `boot-tail-p125g9stage.json`.
+    - **145b, normal:** `out/kebab-p125g9l6.img` (`d3348d9b…`, 74,199,040 B): run 144's image with the generation-9 ADT and owner module 8; the same kernel and arguments. Record `payload-p125g9l6.json`.
+    - The kill switch: run 144's image `out/kebab-p125g8l6.img` (generation 8 stays on Preboot).
 - **Next, to be asked (speed):**
-  - **hj-0009: the plug-in answers `minimumLinearTextureAlignmentForPixelFormat:` with at least Turnip's linear pitch** (64 bytes, 128 for 8-byte pixels) in `device_answer` (`NativeMetalObjects.rs:850`).
-    - If Core Animation lays its rows by the answer (closed source; the run tells), the pitch refusals (`TS pi`) go to near 0, and so do most shadows and their copies.
-    - Read on the phone: `TS`/`TC`, the GPU span and commit-to-complete, against run 144.
-    - It changes which textures are copied in the command stream, so the run is asked first. houji's scanout presenter already handles a stride off the answer with row copies.
+  - **Runs 145a and 145b: hj-0009 on the phone.**
+    - 145a stages generation 9 to Preboot (`WRITTEN`, `PASS`, then the deliberate panic), as 136a did.
+    - 145b boots the normal image; then `ACCEL?` at boot, the owner's use as in run 144, and `ACCEL?` again.
+    - Read: `LA` (whether the answers are asked at all), `TS pi` (pitch refusals; run 144: 177 at boot, 897 after use), `TP sh`, `TC` copies and texels in per command buffer, the GPU span and commit-to-complete, and the screen.
+    - The GPU runs fewer copies, so the run is asked first.
   - **A Turnip overlay change: no per-overlap flush for a draw whose fragment shader reads no attachment.** The fetching draws keep it.
     - The shader's own "reads an input attachment" fact is to be found before the design.
     - A change of one register value per draw in the command stream, with a correctness risk for fetching draws, so it is asked first. An A/B run against hj-0009's.

@@ -1,0 +1,17 @@
+{
+  "out": "out/kebab-p125g9stage.img",
+  "bytes": 88801280,
+  "sha256": "8caef2c20447e6f47ff1f32cb432ac18b39d0a2ae8ef3f0c47f4d8362403df7b",
+  "image": {
+    "file": "out/kebab-p125g9stage-base.img",
+    "bytes": 74199040,
+    "sha256": "1421a75d7117f5cbb837bf0dc96246b86eb6649b0eee0f7a3f915821bc2e09c7"
+  },
+  "blob": {
+    "file": "work/gpu-overlay/gpu-overlay-9.zlib",
+    "bytes": 13301161,
+    "sha256": "9ec96b2a46116c5905c5b4536ed84d08a34ffd206e63a85685f78c553648f2d7",
+    "offset": 75497472
+  },
+  "partition_bytes": 100663296
+}

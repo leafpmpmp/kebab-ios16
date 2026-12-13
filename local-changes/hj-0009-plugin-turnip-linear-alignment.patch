@@ -1,0 +1,133 @@
+diff --git a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+index db95ec1..f682d2d 100644
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -1836,7 +1836,17 @@ - (NSUInteger)requiredLinearTextureBytesPerRowForDescriptor:(MTLTextureDescripto
+ // Failures still log and retry; the bounded cache does not change answers when full. Runtime calls never hold the cache lock.
+ static std::unordered_map<SEL,uint64_t> gAnswers;
+ static std::atomic<uint64_t> gAnswerHits{0},gAnswerMisses{0},gAnswerEntries{0};
+-static NSUInteger countAnswer(id,SEL cmd) {return (NSUInteger)gAnswers.at(cmd);}
++// kebab hj-0009: how often each linear alignment answer is asked (the bridge raises them to Turnip's pitch): the per-format query,
++// then the device's counts deviceLinear, linear, iosurface, iosurfaceReadOnly and deviceLinearReadOnly
++static std::atomic<uint64_t> gAlignmentAsks[6];
++static const char *const kAlignmentSelectors[6]={"minimumLinearTextureAlignmentForPixelFormat:","deviceLinearTextureAlignmentBytes",
++ "linearTextureAlignmentBytes","iosurfaceTextureAlignmentBytes","iosurfaceReadOnlyTextureAlignmentBytes","deviceLinearReadOnlyTextureAlignmentBytes"};
++static void countAlignmentAsk(SEL cmd) {
++ struct Sels {SEL s[6];};
++ static const Sels sels=[]{Sels v{};for(int i=0;i<6;i++)v.s[i]=sel_registerName(kAlignmentSelectors[i]);return v;}();
++ for(int i=0;i<6;i++)if(cmd==sels.s[i]){gAlignmentAsks[i].fetch_add(1,std::memory_order_relaxed);return;}
++}
++static NSUInteger countAnswer(id,SEL cmd) {countAlignmentAsk(cmd);return (NSUInteger)gAnswers.at(cmd);}
+ static BOOL flagAnswer(id,SEL cmd) {return gAnswers.at(cmd)!=0;}
+ static uint64_t askAnswer(SEL cmd,NSUInteger arg) {
+  static std::mutex lock;
+@@ -1859,7 +1869,7 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg) {
+  }
+  return value;
+ }
+-static NSUInteger countArgAnswer(id,SEL cmd,NSUInteger arg) {return (NSUInteger)askAnswer(cmd,arg);}
++static NSUInteger countArgAnswer(id,SEL cmd,NSUInteger arg) {countAlignmentAsk(cmd);return (NSUInteger)askAnswer(cmd,arg);}
+ static BOOL flagArgAnswer(id,SEL cmd,NSUInteger arg) {return askAnswer(cmd,arg)!=0;}
+ static void installAnswers(Class cls) {
+  uint32_t kind=0;
+@@ -2201,8 +2211,12 @@ static size_t native_bridge_metal_formats_locked(char *out,size_t size) {
+     (unsigned long long)dp[7],(unsigned long long)dp[8],(unsigned long long)dp[9]);
+    row("DS cgp%llu cgs%llu ut%llu si%llu sd%llu tsd%llu us%llu",(unsigned long long)dp[10],(unsigned long long)dp[11],(unsigned long long)dp[12],
+     (unsigned long long)dp[13],(unsigned long long)dp[14],(unsigned long long)dp[15],(unsigned long long)dp[16]);
+-   row("DC dg%llu dw%llu dsk%llu chm%llu chr%llu cin%llu csk%llu",(unsigned long long)dp[17],(unsigned long long)dp[18],(unsigned long long)dp[19],
+-    (unsigned long long)dp[20],(unsigned long long)dp[21],(unsigned long long)dp[22],(unsigned long long)dp[23]);
++   // kebab hj-0009: LA, the linear alignment answers' asks (gAlignmentAsks: f per format, d l s r o the counts)
++   row("DC dg%llu dw%llu dsk%llu chm%llu chr%llu cin%llu csk%llu LA f%llu d%llu l%llu s%llu r%llu o%llu",(unsigned long long)dp[17],
++    (unsigned long long)dp[18],(unsigned long long)dp[19],(unsigned long long)dp[20],(unsigned long long)dp[21],(unsigned long long)dp[22],
++    (unsigned long long)dp[23],(unsigned long long)gAlignmentAsks[0].load(),(unsigned long long)gAlignmentAsks[1].load(),
++    (unsigned long long)gAlignmentAsks[2].load(),(unsigned long long)gAlignmentAsks[3].load(),(unsigned long long)gAlignmentAsks[4].load(),
++    (unsigned long long)gAlignmentAsks[5].load());
+   }
+  }
+  {
+diff --git a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+index 5ffd4d7..7efac69 100644
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+@@ -805,12 +805,53 @@ pub extern "C" fn nmb_device_family_waivers(device: *const NmbDevice, out: *mut
+     })
+ }
+ 
++// kebab hj-0009 begin: linear alignment
++/// The pitch Turnip takes a linear image's rows at where the caller lays them out (an explicit layout, `fdl6_layout_image()` in
++/// Mesa's fd6_layout.c): 64 bytes for a texel of up to 4 bytes, 128 for 8 and 256 for 16; a texel of another size as the next power
++/// of two's, its pitch alignment shift being that power's. 0 for no texel. A texture over a buffer whose rows lie at less is refused
++/// by Turnip and made a shadow by the runtime, which every command buffer reading it copies in whole.
++fn turnip_linear_pitch(texel_bytes: u64) -> u64 {
++    if texel_bytes == 0 {
++        return 0;
++    }
++    let shift = if texel_bytes.is_power_of_two() {
++        texel_bytes.trailing_zeros().saturating_sub(2)
++    } else {
++        texel_bytes.next_power_of_two().trailing_zeros()
++    };
++    64u64 << shift
++}
++
++/// The device's linear alignment counts, which name no format: the pitch for texels of up to 8 bytes, so that rows of the 8-byte
++/// formats the render server uses (`RGBA16Float`) lie where Turnip takes them too.
++const TURNIP_LINEAR_PITCH_ANY: u64 = 128;
++
++/// Whether `c` is one of the device's linear alignment counts.
++fn linear_alignment_count(c: PrivateCount) -> bool {
++    matches!(
++        c,
++        PrivateCount::DeviceLinearTextureAlignmentBytes
++            | PrivateCount::LinearTextureAlignmentBytes
++            | PrivateCount::IosurfaceTextureAlignmentBytes
++            | PrivateCount::IosurfaceReadOnlyTextureAlignmentBytes
++    )
++}
++// kebab hj-0009 end
++
++/// The bytes of one texel of `format` in the Vulkan format the runtime holds a texture over a buffer in (its own `texel_bytes`,
++/// `buffer_texture.rs`); 0 without one. (kebab hj-0009)
++fn linear_texel_bytes(format: PixelFormat) -> u64 {
++    metal2vulkan::metal::format::byte_format(format).and_then(|f| f.block()).map_or(0, |b| u64::from(b.size))
++}
++
+ fn device_answer(device: &NmbDevice, selector: &str, arg: u64) -> Result<u64, String> {
+     let d = &device.0;
+     let p = d.properties();
+     let none = || format!("the device has no answer for {selector}");
+     if let Some(c) = PrivateCount::ALL.into_iter().find(|c| c.selector() == selector) {
+-        return device.private().count(c).value().ok_or_else(none);
++        let value = device.private().count(c).value().ok_or_else(none)?;
++        // kebab hj-0009: at least Turnip's linear pitch, where the runtime answers Apple's 16 bytes
++        return Ok(if linear_alignment_count(c) { value.max(TURNIP_LINEAR_PITCH_ANY) } else { value });
+     }
+     if let Some(f) = PrivateFlag::ALL.into_iter().find(|f| f.selector() == selector) {
+         return device.private().flag(f).value().map(u64::from).ok_or_else(none);
+@@ -830,7 +871,7 @@ fn device_answer(device: &NmbDevice, selector: &str, arg: u64) -> Result<u64, St
+         // own loads need.
+         "minConstantBufferAlignmentBytes" => 4,
+         "deviceLinearReadOnlyTextureAlignmentBytes" => {
+-            device.private().count(PrivateCount::DeviceLinearTextureAlignmentBytes).value().ok_or_else(none)?
++            device.private().count(PrivateCount::DeviceLinearTextureAlignmentBytes).value().ok_or_else(none)?.max(TURNIP_LINEAR_PITCH_ANY)
+         }
+         "areRasterOrderGroupsSupported" | "supportsRasterOrderGroups" => gap(p.are_raster_order_groups_supported())?,
+         "isDepth24Stencil8PixelFormatSupported" => gap(p.is_depth24_stencil8_pixel_format_supported())?,
+@@ -847,9 +888,14 @@ fn device_answer(device: &NmbDevice, selector: &str, arg: u64) -> Result<u64, St
+         }
+         "supportsYCBCRFormats12" => format_supported(PixelFormat::YCBCR124202P) as u64,
+         "supportsYCBCRPackedFormats12" => format_supported(PixelFormat::YCBCR124202PPACKED) as u64,
+-        "minimumLinearTextureAlignmentForPixelFormat:" => p
+-            .minimum_linear_texture_alignment_for_pixel_format(raw::<PixelFormat>(arg, "pixel format")?)
+-            .map_err(e("minimum linear texture alignment"))?,
++        // kebab hj-0009: the runtime's 16 bytes raised to Turnip's pitch for the format's texel, so that a caller laying its rows by
++        // the answer lays them where Turnip takes the texture in place
++        "minimumLinearTextureAlignmentForPixelFormat:" => {
++            let format = raw::<PixelFormat>(arg, "pixel format")?;
++            p.minimum_linear_texture_alignment_for_pixel_format(format)
++                .map_err(e("minimum linear texture alignment"))?
++                .max(turnip_linear_pitch(linear_texel_bytes(format)))
++        }
+         "supportsTextureSampleCount:" => gap(p.supports_texture_sample_count(arg))?,
+         "supportsVertexAmplificationCount:" => gap(p.supports_vertex_amplification_count(arg))?,
+         "supportsRasterizationRateMapWithLayerCount:" => gap(p.supports_rasterization_rate_map_with_layer_count(arg))?,
