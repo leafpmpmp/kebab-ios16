@@ -4368,13 +4368,49 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **The kernel's own steps are fast:** 0.14 ms from the interrupt to the retirement, 0.15 ms more to wake a blocked waiter.
   - **The remaining 5 ms or so** is before the kernel (commit to submission, about 1 ms) and after it: completions are mostly found by polls, 9.5 ms after the retirement on average. How many of those polls stand between a retirement and its completion handler isn't known from the kernel's side.
   - **So the lever is the GPU's own time:** 20 ms a command buffer of about 60 draws, in Turnip's sysmem mode (`TU_DEBUG=sysmem,nocb`, forced by our plug-in, as houji's), at the top clock (587 MHz). Shorter GPU work also shortens the queue behind it.
+- **Where the GPU's 20 ms goes, researched from source** (owner: "Yes, research"; no phone step; the phone stays in run 144). Turnip with houji's overlay (`~/kebab/work/build/turnip-src`), metal2vulkan as built (`m2v-hj0005`), houji's plug-in (`build/houji`), all read as data.
+  - **What a command buffer draws** (`ACCEL?` row 0, run 144's use less its boot): 7.5 render passes, 2.2 of them full-screen, 60 draws, 0.5 blits, no compute. Passes are up to 2.75 M pixels, the iPhone X's 1125 x 2436.
+  - **Every draw in a colour pass flushes per overlap.**
+    - metal2vulkan makes every colour pass a framebuffer-fetch pass on a device with `rasterizationOrderColorAttachmentAccess` (`render_pass.rs:1799`, `framebuffer_fetch.rs:112`), which Turnip offers (`tu_device.cc:817`).
+    - So every pipeline in it carries `RASTERIZATION_ORDER_ATTACHMENT_ACCESS` (`pipeline/graphics.rs:1048`), whether or not its shader reads the attachment. Turnip also counts the pass a feedback loop.
+    - In sysmem mode Turnip then sets `GRAS_SC_CNTL.single_prim_mode = FLUSH_PER_OVERLAP_AND_OVERWRITE` for each draw (`tu_pipeline.cc:3787`). Only A7xx GPUs skip this (`has_coherent_ubwc_flag_caches`, `freedreno_devices.py:788` in `a7xx_base`).
+    - Overlapping primitives are then drawn one after another, each written through. A compositor stacks overlapping layers, so this is plausibly a large share of the 20 ms. Not measured.
+    - houji's device is an A7xx, so their "autotune felt no different" need not hold here.
+  - **Textures re-copied on the GPU for every command buffer.**
+    - metal2vulkan answers `minimumLinearTextureAlignmentForPixelFormat:` with 16 bytes, Apple's value (`capabilities.rs:350`). Turnip takes a linear image only at a 64-byte pitch (128 for 8-byte pixels; run 120's finding).
+    - So rows laid at Apple's alignment are refused (`tu_image.cc:769`, `WK0` 897 times) and become shadows. In run 144: 1,331 shadows, 897 for the pitch, 203 as render targets, 194 for placement.
+    - Each shadow is copied in whole by GPU commands in the command buffer (`encoder.rs:1580`; no dirty-page log is offered, `dg0`). In use that is **21 copies and 5.0 M texels per command buffer**, about two full screens.
+    - A rough fit of the GPU span over the readings of runs 135–144 (all at 587 MHz) gives 1.3–2.4 ms per million texels: 6–12 ms of the 20 ms. The inputs move together, so this is a pointer, not a measurement.
+  - **Ruled out or small:**
+    - `nocb` does nothing on the A650: it is read only on A7xx.
+    - houji's Turnip overlay adds no flush or wait to the command stream (`flushall`/`syncdraw` unset).
+    - Per pass: a clear is a blit plus a cache flush and a WFI; the end-of-pass barrier is a flush and a WFI. Both are small at 7.5 passes.
+  - **GMEM** (Turnip's tiles in on-chip memory, instead of sysmem):
+    - Autotune would send every metal2vulkan colour pass to GMEM, because of the flush above (`tu_autotune.cc:1769`). There draws flush only per overlap, and blending and clears stay on-chip.
+    - It needs the kernel to program the UCHE GMEM range and agree on `gmem_base`, a new kind of GPU register write. Our kernel reports base 0 and writes no such range.
+    - houji's BGRA8 GMEM colour note has no detail in their tree. It is the riskiest lever.
+  - **UBWC:** on for Turnip's own optimal images; never for IOSurfaces (imported linear).
+    - Nothing programs `RB_NC_MODE_CNTL`, `TPL1_NC_MODE_CNTL` or `SP_NC_MODE_CNTL` (not our kernel, not Turnip; Linux sets them in `a6xx_set_ubwc_config`). Turnip lays UBWC images out for a highest bank bit of 16.
+    - A lead for the rendering faults (the purple tint), not for speed. Set aside, as the owner asked.
+  - **The polls, traced** (`tu_knl_darwin.cc`, Mesa's `vk_sync_timeline.c`, metal2vulkan's `completion.rs`):
+    - Most of the "already done" waits are Turnip reaping freed buffers (`darwin_reap_locked`) and Mesa's timeline clean-ups (`vk_sync_timeline_gc_locked`), not the completion path. So their 9.5 ms average is not how late completions are seen.
+    - **Completions are seen by one waiter thread a queue** (`metal2vulkan-queue-wait-N`). It blocks in 1 ms kernel waits on the front of the queue's timeline. A completion is seen late only when the waiter arms after the retirement, for example while it runs the previous turn's handlers.
+    - Two busy loops: Mesa's ANY wait over emulated timelines spins with no sleep (`vk_sync.c:411`), used by metal2vulkan's scheduler for up to 100 ms (`scheduler/mod.rs:1036`). Turnip's ANY wait polls with `usleep(200)`.
+    - Turnip's 1 ms slices could be longer: our decoder drops the connection lock before it waits (`KebabGpuAbiDecoder.h:586`), and the kernel's wait holds no lock while it sleeps.
+  - **What this means:** the GPU's own time is the lever (it also sets the queueing), and two causes in it are each plausibly several ms: the per-overlap flush and the shadow copies. The completion path costs a few ms at most.
 - **Next, to be asked (speed):**
-  - **Research, source only, no phone step: where the GPU's 20 ms goes.** What backboardd's command buffers draw (the passes, their sizes and formats, blurs) and how Turnip renders them in sysmem. Whether GMEM rendering is usable here: houji's comparison build lets Turnip choose per pass (`--turnip-render-mode autotune`), and UniXNU's guide notes a BGRA8 GMEM colour issue. Also whether UBWC is on for these surfaces.
-  - **Research, source only: the polls.** Which path polls the fences (Mesa's emulated timelines, Turnip's Darwin sync or metal2vulkan's waiter) and how long it sleeps between polls; whether a blocking wait could replace it for completions.
+  - **hj-0009: the plug-in answers `minimumLinearTextureAlignmentForPixelFormat:` with at least Turnip's linear pitch** (64 bytes, 128 for 8-byte pixels) in `device_answer` (`NativeMetalObjects.rs:850`).
+    - If Core Animation lays its rows by the answer (closed source; the run tells), the pitch refusals (`TS pi`) go to near 0, and so do most shadows and their copies.
+    - Read on the phone: `TS`/`TC`, the GPU span and commit-to-complete, against run 144.
+    - It changes which textures are copied in the command stream, so the run is asked first. houji's scanout presenter already handles a stride off the answer with row copies.
+  - **A Turnip overlay change: no per-overlap flush for a draw whose fragment shader reads no attachment.** The fetching draws keep it.
+    - The shader's own "reads an input attachment" fact is to be found before the design.
+    - A change of one register value per draw in the command stream, with a correctness risk for fetching draws, so it is asked first. An A/B run against hj-0009's.
+  - Later: GMEM (the kernel's UCHE GMEM range first, a new kind of register write); the completion waiter's arming (metal2vulkan); Turnip's 1 ms slices and the busy ANY waits.
   - GPU performance counters would show the GPU's time by unit. That is a new kind of register write, asked first.
   - hj-0008: move the shader cache's scan later (5.2 s in 138).
   - Host time stamps on the console log, so boots can be timed. This is a tool change, not a phone step.
-  - The bridge's lock and copies are no longer worth doing for now.
+  - The bridge's lock and its host copies are no longer worth doing for now (not the GPU's shadow copies above).
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
 ## Research: battery level and Bluetooth (2026-12-08, read-only)
