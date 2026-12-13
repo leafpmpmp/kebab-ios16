@@ -1,0 +1,506 @@
+diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-13 17:20:13
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-13 17:20:13
+@@ -296,7 +296,9 @@
+  NBBuffer *buffer=key?[gSurfaceImports objectForKey:key]:nil;
+  if(buffer)return buffer;
+  // The surface keeps its CPU mapping (the imported pages) until the import is freed.
+- NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
++ // kebab hj-0013: the pages come with the surface's seed log, keyed as this cache keys the import.
++ NmbBuffer *handle=nmb_buffer_new_no_copy_surface(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface),
++                                                  surface,(uint32_t)value.identity);
+  if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
+  gSurfaceImportsMade++;buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;
+  if(key) {
+@@ -2202,8 +2204,10 @@
+     (unsigned long long)dp[7],(unsigned long long)dp[8],(unsigned long long)dp[9]);
+    row("DS cgp%llu cgs%llu ut%llu si%llu sd%llu tsd%llu us%llu",(unsigned long long)dp[10],(unsigned long long)dp[11],(unsigned long long)dp[12],
+     (unsigned long long)dp[13],(unsigned long long)dp[14],(unsigned long long)dp[15],(unsigned long long)dp[16]);
+-   row("DC dg%llu dw%llu dsk%llu chm%llu chr%llu cin%llu csk%llu",(unsigned long long)dp[17],(unsigned long long)dp[18],(unsigned long long)dp[19],
+-    (unsigned long long)dp[20],(unsigned long long)dp[21],(unsigned long long)dp[22],(unsigned long long)dp[23]);
++   // kebab hj-0013: the dirty-page gate's copies in: gated (dg), whole (dw), skipped (dsk); the bytes they would have moved whole
++   // (bw) and moved (bc), in MiB; stamps asked (sa); waits a log left unanswered (wu).
++   row("DC dg%llu dw%llu dsk%llu bw%lluM bc%lluM sa%llu wu%llu",(unsigned long long)dp[17],(unsigned long long)dp[18],(unsigned long long)dp[19],
++    (unsigned long long)(dp[20]>>20),(unsigned long long)(dp[21]>>20),(unsigned long long)dp[22],(unsigned long long)dp[23]);
+   }
+   // kebab hj-0010: CT, the 2D engine's work the runtime recorded: the units its copy sites recorded (u, thousands: vkCmdCopyBuffer
+   // blocks, texels copied, fill words, blit texels; image clears none), calls at places past the sites kept (d), sites used (n);
+@@ -2217,10 +2221,9 @@
+   else row("CT unavailable");
+   // kebab hj-0010: CS and CS2, the copy sites most units first: file:line, the command (B copy buffer, I buffer to image, O image
+   // to buffer, C copy image, F fill, K clear color, D clear depth/stencil, L blit), units in thousands/calls. Whole entries only,
+-  // each row at most 90 characters; the entries past CS2 are left out (CT's totals hold them). Both rows always, so TF keeps its
+-  // row.
++  // each row at most 90 characters; the entries past CS are left out (CT's totals hold them). (kebab hj-0013: CS2's row is SL's.)
+   {char sites[2048]={};nmb_device_copy_sites(gDevice,sites,sizeof sites);const char *next=sites;
+-   for(const char *prefix:{"CS","CS2"}){
++   for(const char *prefix:{"CS"}){
+     char text[96];size_t len=(size_t)snprintf(text,sizeof text,"%s",prefix);
+     while(*next){
+      const char *end=strchr(next,' ');const size_t n=end?(size_t)(end-next):strlen(next);
+@@ -2230,6 +2233,13 @@
+     row("%s",text);
+    }
+   }
++  // kebab hj-0013: SL, the surfaces' seed logs: made (n), seeds seen moved (mv), the logs' own moves (own), moves that met another
++  // writer's (oth), moves that left the seed (fl), refused (rf); time moving, in all (ms) and the longest (us).
++  uint64_t sl[NMB_SEED_COUNTS]={};
++  if(nmb_surface_seed_counts(sl))
++   row("SL n%llu mv%llu own%llu oth%llu fl%llu rf%llu t%llums mx%lluus",(unsigned long long)sl[0],(unsigned long long)sl[1],
++    (unsigned long long)sl[2],(unsigned long long)sl[3],(unsigned long long)sl[4],(unsigned long long)sl[5],
++    (unsigned long long)(sl[6]/1000),(unsigned long long)sl[7]);
+  }
+  {
+   // kebab hj-0003: the texture tally, the six kinds with the most textures made: how, format, made (and /refused).
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-13 17:20:13
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-13 17:20:13
+@@ -83,8 +83,8 @@
+ // kebab hj-0004: from the runtime's work counts, 24 words: draws dropped (pipeline unmade, still making at the bound), dispatches
+ // dropped still making, creations left making, draws pooled, general-form draws and makings, the pool busy now, creation pipelines
+ // made and drawn; color-group passes and draws skipped, untouched passes skipped, stand-ins made, stale detached reaches, texel
+-// shadows dropped, buffers with unlisted samplers; dirty-page copies in gated, whole, skipped; copied host buffers made, refused,
+-// bytes copied in, bytes skipped.
++// shadows dropped, buffers with unlisted samplers; dirty-page copies in gated, whole, skipped; (kebab hj-0013) the bytes the gated
++// copies would have moved whole and the bytes they moved, the stamps asked of the logs, the waits a log left unanswered.
+ enum { NMB_DRAW_PATHS = 24 };
+ bool nmb_device_draw_paths(const NmbDevice *, uint64_t out[NMB_DRAW_PATHS]);
+ // kebab hj-0010: the 2D engine's work from the runtime's work counts, NMB_COPY_COUNTS words: the units its copy sites recorded
+@@ -128,6 +128,15 @@
+  * buffer and every command buffer using them are gone). A refused call (NULL) never runs it. */
+ NmbBuffer *nmb_buffer_new_no_copy_releasing(NmbDevice *, void *pointer, uint64_t length, uint64_t options,
+                                             void (*release)(void *context, void *pointer, uint64_t length), void *context);
++// kebab hj-0013: the same over an IOSurface's mapping, the pages logged from the surface's seed for the runtime's dirty-page hook
++// (one log per identity, pointer and length; identity 0 shares none). The log retains the surface for its life.
++NmbBuffer *nmb_buffer_new_no_copy_surface(NmbDevice *, void *pointer, uint64_t length, uint64_t options,
++                                          void (*release)(void *context, void *pointer, uint64_t length), void *context,
++                                          const void *surface, uint32_t identity);
++// kebab hj-0013: the seed logs' counts, NMB_SEED_COUNTS words: logs made, seeds seen moved, the logs' own moves of the seed,
++// moves that met another writer's, moves that left the seed where it was, moves refused, microseconds moving, the longest.
++enum { NMB_SEED_COUNTS = 8 };
++bool nmb_surface_seed_counts(uint64_t out[NMB_SEED_COUNTS]);
+ void nmb_buffer_release(NmbBuffer *);
+ void *nmb_buffer_contents(const NmbBuffer *);
+ uint64_t nmb_buffer_length(const NmbBuffer *);
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-13 17:20:13
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-13 17:20:13
+@@ -33,6 +33,9 @@
+ #[path = "NativeMetalPages.rs"]
+ mod no_copy_pages;
+ use no_copy_pages::{NoCopyPages, pages_identity};
++// kebab hj-0013: the surfaces' seed logs for the runtime's dirty-page hook.
++#[path = "NativeSurfaceSeed.rs"]
++mod surface_seed;
+ 
+ thread_local! {
+     static LAST: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+@@ -608,10 +611,12 @@
+             w.dirty_copies_in_gated,
+             w.dirty_copies_in_whole,
+             w.dirty_copies_in_skipped,
+-            w.copied_host_buffers_made,
+-            w.copied_host_buffers_refused,
+-            w.copied_copy_in_bytes,
+-            w.copied_copy_in_bytes_skipped,
++            // kebab hj-0013: the gated copies' bytes, stamps and unanswered waits, in place of the copied host buffers' counts
++            // (0 by design: the plug-in makes none).
++            w.dirty_copy_in_bytes_whole,
++            w.dirty_copy_in_bytes_copied,
++            w.dirty_stamps_asked,
++            w.dirty_waits_unanswered,
+         ];
+         out.copy_from_slice(&values);
+         Ok(true)
+@@ -1015,7 +1020,7 @@
+ pub unsafe extern "C" fn nmb_buffer_new_no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, options_word: u64)
+                                                 -> *mut NmbBuffer {
+     // SAFETY: the caller's contract.
+-    unsafe { no_copy(device, pointer, length, options_word, None) }
++    unsafe { no_copy(device, pointer, length, options_word, None, None) }
+ }
+ 
+ /// The C side of a no-copy deallocator: `release(context, pointer, length)`.
+@@ -1043,9 +1048,110 @@
+         }) as Deallocator
+     });
+     // SAFETY: the caller's contract.
+-    unsafe { no_copy(device, pointer, length, options_word, deallocator) }
++    unsafe { no_copy(device, pointer, length, options_word, deallocator, None) }
+ }
+ 
++// kebab hj-0013: the IOSurface and CoreFoundation functions a surface's seed log takes (the frontend links both frameworks).
++unsafe extern "C" {
++    fn IOSurfaceGetSeed(buffer: *const c_void) -> u32;
++    fn IOSurfaceLock(buffer: *const c_void, options: u32, seed: *mut u32) -> i32;
++    fn IOSurfaceUnlock(buffer: *const c_void, options: u32, seed: *mut u32) -> i32;
++    fn CFRetain(cf: *const c_void) -> *const c_void;
++    fn CFRelease(cf: *const c_void);
++}
++
++/// kebab hj-0013: a surface, retained for its seed log's life, so its mapping (the pages the log's offsets count in) and
++/// its seed stay its own.
++struct SurfaceSeed(*const c_void);
++// SAFETY: IOSurface's functions and CoreFoundation's retain counts take any thread.
++unsafe impl Send for SurfaceSeed {}
++// SAFETY: as above.
++unsafe impl Sync for SurfaceSeed {}
++
++impl Drop for SurfaceSeed {
++    fn drop(&mut self) {
++        // SAFETY: retained when made.
++        unsafe { CFRelease(self.0) }
++    }
++}
++
++impl surface_seed::Seed for SurfaceSeed {
++    fn now(&self) -> u32 {
++        // SAFETY: a retained surface.
++        unsafe { IOSurfaceGetSeed(self.0) }
++    }
++    fn bump(&self) -> bool {
++        // A write lock (options 0: not read-only, sync not avoided) let go moves the seed.
++        // SAFETY: a retained surface; the lock is let go at once.
++        unsafe { IOSurfaceLock(self.0, 0, std::ptr::null_mut()) == 0 && IOSurfaceUnlock(self.0, 0, std::ptr::null_mut()) == 0 }
++    }
++}
++
++type SurfaceLog = surface_seed::SeedLog<SurfaceSeed>;
++
++/// kebab hj-0013: one log per surface import (identity, pointer, length), as the frontend keys its imports: the runtime keeps
++/// the first log an import of the pages came with, so every buffer over them must bring the same one.
++static SURFACE_LOGS: std::sync::Mutex<Vec<(u32, u64, u64, std::sync::Weak<SurfaceLog>)>> = std::sync::Mutex::new(Vec::new());
++
++/// # Safety
++/// `surface` is a live IOSurfaceRef whose mapping holds `pointer`'s `length` bytes.
++unsafe fn surface_log(surface: *const c_void, identity: u32, pointer: u64, length: u64) -> std::sync::Arc<SurfaceLog> {
++    let mut logs = SURFACE_LOGS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
++    logs.retain(|(.., log)| log.strong_count() > 0);
++    let kept = logs.iter().find(|(i, p, l, _)| identity != 0 && (*i, *p, *l) == (identity, pointer, length));
++    if let Some(log) = kept.and_then(|(.., log)| log.upgrade()) {
++        return log;
++    }
++    // SAFETY: the caller's contract; the retain is let go when the log is.
++    unsafe { CFRetain(surface) };
++    let log = std::sync::Arc::new(surface_seed::SeedLog::new(SurfaceSeed(surface), length));
++    if identity != 0 {
++        logs.push((identity, pointer, length, std::sync::Arc::downgrade(&log)));
++    }
++    log
++}
++
++/// kebab hj-0013: `nmb_buffer_new_no_copy_releasing` over an IOSurface's mapping, the pages with the surface's seed log
++/// (`NativeSurfaceSeed.rs`), shared by every import keyed the same.
++///
++/// # Safety
++/// As `nmb_buffer_new_no_copy_releasing`; `surface` is a live IOSurfaceRef whose mapping holds the bytes, `identity` its
++/// IOSurfaceGetID (0: no shared log).
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_buffer_new_no_copy_surface(device: *mut NmbDevice, pointer: *mut c_void, length: u64, options_word: u64,
++                                                        release: Option<NmbRelease>, context: *mut c_void, surface: *const c_void,
++                                                        identity: u32) -> *mut NmbBuffer {
++    if surface.is_null() || pointer.is_null() {
++        // SAFETY: the caller's contract.
++        return unsafe { nmb_buffer_new_no_copy_releasing(device, pointer, length, options_word, release, context) };
++    }
++    let deallocator = release.map(|release| {
++        let context = ReleaseContext(context);
++        Box::new(move |pointer: NonNull<u8>, length: u64| {
++            let context = context;
++            // SAFETY: the caller's contract.
++            unsafe { release(context.0, pointer.as_ptr() as *mut c_void, length) }
++        }) as Deallocator
++    });
++    // SAFETY: the caller's contract.
++    let log = unsafe { surface_log(surface, identity, pointer as u64, length) };
++    // SAFETY: the caller's contract.
++    unsafe { no_copy(device, pointer, length, options_word, deallocator, Some(log)) }
++}
++
++/// kebab hj-0013: the surfaces' seed logs' counts, `surface_seed::COUNTS` words (the header gives the order).
++///
++/// # Safety
++/// `out` points to that many writable words.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_surface_seed_counts(out: *mut u64) -> bool {
++    if out.is_null() { return false; }
++    // SAFETY: the header's word count.
++    let words = unsafe { std::slice::from_raw_parts_mut(out, surface_seed::COUNTS) };
++    words.copy_from_slice(&surface_seed::counts());
++    true
++}
++
+ static NO_COPY_REMAPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+ 
+ /// # Safety
+@@ -1062,13 +1168,18 @@
+     true
+ }
+ 
+-unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, options_word: u64, deallocator: Option<Deallocator>)
+-                  -> *mut NmbBuffer {
++unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, options_word: u64, deallocator: Option<Deallocator>,
++                  log: Option<std::sync::Arc<SurfaceLog>>) -> *mut NmbBuffer {
+     guard(std::ptr::null_mut(), || {
+         let device = get(device)?;
+         // SAFETY: the caller's contract.
+         let base = NonNull::new(pointer as *mut u8).ok_or("null memory")?;
+         let memory = unsafe { HostMemory::new(base) };
++        // kebab hj-0013: a surface's pages come with its seed log.
++        let memory = match log {
++            Some(log) => memory.with_dirty_pages(log),
++            None => memory,
++        };
+         let modes = options(options_word)?;
+         // The runtime's live-import lookup and subsequent join are separate:
+         // simultaneous first constructors can allocate distinct imports of the
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeSurfaceSeed.rs b/graphics/metal/AdrenoMetal/bridge/NativeSurfaceSeed.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeSurfaceSeed.rs	1970-01-01 08:00:00
++++ b/graphics/metal/AdrenoMetal/bridge/NativeSurfaceSeed.rs	2026-12-13 17:20:13
+@@ -0,0 +1,246 @@
++// kebab hj-0013: a log of the writes to an IOSurface's imported pages, for the runtime's dirty-page hook
++// (`metal2vulkan_runtime::DirtyPages`), kept from the surface's seed.
++//
++// - IOSurface moves a surface's seed when a write lock is let go. A seed that has not moved since this log last
++//   looked means that no writer that locks changed the bytes. A seed seen moved counts as every page changed, stamped
++//   when it is seen (the consumer's write, writer 0).
++// - The runtime reports its own writes into the pages (`wrote`, `wrote_as`). They are kept per 64 KiB page: the stamp
++//   and writer of the latest write, and the latest stamp of any other writer (the trait's suggestion), so a shadow's
++//   copy in leaves out what only its own merges wrote.
++// - Each report also moves the seed (a write lock taken and let go), so the logs of other processes see the runtime's
++//   writes. This log counts that move as no change only where the seed stood at what it last saw and moved by exactly
++//   one; any other move counts as every page changed.
++// - Correctness first: a seed seen moved, a move the log cannot account for and an unwatched page all count as changed.
++//   A writer that never takes a write lock is not seen: its bytes reach a shadow only with another change.
++
++use metal2vulkan_runtime::{DirtyPages, DirtyStamp};
++use std::num::NonZeroU64;
++use std::ops::Range;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, Mutex, MutexGuard};
++use std::time::Instant;
++
++/// The log's page: 64 KiB (the trait takes pages of up to 256 KiB).
++pub(crate) const PAGE: u64 = 64 << 10;
++
++/// A surface's seed, as the log reads and moves it.
++pub(crate) trait Seed: Send + Sync + 'static {
++    /// The seed now.
++    fn now(&self) -> u32;
++    /// Take a write lock and let it go, so the seed moves. `false` where the lock was refused.
++    fn bump(&self) -> bool;
++}
++
++/// The counts, for the plug-in's status row: logs made, seeds seen moved, bumps counted as the log's own, bumps that met
++/// another writer's move, bumps whose seed did not move, bumps refused, microseconds spent bumping, and the longest.
++pub(crate) const COUNTS: usize = 8;
++const MADE: usize = 0;
++const MOVED: usize = 1;
++const OWN: usize = 2;
++const OTHER: usize = 3;
++const FLAT: usize = 4;
++const REFUSED: usize = 5;
++const MICROS: usize = 6;
++const LONGEST: usize = 7;
++static COUNTERS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
++
++/// The counts as they stand.
++pub(crate) fn counts() -> [u64; COUNTS] {
++    std::array::from_fn(|i| COUNTERS[i].load(Ordering::Relaxed))
++}
++
++fn count(i: usize) {
++    COUNTERS[i].fetch_add(1, Ordering::Relaxed);
++}
++
++/// The stamps, shared by every log. Each is taken under its log's lock, so one log's stamps rise in the order its calls
++/// take the lock.
++static STAMPS: AtomicU64 = AtomicU64::new(1);
++
++fn stamp() -> u64 {
++    STAMPS.fetch_add(1, Ordering::Relaxed) + 1
++}
++
++#[derive(Clone, Copy, Default)]
++struct Page {
++    /// The watches over it now.
++    watches: u32,
++    /// The stamp its continuous watch began at.
++    began: u64,
++    /// The stamp of the latest write the runtime reported, and that write's writer (0: the consumer).
++    last: u64,
++    writer: u64,
++    /// The latest stamp of a write by any writer but `writer`.
++    other: u64,
++}
++
++struct State {
++    /// The seed as this log last accounted for it.
++    seen: u32,
++    /// The stamp of the latest move of the seed seen: every page changed then.
++    moved: u64,
++    /// The bytes logged, from the memory's pointer.
++    length: u64,
++    pages: Vec<Page>,
++}
++
++fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
++    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
++}
++
++/// The pages a byte range touches, cut to the log's.
++fn pages(state: &State, range: &Range<u64>) -> Range<usize> {
++    let n = state.pages.len();
++    let start = usize::try_from(range.start / PAGE).unwrap_or(n).min(n);
++    let end = usize::try_from(range.end.div_ceil(PAGE)).unwrap_or(n).min(n);
++    start..end.max(start)
++}
++
++/// A log over the bytes of one surface's import.
++pub(crate) struct SeedLog<S: Seed> {
++    seed: S,
++    state: Arc<Mutex<State>>,
++}
++
++impl<S: Seed> SeedLog<S> {
++    /// A log over `length` bytes of the surface whose seed `seed` reads and moves. Its pages are unwatched, so they count
++    /// as changed until a watch begins.
++    pub(crate) fn new(seed: S, length: u64) -> SeedLog<S> {
++        count(MADE);
++        let pages = usize::try_from(length.div_ceil(PAGE)).unwrap_or(0);
++        let seen = seed.now();
++        SeedLog { seed, state: Arc::new(Mutex::new(State { seen, moved: 0, length, pages: vec![Page::default(); pages] })) }
++    }
++
++    /// Account for the seed now: a move since the last look is every page changed, stamped now.
++    fn look(&self, state: &mut State) {
++        let now = self.seed.now();
++        if now != state.seen {
++            state.seen = now;
++            state.moved = stamp();
++            count(MOVED);
++        }
++    }
++
++    /// The runtime wrote `range` as `writer`: logged, then the seed moved for the other processes' logs.
++    fn report(&self, range: Range<u64>, writer: u64) {
++        let mut state = lock(&self.state);
++        let at = stamp();
++        let touched = pages(&state, &range);
++        for page in &mut state.pages[touched] {
++            if page.writer != writer {
++                page.other = page.last;
++                page.writer = writer;
++            }
++            page.last = at;
++        }
++        // Another writer's move not yet seen is every page changed, before this log's own move is accounted for.
++        self.look(&mut state);
++        let before = state.seen;
++        let began = Instant::now();
++        let bumped = self.seed.bump();
++        let micros = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
++        COUNTERS[MICROS].fetch_add(micros, Ordering::Relaxed);
++        COUNTERS[LONGEST].fetch_max(micros, Ordering::Relaxed);
++        if !bumped {
++            count(REFUSED);
++        }
++        let after = self.seed.now();
++        if after == before {
++            if bumped {
++                count(FLAT);
++            }
++        } else if bumped && after == before.wrapping_add(1) {
++            state.seen = after;
++            count(OWN);
++        } else {
++            state.seen = after;
++            state.moved = stamp();
++            count(OTHER);
++        }
++    }
++
++    /// The pages changed since `since`, by any writer, or by any writer but `except`.
++    fn collect(&self, since: u64, except: Option<u64>, out: &mut Vec<Range<u64>>) {
++        let mut state = lock(&self.state);
++        self.look(&mut state);
++        let all = state.moved > since;
++        let length = state.length;
++        for (i, page) in state.pages.iter().enumerate() {
++            let written = match except {
++                Some(writer) if page.writer == writer => page.other > since,
++                _ => page.last > since,
++            };
++            if !(all || page.watches == 0 || page.began > since || written) {
++                continue;
++            }
++            let start = i as u64 * PAGE;
++            let end = (start + PAGE).min(length);
++            match out.last_mut() {
++                Some(last) if last.end == start => last.end = end,
++                _ => out.push(start..end),
++            }
++        }
++    }
++}
++
++/// A watch over some of a log's pages, ended by its drop (on any thread; it takes only the log's own lock).
++pub(crate) struct SeedWatch {
++    state: Arc<Mutex<State>>,
++    pages: Range<usize>,
++}
++
++impl Drop for SeedWatch {
++    fn drop(&mut self) {
++        let mut state = lock(&self.state);
++        for page in &mut state.pages[self.pages.clone()] {
++            page.watches = page.watches.saturating_sub(1);
++        }
++    }
++}
++
++impl<S: Seed> DirtyPages for SeedLog<S> {
++    type Watch = SeedWatch;
++
++    fn watch(&self, range: Range<u64>) -> SeedWatch {
++        let mut state = lock(&self.state);
++        let watched = pages(&state, &range);
++        let mut began = None;
++        for page in &mut state.pages[watched.clone()] {
++            if page.watches == 0 {
++                page.began = *began.get_or_insert_with(stamp);
++            }
++            page.watches += 1;
++        }
++        SeedWatch { state: Arc::clone(&self.state), pages: watched }
++    }
++
++    fn request(&self) -> DirtyStamp {
++        let mut state = lock(&self.state);
++        self.look(&mut state);
++        DirtyStamp(stamp())
++    }
++
++    /// Every publication exists when its stamp is given: the seed is read then.
++    fn wait(&self, _stamp: DirtyStamp) -> bool {
++        let mut state = lock(&self.state);
++        self.look(&mut state);
++        true
++    }
++
++    fn changed(&self, since: DirtyStamp, out: &mut Vec<Range<u64>>) {
++        self.collect(since.0, None, out);
++    }
++
++    fn wrote(&self, range: Range<u64>) {
++        self.report(range, 0);
++    }
++
++    fn wrote_as(&self, range: Range<u64>, writer: NonZeroU64) {
++        self.report(range, writer.get());
++    }
++
++    fn changed_except(&self, since: DirtyStamp, writer: NonZeroU64, out: &mut Vec<Range<u64>>) {
++        self.collect(since.0, Some(writer.get()), out);
++    }
++}

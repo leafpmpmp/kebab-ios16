@@ -4706,11 +4706,39 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     3. **Cacheable table walks** (bank 1's TCR): a new value in a register already written.
     4. **Render IOSurfaces in place** (no copy in, keep or merge): the largest gain, about 13 of the 17.6 ms in run 149. But the runtime shadows render targets by design (`in_place.rs:27-31`), so this is a policy question for the owner.
 
+- **hj-0013 built: the seed-driven `DirtyPages` source** (owner: "Yes, build hj-0013"; `local-changes/hj-0013-plugin-surface-seed.patch`, 506 lines; plug-in only, on hj-0010's runtime `m2v-hj0010`, in sysmem). No new kind of GPU command: the runtime copies fewer bytes with the copies it already makes. Nothing on the phone yet.
+  - **The source** (`bridge/NativeSurfaceSeed.rs`, new): one log per surface import, keyed as the frontend keys its imports (IOSurface ID, pointer, length), because the runtime keeps the first log an import came with. The log retains the surface. Pages of 64 KiB.
+    - Since a stamp, a page counts as changed if the surface's seed was seen moved, if the runtime reported a write to it, if it is unwatched, or if its watch began after the stamp.
+    - The runtime's reports (`wrote`, `wrote_as`: at commit and at completion) stamp the pages and then bump the seed (`IOSurfaceLock` and `IOSurfaceUnlock`, options 0), so other processes see the GPU's writes.
+    - A bump that takes the seed from the last value seen to that value plus one is the log's own. Any other move counts as another writer's: the whole surface.
+    - `changed_except` leaves out a writer's own writes, unless another writer wrote the page since. So a shadow that merges back skips its next copy in.
+    - `wait` answers at once.
+  - **Glue** (`bridge/NativeMetalObjects.rs`, `.h`): `nmb_buffer_new_no_copy_surface` (the import with its log; `no_copy` passes the log to `HostMemory::with_dirty_pages`) and `nmb_surface_seed_counts`. The frontend's `surfaceBuffer` imports through it.
+  - **Rows:**
+    - `DC dg dw dsk bw bc sa wu`: copies in gated, whole, skipped; the MiB they would have moved whole and the MiB they moved; stamps asked; waits unanswered. The copied-host-buffer words (0 by design) give way.
+    - `SL n mv own oth fl rf t mx` takes `CS2`'s place: logs made, seeds seen moved, the logs' own bumps, bumps that met another writer's move, bumps that left the seed, bumps refused, time bumping (ms) and the longest (µs).
+  - **Host test** (`tools/host-tests/hj-0013-seed/`): the log's own source against `DirtyStamp` and `DirtyPages` lifted from the runtime's `dirty_pages.rs`, with a fake seed. 16 cases passed; 8 mutants, each caught.
+  - **Plug-in 12:** `metal-kebab12`, sysmem (`sysmem,nocb`), offline, Rust 1.98.0 only.
+    - Against build 9 only the plug-in's hash and the runtime archive's (`libnative_metal_bridge.a`, which holds the bridge's Rust) differ.
+    - The same 3 warnings. Imports 445: `IOSurfaceGetSeed` is new (the lock, unlock, retain and release were imported already). Exports 7,244: the two new functions.
+    - Info.plist, Turnip, CodeResources and the clients file unchanged. 24,994,320 B, cdhash `537b7a43…`, SHA-256 `aa3b948a…`. Record `build-records/metal-build-12.json`.
+  - **Owner module generation 12:** generation 11 rebuilt byte for byte first. 68,588 B, `11a5a2a9…`, ValidTrustCaches port passed; Apple's three modules unchanged. Record `build-records/trust-bundle-owner12.json`.
+  - **Overlay generation 13:** only the plug-in changed. Files 42,272,979 B; manifest `68125acc…`, stage record `147f4154…`, blob 13,321,308 B (`199c32fc…`). On the phone `/private/preboot/.hios-gpu-13`. 0072's host test on its real files: 591 passed. Record `build-records/gpu-overlay-13.json`.
+  - **ADTs** (`build-records/adt-gpu-overlay13.json`): staging `23ced856…`, normal (switch 2) `0aa4f34b…`, with `hios-gpu-level` = 6 `65b6c47a…`.
+  - **Images** (kernel 127, owner module 12):
+    - **152a, staging:** `out/kebab-p127g13stage.img` (`f38bff98…`, 88,821,760 B). Records `payload-p127g13stage.json`, `boot-tail-p127g13stage.json`.
+    - **152b, normal:** `out/kebab-p127g13l6.img` (`d29472bb…`, 74,199,040 B): run 151b's image with the generation-13 ADT and owner module 12.
+    - The kill switch: run 149's image `out/kebab-p127g10l6.img` (generation 10).
+  - **Run 152, to be asked:** as run 151: stage, boot, a photo and `ACCEL?` at the lock screen, `GPUPERF` armed there, `GPUPERF` and `ACCEL?` after 60 s idle, the owner uses the phone, then `GPUPERF` and `ACCEL?`.
+    - **The rows:** `SL n` above 0 shows the logs are made; `dsk` and `bc` against `bw` show what the gate saves; `oth` and `fl` show whether IOSurface's seed moves as assumed; `t` and `mx` time the locks.
+    - **Compare with run 149** (sysmem, the same runtime): the 2D engine's alive cycles and TP's 2D pixels, GPU busy and span per command buffer, RAM reads.
+    - **Watch for:** stale pixels (a writer that does not move the seed), and command buffers a second at idle (if the bumps make other processes draw again).
+
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
     - **The copies are 78 % of GPU busy** (run 150's per-pixel costs): the shadow copies in and the merges' keeps. Moving them to compute dispatches (hj-0012, run 151) was much slower: off.
-    - **Next** (the copy research, after run 151): the copies in cost 1.26 cycles a pixel, and 98 % of the large surfaces' copies are re-copies of standing shadows. A seed-driven `DirtyPages` source in the plug-in would skip them (up to 6–8 ms a command buffer). After that comes the GPU's system cache (LLCC), which our kernel never turns on.
+    - **Next** (the copy research, after run 151): the copies in cost 1.26 cycles a pixel, and 98 % of the large surfaces' copies are re-copies of standing shadows. The seed-driven `DirtyPages` source (hj-0013, built; run 152 to be asked) would skip them (up to 6–8 ms a command buffer). After that comes the GPU's system cache (LLCC), which our kernel never turns on.
   - **GMEM (Turnip's tiles in on-chip memory):** researched (below). No kernel change; a plug-in build with Turnip's autotune and `nobin`, asked first, after run 148 says how much of the 2D work is clears.
   - **The surface copies:** lever 1 above first (two counts the runtime keeps, printed by the plug-in; a plug-in build), then the seed-gated copy.
   - **hj-0009's black:** the A/B with host-page textures shadowed.
