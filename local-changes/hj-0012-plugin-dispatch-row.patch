@@ -1,0 +1,56 @@
+diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-13 16:25:51
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-13 16:25:38
+@@ -2202,8 +2202,10 @@
+     (unsigned long long)dp[7],(unsigned long long)dp[8],(unsigned long long)dp[9]);
+    row("DS cgp%llu cgs%llu ut%llu si%llu sd%llu tsd%llu us%llu",(unsigned long long)dp[10],(unsigned long long)dp[11],(unsigned long long)dp[12],
+     (unsigned long long)dp[13],(unsigned long long)dp[14],(unsigned long long)dp[15],(unsigned long long)dp[16]);
+-   row("DC dg%llu dw%llu dsk%llu chm%llu chr%llu cin%llu csk%llu",(unsigned long long)dp[17],(unsigned long long)dp[18],(unsigned long long)dp[19],
+-    (unsigned long long)dp[20],(unsigned long long)dp[21],(unsigned long long)dp[22],(unsigned long long)dp[23]);
++   // kebab hj-0012: DX, the shadow copies recorded as dispatches: copies back (cb), copies in with their keeps (ci), keeps (kd); merges
++   // fetched (mf), merge dispatches planned (mp), texels kept (kt, thousands), merges kept in images (ki).
++   row("DX cb%llu ci%llu kd%llu mf%llu mp%llu kt%lluk ki%llu",(unsigned long long)dp[17],(unsigned long long)dp[18],(unsigned long long)dp[19],
++    (unsigned long long)dp[20],(unsigned long long)dp[21],(unsigned long long)(dp[22]/1000),(unsigned long long)dp[23]);
+   }
+   // kebab hj-0010: CT, the 2D engine's work the runtime recorded: the units its copy sites recorded (u, thousands: vkCmdCopyBuffer
+   // blocks, texels copied, fill words, blit texels; image clears none), calls at places past the sites kept (d), sites used (n);
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-13 16:25:51
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-13 16:25:38
+@@ -83,8 +83,8 @@
+ // kebab hj-0004: from the runtime's work counts, 24 words: draws dropped (pipeline unmade, still making at the bound), dispatches
+ // dropped still making, creations left making, draws pooled, general-form draws and makings, the pool busy now, creation pipelines
+ // made and drawn; color-group passes and draws skipped, untouched passes skipped, stand-ins made, stale detached reaches, texel
+-// shadows dropped, buffers with unlisted samplers; dirty-page copies in gated, whole, skipped; copied host buffers made, refused,
+-// bytes copied in, bytes skipped.
++// shadows dropped, buffers with unlisted samplers; (kebab hj-0012) shadow copies back and copies in recorded as dispatches, merge
++// keeps recorded as dispatches, merges fetched, merge dispatches planned, texels kept, merges kept in images.
+ enum { NMB_DRAW_PATHS = 24 };
+ bool nmb_device_draw_paths(const NmbDevice *, uint64_t out[NMB_DRAW_PATHS]);
+ // kebab hj-0010: the 2D engine's work from the runtime's work counts, NMB_COPY_COUNTS words: the units its copy sites recorded
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-13 16:25:51
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-13 16:25:38
+@@ -605,13 +605,15 @@
+             w.stale_detached_reaches,
+             w.texel_shadows_dropped,
+             w.unlisted_argument_sampler_buffers,
+-            w.dirty_copies_in_gated,
+-            w.dirty_copies_in_whole,
+-            w.dirty_copies_in_skipped,
+-            w.copied_host_buffers_made,
+-            w.copied_host_buffers_refused,
+-            w.copied_copy_in_bytes,
+-            w.copied_copy_in_bytes_skipped,
++            // kebab hj-0012: the shadow copies recorded as dispatches and the merges' paths, in place of the dirty-page and
++            // copied-host-buffer counts (0 by design: the plug-in gives no dirty-page source and makes no copied host buffers).
++            w.shadow_copies_back_dispatched,
++            w.shadow_copies_in_dispatched,
++            w.shadow_merge_copies_dispatched,
++            w.shadow_merges_fetched,
++            w.shadow_merge_dispatches_planned,
++            w.shadow_texels_kept,
++            w.shadow_merges_kept_in_images,
+         ];
+         out.copy_from_slice(&values);
+         Ok(true)

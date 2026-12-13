@@ -1,0 +1,36 @@
+--- a/crates/metal2vulkan/src/device/driver_facts.rs	2026-12-13 15:10:41
++++ b/crates/metal2vulkan/src/device/driver_facts.rs	2026-12-13 16:25:38
+@@ -2145,7 +2145,23 @@
+         DriverId::INTEL_OPEN_SOURCE_MESA,
+         (INTEL_VENDOR_ID, INTEL_UHD_770_RPL_S),
+     ),
++    // kebab hj-0012: an A/B on the OnePlus 8T's Adreno 650 (Turnip, sysmem), not yet a measurement: there the 2D engine that
++    // runs the copies is 80-90 % of a frame's GPU time and the shaders are mostly idle. Turnip on a6xx makes an image with
++    // storage usage, or a BGRA8 image with a listed swapless view, without UBWC (and the latter linear), so these shadows
++    // also lose their compression and tiling.
+     Measured {
++        fact: DriverFact::ShadowCopyBackDispatchFaster,
++        driver: DriverId::MESA_TURNIP,
++        vendor: Some(QUALCOMM_VENDOR_ID),
++        device: None,
++    },
++    Measured {
++        fact: DriverFact::ShadowCopyInDispatchFaster,
++        driver: DriverId::MESA_TURNIP,
++        vendor: Some(QUALCOMM_VENDOR_ID),
++        device: None,
++    },
++    Measured {
+         fact: DriverFact::RowCopiesDispatchFaster,
+         driver: DriverId::INTEL_OPEN_SOURCE_MESA,
+         vendor: Some(INTEL_VENDOR_ID),
+@@ -2232,6 +2248,9 @@
+ /// Intel's `vendorID`.
+ const INTEL_VENDOR_ID: u32 = 0x8086;
+ 
++/// Qualcomm's `vendorID`, as Turnip reports it (kebab hj-0012).
++const QUALCOMM_VENDOR_ID: u32 = 0x5143;
++
+ impl DeviceDescription {
+     /// The runtime's driver facts ([`DriverFact`]) of the device this description names: those
+     /// its driver's rows name, on its vendor and GPU, at any release.

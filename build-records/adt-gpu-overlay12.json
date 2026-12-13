@@ -1,0 +1,62 @@
+{
+  "note": "hj-0012: the device trees for GPU overlay generation 12 (generation 10's inputs: staging from kernel.macho-gpu-metal1.adt, normal from kernel.macho-gpu-metal2.adt, then hios-gpu-level 6), with generation 12's overlay and stage descriptors.",
+  "staging": {
+    "input_sha256": "611b43048677c216ce47f6d0b3428d5b4f54719c3696278d3656cda49143801b",
+    "output": "work/payload/kernel.macho-gpu-overlay12-stage.adt",
+    "bytes": 4058232,
+    "sha256": "2ed7f39fbaf1dc522e94b24084d7f65c83c26ba81a1aee46910f79fb52f12f4c",
+    "added": {
+      "hios-gpu-overlay": {
+        "bytes": 716,
+        "sha256": "c94ff79637bcbf0d2883f22b3136ed4d2956c21fa863db93685afbb61b5d5599"
+      },
+      "hios-gpu-overlay-stage": {
+        "bytes": 64,
+        "sha256": "a3fbddc94f2aed4c783444025e00d0f21332c61bf35e9d52e6ac9bb5711027fd"
+      }
+    },
+    "replaced": {
+      "hios-gpu-boot": {
+        "old_bytes": 4,
+        "old_sha256": "67abdd721024f0ff4e0b3f4c2fc13bc5bad42d0b7851d456d88d203d15aaa450",
+        "bytes": 4,
+        "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"
+      },
+      "hios-gpu-metal": {
+        "old_bytes": 4,
+        "old_sha256": "67abdd721024f0ff4e0b3f4c2fc13bc5bad42d0b7851d456d88d203d15aaa450",
+        "bytes": 4,
+        "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"
+      }
+    },
+    "command": "kebab-adt-chosen.py --in work/payload/kernel.macho-gpu-metal1.adt --out work/payload/kernel.macho-gpu-overlay12-stage.adt --replace hios-gpu-boot=work/gpu-overlay/u32-0.bin --replace hios-gpu-metal=work/gpu-overlay/u32-0.bin --prop hios-gpu-overlay=work/gpu-overlay/hios-gpu-overlay-12.bin --prop hios-gpu-overlay-stage=work/gpu-overlay/hios-gpu-overlay-stage-12.bin"
+  },
+  "normal_switch2": {
+    "input_sha256": "8d8cc665d6de8735d4d193626562d29063a4712e4335c7749e75e00462c5eb1f",
+    "output": "work/payload/kernel.macho-gpu-overlay12-metal2.adt",
+    "bytes": 4058132,
+    "sha256": "d68c34223443d89cec41cc72cde2eb2f34f53438c6fa1df719f127d2477b9cb9",
+    "added": {
+      "hios-gpu-overlay": {
+        "bytes": 716,
+        "sha256": "c94ff79637bcbf0d2883f22b3136ed4d2956c21fa863db93685afbb61b5d5599"
+      }
+    },
+    "replaced": {},
+    "command": "kebab-adt-chosen.py --in work/payload/kernel.macho-gpu-metal2.adt --out work/payload/kernel.macho-gpu-overlay12-metal2.adt --prop hios-gpu-overlay=work/gpu-overlay/hios-gpu-overlay-12.bin"
+  },
+  "normal_switch2_level6": {
+    "input_sha256": "d68c34223443d89cec41cc72cde2eb2f34f53438c6fa1df719f127d2477b9cb9",
+    "output": "work/payload/kernel.macho-gpu-overlay12-metal2-level6.adt",
+    "bytes": 4058172,
+    "sha256": "b08b911451264c3ba8c7cda6d3be2b2d7ff797f85a2c9d197f9f56cede6f8355",
+    "added": {
+      "hios-gpu-level": {
+        "bytes": 4,
+        "sha256": "7aa8ca4a02506da9133d8f889678b76f716ce45d02e22fdb7b70a15e56a0eff8"
+      }
+    },
+    "replaced": {},
+    "command": "kebab-adt-chosen.py --in work/payload/kernel.macho-gpu-overlay12-metal2.adt --out work/payload/kernel.macho-gpu-overlay12-metal2-level6.adt --prop hios-gpu-level=work/gpu-overlay/u32-6.bin"
+  }
+}
