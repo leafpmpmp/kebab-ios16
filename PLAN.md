@@ -4733,12 +4733,40 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **The rows:** `SL n` above 0 shows the logs are made; `dsk` and `bc` against `bw` show what the gate saves; `oth` and `fl` show whether IOSurface's seed moves as assumed; `t` and `mx` time the locks.
     - **Compare with run 149** (sysmem, the same runtime): the 2D engine's alive cycles and TP's 2D pixels, GPU busy and span per command buffer, RAM reads.
     - **Watch for:** stale pixels (a writer that does not move the seed), and command buffers a second at idle (if the bumps make other processes draw again).
+- **Run 152a** (owner: "Yes, run 152"; `out/kebab-p127g13stage.img`, `logs/p152a.log`): generation 13 checked against its manifest, `WRITTEN (0)` under `/private/preboot/.hios-gpu-13` (6 files, 42,272,979 bytes), `PASS (8 names listed)`, then the deliberate panic.
+- **Run 152b: the seed gate works, but the surface copies were cheaper than the research said** (`out/kebab-p127g13l6.img`, kernel 127, generation 13, `logs/p152b.log`). Generation 13 mounted, sysmem. No fault, recovery or panic; all 22,984 submissions retired; mediaserverd aborted once, as before. The lock screen looked right (`captures/p152/lock.jpg`); the owner used the phone and reported nothing wrong on screen.
+  - **The gate** (the use window, 2,794 command buffers in 269 s):
+    - 3,642 gated copies in: 3,367 skipped (92 %), 275 whole, none in row bands. 2,402 MiB moved of the 34,040 MiB the copies would have moved (7 %).
+    - The seed logs (358 made): 2 outside moves seen, 11,416 own bumps, none that met another writer's move, none flat, none refused. The locks took 137 ms in all (0.05 ms a command buffer), 1.27 ms at most. No unanswered waits.
+    - Idle once boot settled: 2 command buffers a minute (the clock), as in run 149, and their copies in were all skipped. So the bumps make no echo frames.
+  - **Copies back are gone, by design.** 0 for the whole run, where runs 149–151 copied back 126–170 M texels by the lock screen. The runtime's rule for logged pages ("Overwrites over logged pages", `shadow.rs`): a command that replaces every texel takes a gated copy in, a keep and a merge instead of a plain copy back, and the merge stores only the words the command changed.
+  - **Per command buffer, against run 149 (sysmem, lighter use) and run 150 (GMEM, use of the same weight):**
+
+    | | Run 149 | Run 150 | Run 152 |
+    |---|---|---|---|
+    | Passes / draws | 5.39 / 46.9 | 7.13 / 56.6 | 6.45 / 57.1 |
+    | 3D pixels | 7.13 M | 9.77 M | 10.00 M |
+    | GPU busy (span) | 17.61 ms (17.60) | 21.07 ms (21.06) | 18.44 ms (18.07) |
+    | 2D engine alive | 15.83 ms | 15.70 ms | 13.76 ms |
+    | Outside the 2D engine | 1.77 ms | 5.37 ms | 4.68 ms |
+    | Surface copies in | 3.85 M px | 4.40 M px | 0.23 M px |
+    | Host-page copies in | 0.78 M px | 1.00 M px | 1.08 M px |
+    | Keeps / clears (2D) | 4.43 / 5.30 M px | 5.01 / 0.05 M px | 4.68 / 6.05 M px |
+    | RAM reads / writes | 13.0 / 7.0 M | 14.9 / 8.2 M | 12.5 / 6.3 M |
+
+    - The surface copies in fell by 3.6 M pixels a command buffer, and TP's 2D pixels by 3.15 M (9.13 to 5.98). The 2D engine's time fell by 2.1 ms, though this use cleared more and copied more from host pages. GPU busy: 0.8 ms above run 149's lighter use, 2.6 ms below run 150's use of the same weight. Commit to complete 32.4 ms (run 149: 31.7).
+  - **Why the gain is smaller than the research's 6–8 ms:**
+    - With the keeps and the clears at the research's costs (0.46 and 0.26 cycles a pixel), runs 149, 150 and 152 fit the surface copies at about 0.7 cycles a pixel and the host-page copies at about 3.9. Residuals are 0.13 M cycles or less, but the keeps' and clears' costs come from a fit that took every copy in as one kind, so this is an estimate.
+    - So the surface copies cost about as much as keeps, and the costly copies in are the ones over host pages: the pitch-refused textures that Turnip copies one row per blit (`tu_clear_blit.cc:2843`). In run 152's use that is about 1.1 M pixels and some 7 ms a command buffer, now the 2D engine's largest part.
+    - Those are first copies (`hre` 0: no copy again from host pages), so a dirty-page gate cannot skip them.
+  - **A new notice, once:** `host-deallocator-delayed` (Precision): a released surface's deallocator ran when the last command buffer reaching its pages let go, later than Metal's would. Not a fault.
 
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
     - **The copies are 78 % of GPU busy** (run 150's per-pixel costs): the shadow copies in and the merges' keeps. Moving them to compute dispatches (hj-0012, run 151) was much slower: off.
-    - **Next** (the copy research, after run 151): the copies in cost 1.26 cycles a pixel, and 98 % of the large surfaces' copies are re-copies of standing shadows. The seed-driven `DirtyPages` source (hj-0013, built; run 152 to be asked) would skip them (up to 6–8 ms a command buffer). After that comes the GPU's system cache (LLCC), which our kernel never turns on.
+    - **The seed gate (hj-0013, run 152)** skips 92 % of the surface copies in, but they cost only about 0.7 cycles a pixel: the 2D engine's time fell by about 2 ms a command buffer, not 6–8. Kept.
+    - **Next:** the host-page copies in (pitch-refused textures, copied one row per blit): about 1.1 M pixels and 7 ms a command buffer at about 3.9 cycles a pixel. Research first: which textures they are, and how to copy them without the per-row path. Then the GPU's system cache (LLCC), which our kernel never turns on.
   - **GMEM (Turnip's tiles in on-chip memory):** researched (below). No kernel change; a plug-in build with Turnip's autotune and `nobin`, asked first, after run 148 says how much of the 2D work is clears.
   - **The surface copies:** lever 1 above first (two counts the runtime keeps, printed by the plug-in; a plug-in build), then the seed-gated copy.
   - **hj-0009's black:** the A/B with host-page textures shadowed.
