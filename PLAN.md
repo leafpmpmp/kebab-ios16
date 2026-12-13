@@ -4379,7 +4379,7 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Textures re-copied on the GPU for every command buffer.**
     - metal2vulkan answers `minimumLinearTextureAlignmentForPixelFormat:` with 16 bytes, Apple's value (`capabilities.rs:350`). Turnip takes a linear image only at a 64-byte pitch (128 for 8-byte pixels; run 120's finding).
     - So rows laid at Apple's alignment are refused (`tu_image.cc:769`, `WK0` 897 times) and become shadows. In run 144: 1,331 shadows, 897 for the pitch, 203 as render targets, 194 for placement.
-    - Each shadow is copied in whole by GPU commands in the command buffer (`encoder.rs:1580`; no dirty-page log is offered, `dg0`). In use that is **21 copies and 5.0 M texels per command buffer**, about two full screens. *(Corrected in run 145: the pitch-refused shadows over host pages are copied only once each; the texels copied in every command buffer are re-copies of IOSurface shadows.)*
+    - Each shadow is copied in whole by GPU commands in the command buffer (`encoder.rs:1580`; no dirty-page log is offered, `dg0`). In use that is **21 copies and 5.0 M texels per command buffer**, about two full screens. *(Run 145 and the research after it: of these, about 1 M texels a command buffer were the pitch-refused textures over host pages; the rest are IOSurface shadows, copied in again by every command buffer.)*
     - A rough fit of the GPU span over the readings of runs 135–144 (all at 587 MHz) gives 1.3–2.4 ms per million texels: 6–12 ms of the 20 ms. The inputs move together, so this is a pointer, not a measurement.
   - **Ruled out or small:**
     - `nocb` does nothing on the A650: it is read only on A7xx.
@@ -4438,12 +4438,12 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - All 61,945 submissions retired; no recovery, loss or GPU fault; no stand-in or stale read (`si0 sd0`). **mediaserverd aborted (signal 6) again** (line 30,843), as in runs 142–144.
     - **The owner: "app library has the background black again".** The App Library's background is drawn black, as the sheet's wallpaper was in runs 117–120, again without any error counted.
     - The new camera placement (owner: `FOCUS=550 QP=23`) shows the Home Screen sharp and normal (`captures/p145b/after-use.jpg`).
-  - **A correction to the research above** (metal2vulkan's `work_counts.rs`, read as data): `TC hin` counts only the *first* copy of a shadow over host pages, and `hre`, their re-copies, has been 0 in every run.
-    - So the textures Turnip refused for their pitch were copied once each, not in every command buffer.
-    - The texels copied in every command buffer (5.0 M in run 144's use, 2.5 M a full-screen pass now) are re-copies of shadows over IOSurfaces (`Backing::Surface`), which the `TC` row does not show apart. Two full-screen surfaces go through the surface cache in every frame. That fits a full-screen surface from another process, copied in whole because its writer cannot be seen.
-    - Those shadows are made for "placement" (260) or as render targets (188), not for the pitch.
+  - **What the copy counters say** (metal2vulkan's `work_counts.rs` and `shadow.rs`, read as data; first recorded here wrongly as "copied once each", put right by the research below):
+    - `TC hin` counts each encoder's first copy of a shadow over host pages ("each encoder's first copy in"), and a command buffer's first encoder always copies a shadow in again. So the pitch-refused textures were copied in every command buffer that used them: 0.96 M texels a command buffer in run 144's use, 0.013 M with hj-0009.
+    - The rest (about 4 M texels a command buffer in run 144's use, 2.5 M a full-screen pass in 145) are first copies of IOSurface shadows (`Backing::Surface`), which `TC` does not show apart. Two full-screen surfaces go through the surface cache in every frame.
+    - Those shadows are made as render targets (`rt`, 188) or for placement (`pl`, 260), not for the pitch.
   - **What 145 showed:**
-    - hj-0009 did what it was built for: no pitch refusal, and the first copies over host pages fell from 0.96 M to 0.013 M texels a command buffer. That is a small part of the copies.
+    - hj-0009 did what it was built for: no pitch refusal, and the copies over host pages fell from 0.96 M to 0.013 M texels a command buffer, about a fifth of run 144's copies.
     - **It also brought two faults:** the home bar animates without end, and the App Library's background is black. Both are Core Animation's material effects: the bar's colour follows the brightness behind it, and the App Library's background is a blur of the wallpaper. Both read textures that hj-0009 now lets Turnip read in place, perhaps the 8-byte `RGBA16Float` ones (507 kinds over buffers) that the counts' 128 admits. Not checked.
     - So hj-0009 costs more than it gains as it is.
 - **Run 146: back to generation 8** (owner: "Yes, back to 8"; `out/kebab-p125g8l6.img`, run 144's image, `logs/p146.log`). Generation 8 mounted (8 names listed, check 0.73 s), the coherency probe passed (1.7 ms).
@@ -4451,14 +4451,53 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - All 20,065 submissions retired; no fault, recovery or process exit.
   - The lock screen on camera is as in run 144 (`captures/p146/screen.jpg`).
   - So the endless frames came with hj-0009's answers, not with anything else on the phone. Generation 9 stays on Preboot, unused.
+- **Research, source only: the per-frame surface copies and hj-0009's black** (owner: "Yes" to the research; two read-only passes over metal2vulkan, the plug-in and Turnip, the key points checked in source).
+  - **Why the full-screen surfaces are copied in every frame:**
+    - The plug-in imports each IOSurface as a no-copy host buffer and makes a new runtime texture, so a new shadow, at every `newTextureWithDescriptor:iosurface:plane:`; only the import is cached (`NativeBridgeMetalFrontend.mm:1667-1685`).
+    - metal2vulkan never trusts a shadow from one command buffer to the next: the first encoder of each command buffer that uses it copies it in again, so the CPU's writes since the last commit are seen (`shadow.rs:10-23`, checked). Nothing reads the IOSurface's seed (only the old `OfflineMetalFrontend.mm`, checked).
+    - Why they are shadows: `rt` is any usage that includes render target, and usage 0 ("unknown") counts as every usage (`in_place.rs:254-256`, `texture_descriptor.rs:602-611`). `pl` is a copied host buffer, or `placed()` failing: offset, size (Turnip pads rows to 4) or memory type.
+    - **Levers, smallest first:**
+      1. Print two counts the runtime already keeps: `shadow_texels_first_copied_in_large_surfaces_stood_earlier` (the same texture copied again) against `..._unstood` (a new texture each frame).
+      2. A seed-gated copy through the runtime's existing dirty-page hook (`HostMemory::with_dirty_pages`, `host_memory.rs:385`): copy only when the surface's seed moved. Correct only if every writer bumps the seed. CPU writers that lock and unlock do; GPU writes through this plug-in do not, unless it locks and unlocks a surface after a command buffer that wrote it.
+      3. Cache the plug-in's texture per surface and descriptor, if new textures dominate.
+      4. In place: owner-level policy work for render targets.
+    - **On the CPU too:** `flushSurfaces` cleans each surface's whole allocation at commit and again at completion (`.mm:404-420`): about 45 MB of cache maintenance a command buffer for two full-screen surfaces. The same seed could skip it.
+    - Merges of render-target shadows are not counted as copies back, so "nothing copied back" does not rule out a keep-and-merge each frame.
+  - **hj-0009's black:**
+    - Not a layout or memory mismatch: the in-place path builds the Vulkan image as Turnip wants, its pitch honoured exactly and its alignment, base and size checked before use (`in_place_image.rs`, `fd6_layout.c`). "Read-only" means only sampled and picks no memory path; read-only memory is our kernel's (0080, 0082).
+    - **Most likely, not checked:** the newly in-place textures lost the ordering their shadow copy gave them. They are sampled while the GPU writes the same bytes (a render target or a blit), now relying on Core Animation's fences and Turnip's cache flushes, where before the copy in was the runtime's own transfer. A race fits both the home bar that keeps changing and black reads.
+    - To decide: an A/B keeping hj-0009 with the plug-in's `host_page_textures = Shadow` policy (one line, `NativeMetalObjects.rs:168`), and a count of in-place images whose bytes the GPU also writes.
+    - Also: `requiredLinearTextureBytesPerRowForDescriptor:` and the texture-layout path still lay rows at 16 bytes (`NativeMetalObjects.rs:932-945`), against hj-0009's 128.
+- **0094 built (kernel 126): `GPUPERF`, the GPU's performance counters** (owner: "can you try something more technical like measure the IPC on the GPU? For the screen to run at 120Hz (which the hardware should), the end-to-end time should sit below 8.3ms"). `local-changes/0094-kebab-gpu-perf.patch`, from `tools/patch-kebab-gpu-perf.py` and `tools/KebabNativeA650Perf.h`. Nothing has run on the phone.
+  - **Already there:** the init list sets `RBBM_PERFCTR_CNTL` 1 and `CP_PERFCTR_CP_SEL_0` 0, every GPU cycle (`GPUSPEED` read it in run 113). The GPU runs at 587 MHz (level 6) in these images.
+  - **`GPUPERF`** (console command 131, a GPU command on the console's GPU thread like `GPUSPEED`, refused while the boot chain runs):
+    - The first in a boot **arms 69 counters in 7 blocks**: one command buffer waits for the GPU to idle (`CP_WAIT_FOR_IDLE`), writes the 69 select registers (one `CP_TYPE4` packet a block) and waits again. Turnip's performance queries and Mesa's `fdperf` write them this way; `fdperf` warns that writing them by MMIO while the GPU works "will end in tears". `CP_PROTECT` covers none of them (checked against the driver's table). Not touched: `CP_PERFCTR_CP_SEL_0` (the cycle counter) and `SP_PERFCTR_SP_SEL_0` (Mesa reserves it). Turnip already sets the shader counters' stage mask to every stage. Nothing else is written.
+    - Every `GPUPERF` reads the 69 counters, the cycle counter and the 19.2 MHz always-on counter with `CP_REG_TO_MEM`, and the selects back. Later readings print each count's growth since the arming. A changed select (a recovery's reset, another writer) marks the reading stale, and the next `GPUPERF` arms again.
+  - **What it measures** (countables from Mesa's `a6xx_perfcntrs.xml`):
+    - **IPC:** the shader processors' instructions (vertex and fragment, and the fragment ones by kind: full and half ALU, EFU, texture, varyings) per SP busy cycle; ALU and EFU working cycles; waves; instruction-cache misses.
+    - **Where the shaders wait:** SP stalls on the texture units, the render backend, UCHE and VPC.
+    - **Texture:** TP busy, UCHE stalls, latency, L1 requests and misses, pixels, filter work.
+    - **Render backend:** RB busy, CCU stalls, colour reads and writes (a read per pixel written means blending, or the per-overlap flush making the colour cache reload), 3D pixels, and 2D (blit) cycles and pixels: the shadow copies.
+    - **Colour cache and memory:** CCU blocks, hits and partial reads; UCHE busy, memory read beats, latency, RAM reads and writes.
+    - **Command processor:** busy while the rest of the GPU idles, cache flushes, the two wait-for-idle stalls; the GPU busy and the draw-call, UCHE and bus interfaces busy (RBBM).
+  - **Host test `tools/host-tests/gpu-perf/`:**
+    - The 69 countables against Mesa's names (a table generated from `a6xx_perfcntrs.xml`); the select and counter registers against Mesa's `a6xx.xml`, typed in the test apart from the header.
+    - The words on a CP model: exactly the 69 selects written, between two waits for idle; a reading writes nothing, and every count lands where the reading takes it; the packet headers' parity.
+    - The lines fit the kernel's 255 bytes even with 20-digit counts.
+    - Five mutants caught: `SP_SEL_0` written, the UCHE selects one register low, counters read 32-bit apart, a wrong countable, the second wait for idle dropped.
+  - **Build:** kernel 126 (`rebuild.sh 126`; `ATH11K_SYMBOLS=805`, prelink and storage checks passed): `kernel.macho` `07744601…`, prelink `be2f4014…`, unmuted `f9e43c42…`. No warning on an added line (1,398 in all, from recompiling `kebab_usb.c` and its headers). The tree's header is byte for byte the host-tested one.
+  - `out/kebab-p126g8l6.img` (`a5ec1897…`, 74,199,040 B): run 144's image (generation 8, its ADT, owner module 7, the same kernel args) with kernel 126 (`build-records/payload-p126g8l6.json`).
 - **Next, to be asked (speed):**
-  - **Research, source only: the IOSurface shadows copied in every frame.** Why metal2vulkan shadows a full-screen surface for "placement" (what Turnip would need for it in place) and when it re-copies one. This is now the larger copy lever.
-  - **Research, source only: why textures in place draw black.** Which of hj-0009's newly in-place textures the materials read (the 8-byte formats first), and what Turnip or the A650 needs for them.
+  - **Run 147: `GPUPERF` on the phone** (a new kind of GPU register write: the 69 counter selects).
+    - Boot `out/kebab-p126g8l6.img`. At the lock screen: `GPUPERF` once (arms), then after a minute `GPUPERF` and `ACCEL?` (idle).
+    - The owner uses the phone as in run 144. Then `GPUPERF` and `ACCEL?` again.
+    - **What it decides:** whether a frame's 7–9 ms of GPU time is the shaders (high SP busy and IPC), texture or memory (TP or UCHE busy, stalls), the render backend and its colour cache (RB busy, CCU stalls, a colour read per write: the per-overlap flush), the blits (2D cycles: the shadow copies), or the command processor waiting (busy while the rest idles, flushes, wait-for-idle stalls). Each points at its own lever below.
+  - **The surface copies:** lever 1 above first (two counts the runtime keeps, printed by the plug-in; a plug-in build), then the seed-gated copy.
+  - **hj-0009's black:** the A/B with host-page textures shadowed.
   - **A Turnip overlay change: no per-overlap flush for a draw whose fragment shader reads no attachment.** The fetching draws keep it.
     - The shader's own "reads an input attachment" fact is to be found before the design.
     - A change of one register value per draw in the command stream, with a correctness risk for fetching draws, so it is asked first. An A/B run against hj-0009's.
   - Later: GMEM (the kernel's UCHE GMEM range first, a new kind of register write); the completion waiter's arming (metal2vulkan); Turnip's 1 ms slices and the busy ANY waits.
-  - GPU performance counters would show the GPU's time by unit. That is a new kind of register write, asked first.
   - hj-0008: move the shader cache's scan later (5.2 s in 138).
   - Host time stamps on the console log, so boots can be timed. This is a tool change, not a phone step.
   - The bridge's lock and its host copies are no longer worth doing for now (not the GPU's shadow copies above).
