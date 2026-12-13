@@ -4525,8 +4525,22 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     4. metal2vulkan's "dont-care" degrade: its Load answer, and the pass after a reach clear, would read the whole area into GMEM, which sysmem never did.
     5. Each switch between GMEM and sysmem cache layouts costs a flush and a wait for idle.
   - **The smallest experiment:** a plug-in build with `--turnip-render-mode autotune` and `NativeTurnipPolicy.h`'s flags `nocb,nobin`; no kernel change. Compare with runs 147 and 148: GPU busy and span per command buffer, RB 2D pixels and alive cycles, TP's 2D pixels (copies should stay), colour reads and writes, UCHE, faults; colours and black areas on screen. Then without `nobin`.
+- **Run 148: 0095's split of the 2D engine's pixels** (owner: "Yes, run 148"; `out/kebab-p127g8l6.img`, kernel 127, `logs/p148.log`). Generation 8 mounted, the coherency probe and the GPU boot chain passed. No fault, recovery, panic or process exit; all 22,092 submissions retired. Normal lock screen.
+  - **Arming** at the lock screen: `sel_ok=69/69` with the six new countables, no fault.
+  - **In use** (owner: "Done, go on"; 158 s, 1,826 command buffers, against a 68 s idle reading): GPU busy 25.6 ms a command buffer (the plug-in's span 25.1), commit to complete 40.2 ms; 7.7 passes (2.3 full-screen), 72 draws. The 2D engine alive 80 % of GPU busy (20.6 ms), 18.4 M pixels a command buffer at 1.5 a cycle.
+  - **Copies: 11.4 M of the 18.4 M pixels (62 %)** fetched a source through TP, all point-sampled (bilinear 1.8 k): 1:1 copies, 4.2 screens a command buffer.
+    - The runtime's shadow copies in are 5.2 M of them (`TC`; 1.1 M over host pages); copies back 0.1 M.
+    - **6.1 M copied pixels a command buffer are not accounted for yet.** Candidates: Core Animation's blit encoders (0.65 a command buffer), Turnip's own copies, the runtime's other copies (first moves, the render-pass split degrade).
+  - **Clears (no source): 7.0 M pixels a command buffer (2.5 screens).**
+  - **Time, split by pixels** (a copy reads and writes, a clear only writes, so copies likely cost more than this): copies about 12.7 ms, clears about 7.8 ms of the 20.6.
+  - **CCU's `2D_RD_REQ` and `2D_WR_REQ` move together** (4,905,232,050 against 4,905,206,472): they don't separate copies from clears here. RB's `2D_STARVE_CYCLES_SRC` read 0, as its `STARVE_CYCLES_SP` did in run 147: RB's starve counters stay 0 on this GPU.
+  - The rest as in run 147: IPC 0.79, the ALU working 10 % of SP busy, SP stalled on UCHE 40 %; memory interfaces 93 % busy; colour reads 6 % of writes.
+  - **What it means:**
+    - GMEM can remove at most the in-pass clears, under 7.8 ms of a command buffer's 25.6 (and fewer, for clears outside passes); it would add loads where passes load.
+    - The copies are the larger part: the shadow copies (about 5.8 ms at this rate, the seed-gated copy's target) and the 6.1 M not yet accounted for.
+    - So the next step is counting, not changing: which copies and clears these are.
 - **Next, to be asked (speed):**
-  - **Run 148: 0095's split of the 2D pixels** (`out/kebab-p127g8l6.img`), as above.
+  - **Account for the 2D pixels (run 148: 11.4 M copied, 7.0 M cleared a command buffer; 6.1 M of the copies unexplained):** counts in the plug-in and runtime, a plug-in build: pixels per blit-encoder copy, per render-pass clear (in a pass or outside), per runtime copy by kind; with lever 1's split of the shadow copies (surface changed or not). No change to what the GPU runs. Then the seed-gated copy, GMEM, or the unexplained copies, by size.
   - **GMEM (Turnip's tiles in on-chip memory):** researched (below). No kernel change; a plug-in build with Turnip's autotune and `nobin`, asked first, after run 148 says how much of the 2D work is clears.
   - **The surface copies:** lever 1 above first (two counts the runtime keeps, printed by the plug-in; a plug-in build), then the seed-gated copy.
   - **hj-0009's black:** the A/B with host-page textures shadowed.
