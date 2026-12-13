@@ -4175,8 +4175,16 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Not yet measured in use:** nothing in the console can drive the UI, so this needs the owner's use.
 - **Run 142** (`out/kebab-p123g8l6.img`, skip on, `logs/p142.log`) was booted for the owner's use and left running with its console.
   - At 159 s of serving it repeated run 140: 126 command buffers at 25.2 ms mean (longest 70 ms), GPU span 12.9 ms, 85,094 wait-side flushes skipped and 4,259 done. No panic, GPU fault or process exit.
+  - **It served 12 hours idle at the lock screen without a fault.** The console stopped at its 12-hour limit (09:03 on 2026-12-13). The phone was still up, so the console was reopened into `logs/p142b.log` for the owner's use, and `UFS?` and `ACCEL?` were read at 43,188 s:
+    - 2,323 command buffers, all 22,338 submissions retired, no recoveries, losses or late fences. The watchdog was still beating.
+    - Commit-to-complete 32.7 ms mean, longest 80 ms. The GPU span was 17.3 ms mean (longest 33 ms), host submit span 4.3 ms.
+    - Without the 126 boot command buffers: 33.1 ms mean, of which GPU 17.6 ms. So the rise from boot is mostly the GPU's own time, not the kernel's queueing.
+    - Submission side: 2,329 passes, 84,297 imports, 77.2 GiB in 6.86 s. That is 2.9 ms per pass, longest 10.8 ms.
+    - Wait side: 85,588 imports flushed (76.7 GiB in 6.04 s, about 2.6 ms per command buffer), 9,762,310 skipped (99.1 %). Lock waits there totalled 0.49 s, longest 9.5 ms.
+    - Waits: 326,737 calls, 292,436 of them polls; 278,288 returned, 48,449 timed out, 38.2 s blocked in all.
+    - Storage was steady: one failed UFS command in 214,778, the same one at boot as in runs 139–141 (`command 0x00`, line 185).
 - **Next, to be asked (speed):**
-  - **The owner's use on run 142,** as in run 139, then `ACCEL?`. Compare commit-to-complete (run 139 in use: 86 ms mean) and the three flush lines.
+  - **The owner's use on run 142,** as in run 139, then `ACCEL?` through `logs/p142b-cmd`, less the 12-hour idle reading. Compare commit-to-complete (run 139 in use: 86 ms mean) and the three flush lines.
   - **The submission side's cleaning, the largest flush cost left.** Every submission cleans every writable or pinned import, because the kernel can't tell which ones the CPU wrote. Options, to be researched before asking:
     - GPU mappings that snoop the CPU's caches (IO coherency), if the A650's path through the SMMU on SM8250 supports it. Neither side would then flush. It would mean new SMMU attribute writes, a new kind of hardware write.
     - Cleaning only the pages the CPU wrote, from the VM's modified bits. Clearing those bits would hide writes from the VM's own dirty tracking, so it needs care.
