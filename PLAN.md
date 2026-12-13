@@ -4652,11 +4652,33 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Run 151, to be asked:** as run 150: stage, boot, a photo and `ACCEL?` at the lock screen (`DX` above 0 shows the rows took), `GPUPERF` armed there, the owner uses the phone, then `GPUPERF` and `ACCEL?`.
     - **Compare with run 149** (sysmem, the same counting): TP's 2D pixels and the 2D engine's alive cycles (should fall by the keeps and the merged copies in); SP and TP busy (the dispatches); GPU busy and span per command buffer; RAM traffic (linear shadows); the copy sites' units against the dispatched counts.
     - **On screen:** colours, black areas or stale frames, since the shadows change form.
+- **Run 151a** (owner: "Yes, run 151"; `out/kebab-p127g12stage.img`, `logs/p151a.log`): generation 12 checked against its manifest, `WRITTEN (0)` under `/private/preboot/.hios-gpu-12` (6 files, 42,272,771 bytes), `PASS (8 names listed)`, then the deliberate panic.
+- **Run 151b: the copy dispatches are much slower than the 2D engine** (`out/kebab-p127g12l6.img`, kernel 127, generation 12, `logs/p151b.log`). Generation 12 mounted, sysmem. No fault, recovery or panic; all 22,525 submissions retired; mediaserverd aborted once, as before. The lock screen looked right (`captures/p151/lock.jpg`); the owner reported nothing wrong on screen.
+  - **The rows took:** `DX cb ci kd` above 0 at the lock screen; the merges' copies (`shadow_merge.rs:839`) and the copies back (`shadow.rs:1915`) left the copy sites.
+  - **Settled:** every merge was already fetched (`mf` = `mp` = `kd`, `ki` 0), so the copies at `shadow_merge.rs:839` in runs 149–150 were the keeps alone, one copy per merge.
+  - **In use** (owner: "Done, go on"; 714 s, 2,410 command buffers; per command buffer, run 149 for comparison):
+
+    | | Run 149 (2D copies) | Run 151 (dispatches) |
+    |---|---|---|
+    | Passes, full-screen, draws | 5.4, 1.8, 47 | 9.6, 2.6, 63 |
+    | GPU busy (plug-in's span) | 17.6 ms (17.6) | 30.5 ms (30.5) |
+    | Commit to complete | 31.7 ms | 51.3 ms |
+    | 2D engine alive | 15.8 ms | 8.9 ms |
+    | GPU busy outside the 2D engine | 1.8 ms | 21.6 ms |
+    | 2D copies (TP) | 9.1 M px | 2.6 M px |
+    | Shader busy (per unit) / stalled on UCHE | 17.7 / 7.1 ms | 39.6 / 15.4 ms |
+    | CP waiting for idle | 0.7 ms | 5.5 ms |
+    | RAM reads / writes (requests) | 13.0 M / 7.0 M | 19.4 M / 16.4 M |
+
+  - Run 151's use was heavier (more passes and draws; 6.3 M texels kept and about 0.9 merged copies in a command buffer). At run 149's and 150's per-pixel costs, the same work with 2D copies would take about 22.5 ms; it took 30.5 ms. **The dispatches cost about 8 ms more a command buffer**, beyond moving the copies: the shaders wait on memory (UCHE stalls doubled), RAM writes more than doubled (linear, uncompressed shadows, the scratch written by the dispatch), and the CP waits for idle around the dispatches eight times as long.
+  - **Verdict: the two facts stay off Turnip,** as on AMD. The next builds go back to hj-0010's runtime. The `DX` row stays useful with it (`mf`, `mp`, `kt`).
+  - **What it says about the 2D engine:** it copies at about 1.1 pixels (4.5 bytes) a cycle, 2.6 GB/s at 587 MHz, far below the memory's bandwidth, and its TP waits on UCHE most of the time. Why a copy runs that slowly is the open question: the copies' memory (host pages and IOSurfaces, their GPU mapping attributes and caching), UBWC on the shadows, or Turnip's 2D path for these copies.
 
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
-    - **The copies are 78 % of GPU busy** (run 150's per-pixel costs): the shadow copies in and the merges' keeps. The dispatch facts for Turnip as an A/B: hj-0012 built, run 151 to be asked. Then, by its result, a seed-driven `DirtyPages` source (the copies in).
+    - **The copies are 78 % of GPU busy** (run 150's per-pixel costs): the shadow copies in and the merges' keeps. Moving them to compute dispatches (hj-0012, run 151) was much slower: off.
+    - **Next:** why the 2D engine copies at only 4.5 bytes a cycle (research, source and counters: the memory's GPU mapping and caching, UBWC, Turnip's copy path), which would speed every copy; or the seed-driven `DirtyPages` source, which removes copies in of unchanged surfaces (up to 2.75 M of 4.6 M) at a risk of stale frames.
   - **GMEM (Turnip's tiles in on-chip memory):** researched (below). No kernel change; a plug-in build with Turnip's autotune and `nobin`, asked first, after run 148 says how much of the 2D work is clears.
   - **The surface copies:** lever 1 above first (two counts the runtime keeps, printed by the plug-in; a plug-in build), then the seed-gated copy.
   - **hj-0009's black:** the A/B with host-page textures shadowed.
