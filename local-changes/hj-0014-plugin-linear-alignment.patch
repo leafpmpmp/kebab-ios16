@@ -1,0 +1,216 @@
+diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-13 18:12:42
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-13 18:12:42
+@@ -2234,12 +2234,14 @@
+    }
+   }
+   // kebab hj-0013: SL, the surfaces' seed logs: made (n), seeds seen moved (mv), the logs' own moves (own), moves that met another
+-  // writer's (oth), moves that left the seed (fl), refused (rf); time moving, in all (ms) and the longest (us).
+-  uint64_t sl[NMB_SEED_COUNTS]={};
+-  if(nmb_surface_seed_counts(sl))
+-   row("SL n%llu mv%llu own%llu oth%llu fl%llu rf%llu t%llums mx%lluus",(unsigned long long)sl[0],(unsigned long long)sl[1],
+-    (unsigned long long)sl[2],(unsigned long long)sl[3],(unsigned long long)sl[4],(unsigned long long)sl[5],
+-    (unsigned long long)(sl[6]/1000),(unsigned long long)sl[7]);
++  // writer's (oth), moves that left the seed (fl), refused (rf); time moving, in all (ms) and the longest (us). kebab hj-0014: then
++  // the linear alignment answers, device-wide (la) and per format (lf), and the replaceRegion calls taken (rr) and their MiB (rb).
++  uint64_t sl[NMB_SEED_COUNTS]={},la[NMB_LINEAR_COUNTS]={};
++  if(nmb_surface_seed_counts(sl)&&nmb_linear_alignment_counts(la))
++   row("SL n%llu mv%llu own%llu oth%llu fl%llu rf%llu t%llums mx%lluus la%llu lf%llu rr%llu rb%lluM",(unsigned long long)sl[0],
++    (unsigned long long)sl[1],(unsigned long long)sl[2],(unsigned long long)sl[3],(unsigned long long)sl[4],(unsigned long long)sl[5],
++    (unsigned long long)(sl[6]/1000),(unsigned long long)sl[7],(unsigned long long)la[0],(unsigned long long)la[1],
++    (unsigned long long)la[2],(unsigned long long)(la[3]>>20));
+  }
+  {
+   // kebab hj-0003: the texture tally, the six kinds with the most textures made: how, format, made (and /refused).
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeLinearAlignment.rs b/graphics/metal/AdrenoMetal/bridge/NativeLinearAlignment.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeLinearAlignment.rs	1970-01-01 08:00:00
++++ b/graphics/metal/AdrenoMetal/bridge/NativeLinearAlignment.rs	2026-12-13 18:12:42
+@@ -0,0 +1,75 @@
++//! kebab hj-0014: the linear texture alignment the plug-in answers, the A650's under Turnip in place of Metal's 16 bytes.
++//!
++//! A texture over a buffer's bytes lies in place only where Turnip makes a linear image at the buffer's offset and pitch: an
++//! image at an explicit layout (`tu_image.cc`), which freedreno lays out (`fd6_layout.c`, `fdl6_layout_image`) at a 64-byte
++//! base (`base_align`) and refuses at a pitch off its pitch alignment. Any other such texture the runtime makes a shadow that
++//! the encoders copy in, and on A6xx Turnip copies a buffer whose address or pitch is off 64 bytes one row per blit
++//! (`tu_clear_blit.cc`). QuartzCore lays a `CA::Render::Image` into a linear texture only where its address and rows meet
++//! `deviceLinearReadOnlyTextureAlignmentBytes`, and otherwise uploads it into a texture of its own once (`replaceRegion:`):
++//! answering Turnip's alignment sends the images Turnip cannot alias that way.
++//!
++//! The counts say what the answers and the uploads were.
++
++use std::sync::atomic::{AtomicU64, Ordering};
++
++/// freedreno's base alignment of a linear image (`base_align`).
++pub(crate) const BASE: u64 = 64;
++
++/// freedreno's pitch alignment of a linear image at an explicit layout, for texels of `bytes` bytes (`fdl6_layout_image`):
++/// 64 bytes for texels of 1, 2 or 4 bytes; `2^(log2(bytes) - 2)` times 64 for larger power-of-two texels; for others, the
++/// next power of two's `2^log2` times 64. None for a texel of no bytes.
++pub(crate) fn pitch_alignment(bytes: u64) -> Option<u64> {
++    if bytes == 0 {
++        return None;
++    }
++    // freedreno's cpp_shift: log2 of the texel's bytes, of the next power of two where they are none.
++    let shift = u64::from(bytes.next_power_of_two().trailing_zeros());
++    let pitch_log2 = match bytes.is_power_of_two() {
++        // fdl_cpp_shift - 2 above 4 bytes; 0 at or below (an explicit layout keeps it).
++        true if bytes > 4 => shift - 2,
++        true => 0,
++        false => shift,
++    };
++    Some(1 << (pitch_log2 + 6))
++}
++
++/// The alignment a texture of `bytes`-byte texels over a buffer takes, offset and rows, where Turnip lays it in place: its
++/// base's and its pitch's, never below the runtime's own answer (`runtime`). None for a texel of no bytes.
++pub(crate) fn alignment(bytes: u64, runtime: u64) -> Option<u64> {
++    pitch_alignment(bytes).map(|pitch| pitch.max(BASE).max(runtime))
++}
++
++/// The device's one answer for every format (`deviceLinearReadOnlyTextureAlignmentBytes` and its kin): 4-byte texels', the
++/// size of CA's images (BGRA8 and its kin); at or above every smaller texel's.
++pub(crate) fn device_alignment(runtime: u64) -> u64 {
++    alignment(4, runtime).unwrap_or(runtime)
++}
++
++/// The counts' words.
++pub(crate) const COUNTS: usize = 4;
++const DEVICE_ANSWERS: usize = 0;
++const FORMAT_ANSWERS: usize = 1;
++const REPLACES: usize = 2;
++const REPLACE_BYTES: usize = 3;
++static COUNTED: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
++
++/// One device-wide answer given.
++pub(crate) fn answered_device() {
++    COUNTED[DEVICE_ANSWERS].fetch_add(1, Ordering::Relaxed);
++}
++
++/// One per-format answer given (`minimumLinearTextureAlignmentForPixelFormat:`, a linear row's bytes).
++pub(crate) fn answered_format() {
++    COUNTED[FORMAT_ANSWERS].fetch_add(1, Ordering::Relaxed);
++}
++
++/// One `replaceRegion:` the runtime took, of `bytes` bytes.
++pub(crate) fn replaced(bytes: u64) {
++    COUNTED[REPLACES].fetch_add(1, Ordering::Relaxed);
++    COUNTED[REPLACE_BYTES].fetch_add(bytes, Ordering::Relaxed);
++}
++
++/// The counts: device-wide answers, per-format answers, `replaceRegion:` calls taken, their bytes.
++pub(crate) fn counts() -> [u64; COUNTS] {
++    std::array::from_fn(|i| COUNTED[i].load(Ordering::Relaxed))
++}
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-13 18:12:42
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-13 18:12:42
+@@ -137,6 +137,11 @@
+ // moves that met another writer's, moves that left the seed where it was, moves refused, microseconds moving, the longest.
+ enum { NMB_SEED_COUNTS = 8 };
+ bool nmb_surface_seed_counts(uint64_t out[NMB_SEED_COUNTS]);
++// kebab hj-0014: the device answers a linear texture's alignment in its buffer as Turnip lays one in place (64 bytes for texels
++// of up to 4 bytes); NMB_LINEAR_COUNTS words: device-wide answers given, per-format answers given, replaceRegion calls taken, their
++// bytes.
++enum { NMB_LINEAR_COUNTS = 4 };
++bool nmb_linear_alignment_counts(uint64_t out[NMB_LINEAR_COUNTS]);
+ void nmb_buffer_release(NmbBuffer *);
+ void *nmb_buffer_contents(const NmbBuffer *);
+ uint64_t nmb_buffer_length(const NmbBuffer *);
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-13 18:12:42
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-13 18:12:42
+@@ -36,6 +36,9 @@
+ // kebab hj-0013: the surfaces' seed logs for the runtime's dirty-page hook.
+ #[path = "NativeSurfaceSeed.rs"]
+ mod surface_seed;
++// kebab hj-0014: the linear texture alignment answered, Turnip's.
++#[path = "NativeLinearAlignment.rs"]
++mod linear_alignment;
+ 
+ thread_local! {
+     static LAST: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+@@ -885,7 +888,13 @@
+     let p = d.properties();
+     let none = || format!("the device has no answer for {selector}");
+     if let Some(c) = PrivateCount::ALL.into_iter().find(|c| c.selector() == selector) {
+-        return device.private().count(c).value().ok_or_else(none);
++        let value = device.private().count(c).value().ok_or_else(none)?;
++        // kebab hj-0014: a linear texture's alignment in its buffer, Turnip's (NativeLinearAlignment.rs).
++        if matches!(c, PrivateCount::DeviceLinearTextureAlignmentBytes | PrivateCount::LinearTextureAlignmentBytes) {
++            linear_alignment::answered_device();
++            return Ok(linear_alignment::device_alignment(value));
++        }
++        return Ok(value);
+     }
+     if let Some(f) = PrivateFlag::ALL.into_iter().find(|f| f.selector() == selector) {
+         return device.private().flag(f).value().map(u64::from).ok_or_else(none);
+@@ -904,8 +913,11 @@
+         // The runtime binds a buffer at any offset within it (render.rs, setVertexBuffer); 4 is a scalar's alignment, which the shader's
+         // own loads need.
+         "minConstantBufferAlignmentBytes" => 4,
++        // kebab hj-0014: Turnip's, which QuartzCore's images must meet to lie in a linear texture (NativeLinearAlignment.rs).
+         "deviceLinearReadOnlyTextureAlignmentBytes" => {
+-            device.private().count(PrivateCount::DeviceLinearTextureAlignmentBytes).value().ok_or_else(none)?
++            let runtime = device.private().count(PrivateCount::DeviceLinearTextureAlignmentBytes).value().ok_or_else(none)?;
++            linear_alignment::answered_device();
++            linear_alignment::device_alignment(runtime)
+         }
+         "areRasterOrderGroupsSupported" | "supportsRasterOrderGroups" => gap(p.are_raster_order_groups_supported())?,
+         "isDepth24Stencil8PixelFormatSupported" => gap(p.is_depth24_stencil8_pixel_format_supported())?,
+@@ -922,9 +934,14 @@
+         }
+         "supportsYCBCRFormats12" => format_supported(PixelFormat::YCBCR124202P) as u64,
+         "supportsYCBCRPackedFormats12" => format_supported(PixelFormat::YCBCR124202PPACKED) as u64,
+-        "minimumLinearTextureAlignmentForPixelFormat:" => p
+-            .minimum_linear_texture_alignment_for_pixel_format(raw::<PixelFormat>(arg, "pixel format")?)
+-            .map_err(e("minimum linear texture alignment"))?,
++        // kebab hj-0014: Turnip's for the format's texels, never below the runtime's (NativeLinearAlignment.rs).
++        "minimumLinearTextureAlignmentForPixelFormat:" => {
++            let runtime = p
++                .minimum_linear_texture_alignment_for_pixel_format(raw::<PixelFormat>(arg, "pixel format")?)
++                .map_err(e("minimum linear texture alignment"))?;
++            linear_alignment::answered_format();
++            linear_alignment::alignment(d.pixel_format_info(arg).words[0], runtime).unwrap_or(runtime)
++        }
+         "supportsTextureSampleCount:" => gap(p.supports_texture_sample_count(arg))?,
+         "supportsVertexAmplificationCount:" => gap(p.supports_vertex_amplification_count(arg))?,
+         "supportsRasterizationRateMapWithLayerCount:" => gap(p.supports_rasterization_rate_map_with_layer_count(arg))?,
+@@ -970,6 +987,9 @@
+         if info.flags & 0x400 != 0 || info.words[0] == 0 {
+             return Err(format!("pixel format {format} has no texel size"));
+         }
++        // kebab hj-0014: rows at Turnip's alignment for the format's texels (NativeLinearAlignment.rs).
++        let alignment = linear_alignment::alignment(info.words[0], alignment).unwrap_or(alignment);
++        linear_alignment::answered_format();
+         Ok((width * info.words[0]).div_ceil(alignment) * alignment)
+     })
+ }
+@@ -1139,6 +1159,19 @@
+     unsafe { no_copy(device, pointer, length, options_word, deallocator, Some(log)) }
+ }
+ 
++/// kebab hj-0014: the linear alignment answers and the uploads, `linear_alignment::COUNTS` words (the header gives the order).
++///
++/// # Safety
++/// `out` points to that many writable words.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_linear_alignment_counts(out: *mut u64) -> bool {
++    if out.is_null() { return false; }
++    // SAFETY: the header's word count.
++    let words = unsafe { std::slice::from_raw_parts_mut(out, linear_alignment::COUNTS) };
++    words.copy_from_slice(&linear_alignment::counts());
++    true
++}
++
+ /// kebab hj-0013: the surfaces' seed logs' counts, `surface_seed::COUNTS` words (the header gives the order).
+ ///
+ /// # Safety
+@@ -1583,6 +1616,8 @@
+         let bytes = unsafe { std::slice::from_raw_parts(bytes as *const u8, length as usize) };
+         get(texture)?.0.replace_region(region(region_words)?, level, slice, bytes, bytes_per_row, bytes_per_image)
+             .map_err(e("replace region"))?;
++        // kebab hj-0014: counted, as QuartzCore's uploads of the images it no longer lays in place come this way.
++        linear_alignment::replaced(length);
+         Ok(true)
+     })
+ }

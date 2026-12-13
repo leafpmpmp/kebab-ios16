@@ -4780,12 +4780,35 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     2. **Turnip, one blit where only the start is off:** when the pitch is a multiple of 64 and the address is not, align the address down and shift every row by the same x offset in one blit (Turnip already does that per row). A command-stream change, so asked first; it would matter only for what lever 1 leaves.
     3. **Turnip, a smaller explicit pitch for sampled linear images:** would make the refused textures in place with no copy at all, but whether the A650's sampler reads a 16-byte pitch correctly is a hardware question to measure first.
 
+- **hj-0014 built: the plug-in answers Turnip's linear alignment** (owner: "Yes, build hj-0014"; `local-changes/hj-0014-plugin-linear-alignment.patch`, 216 lines; plug-in only, on hj-0013, so with the seed gate, hj-0010's runtime and sysmem). No new kind of GPU command: QuartzCore takes its own other path for images that miss the alignment. Nothing on the phone yet.
+  - **The answers** (`bridge/NativeLinearAlignment.rs`, new): freedreno's rule for a linear image at an explicit layout (`fd6_layout.c`): a 64-byte base; a pitch of 64 bytes for texels of 1, 2 or 4 bytes, 128 for 8, 256 for 16, and the next power of two's for others; never below the runtime's own answer.
+    - `deviceLinearReadOnlyTextureAlignmentBytes`, `deviceLinearTextureAlignmentBytes` and `linearTextureAlignmentBytes`: 64 (4-byte texels, CA's images).
+    - `minimumLinearTextureAlignmentForPixelFormat:` and `requiredLinearTextureBytesPerRowForDescriptor:` (`nmb_device_linear_bytes_per_row`): the format's.
+    - The IOSurface answers stay 16.
+    - houji's scanout presenter also reads the per-format answer, but it runs only after the old bridge-phase self-test, whose marks (0x65f0, 0x66f0) run 152b never showed.
+  - **Counts:** the `SL` row gets `la` and `lf` (device-wide and per-format answers given) and `rr` and `rb` (`replaceRegion:` calls the runtime took, and their MiB). `nmb_linear_alignment_counts` is new.
+  - **Host test** (`tools/host-tests/hj-0014-alignment/`): the module's own source against freedreno's rule, as read from Turnip's tree, and its counts. 5 cases passed; 7 mutants, each caught.
+  - **Plug-in 13:** `metal-kebab13`, sysmem (`sysmem,nocb`), offline, Rust 1.98.0 only.
+    - Against build 12 only the plug-in's and the runtime archive's hashes differ. The same 3 warnings; imports 445, unchanged; exports 7,245, with the one new function.
+    - Info.plist, Turnip, CodeResources and the clients file unchanged. 24,994,400 B, cdhash `e38610eb…`, SHA-256 `ff4def2b…`. Record `build-records/metal-build-13.json`.
+  - **Owner module generation 13:** generation 12 rebuilt byte for byte first. 68,588 B, `3550b6d7…`, ValidTrustCaches port passed; Apple's three modules unchanged. Record `build-records/trust-bundle-owner13.json`.
+  - **Overlay generation 14:** only the plug-in changed. Files 42,273,059 B; manifest `2c96da0a…`, stage record `8f706d30…`, blob 13,321,328 B (`b2ad6793…`). On the phone `/private/preboot/.hios-gpu-14`. 0072's host test on its real files: 591 passed. Record `build-records/gpu-overlay-14.json`.
+  - **ADTs** (`build-records/adt-gpu-overlay14.json`): staging `2c3f0c6a…`, normal (switch 2) `9032a6e2…`, with `hios-gpu-level` = 6 `ea14d789…`.
+  - **Images** (kernel 127, owner module 13):
+    - **153a, staging:** `out/kebab-p127g14stage.img` (`9be33dc4…`, 88,821,760 B). Records `payload-p127g14stage.json`, `boot-tail-p127g14stage.json`.
+    - **153b, normal:** `out/kebab-p127g14l6.img` (`5b8c132e…`, 74,199,040 B): run 152b's image with the generation-14 ADT and owner module 13. Record `payload-p127g14l6.json`.
+    - The kill switch: run 152's image `out/kebab-p127g13l6.img` (generation 13), or run 149's `out/kebab-p127g10l6.img` (generation 10).
+  - **Run 153, to be asked:** as run 152: stage, boot, a photo and `ACCEL?` at the lock screen, `GPUPERF` armed there, `GPUPERF` and `ACCEL?` after 60 s idle, the owner uses the phone, then `GPUPERF` and `ACCEL?`.
+    - **The rows:** `SL la` above 0 shows CA asked; `rr` and `rb` show what it uploaded instead; `TS pi` and `pl` and `TC hin` should fall to about 0, `TP ip` stay.
+    - **Compare with run 152** (the same runtime and gate): the 2D engine's alive cycles, TP's 2D pixels, GPU busy and span per command buffer, RAM reads.
+    - **Watch for:** images missing or wrong (icons, text, pictures), and slower scrolling or app launches if the uploads cost much CPU.
+
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
     - **The copies are 78 % of GPU busy** (run 150's per-pixel costs): the shadow copies in and the merges' keeps. Moving them to compute dispatches (hj-0012, run 151) was much slower: off.
     - **The seed gate (hj-0013, run 152)** skips 92 % of the surface copies in, but they cost only about 0.7 cycles a pixel: the 2D engine's time fell by about 2 ms a command buffer, not 6–8. Kept.
-    - **Next:** the host-page copies in (researched above): QuartzCore wraps an image's memory as a linear texture when it meets the alignment we report (16), but Turnip needs 64, so those textures become shadows copied in one row per blit, about 7 ms a command buffer. hj-0014, to be asked: the plug-in answers Turnip's alignment (64), so CA uploads such images once instead. Then the GPU's system cache (LLCC), which our kernel never turns on.
+    - **Next:** the host-page copies in (researched above): QuartzCore wraps an image's memory as a linear texture when it meets the alignment we report (16), but Turnip needs 64, so those textures become shadows copied in one row per blit, about 7 ms a command buffer. hj-0014 (built; run 153 to be asked): the plug-in answers Turnip's alignment (64), so CA uploads such images once instead. Then the GPU's system cache (LLCC), which our kernel never turns on.
   - **GMEM (Turnip's tiles in on-chip memory):** researched (below). No kernel change; a plug-in build with Turnip's autotune and `nobin`, asked first, after run 148 says how much of the 2D work is clears.
   - **The surface copies:** lever 1 above first (two counts the runtime keeps, printed by the plug-in; a plug-in build), then the seed-gated copy.
   - **hj-0009's black:** the A/B with host-page textures shadowed.
