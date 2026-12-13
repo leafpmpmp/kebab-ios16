@@ -4559,8 +4559,36 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **149b, normal:** `out/kebab-p127g10l6.img` (`e3ca7640…`, 74,199,040 B): run 148's image with the generation-10 ADT and owner module 9; the same kernel and arguments. Record `payload-p127g10l6.json`.
     - The kill switch: run 148's image `out/kebab-p127g8l6.img` (generation 8 stays on Preboot).
   - **Run 149, to be asked:** 149a stages generation 10 (then the deliberate panic); 149b boots it, arms `GPUPERF` at the lock screen, the owner uses the phone as in run 144, then `GPUPERF` and `ACCEL?`. Checks: `CT`'s units against TP's 2D pixels (the copies) plus the fills; the pass clears' pixels against RB's 2D pixels less TP's (the clears); `CS` names the copies.
+- **Run 149a** (owner: "Yes, run 149"; `out/kebab-p127g10stage.img`, `logs/p149a.log`): generation 10 checked against its manifest, `WRITTEN (0)` under `/private/preboot/.hios-gpu-10` (6 files, 42,272,739 bytes), `PASS (8 names listed)`, then the deliberate panic; back to fastboot by the console.
+- **Run 149b: where every 2D pixel comes from** (`out/kebab-p127g10l6.img`, kernel 127, generation 10, `logs/p149b.log`). Generation 10 mounted, the coherency probe and the GPU boot chain passed; no fault, recovery or panic; all 22,933 submissions retired; mediaserverd aborted once (as in runs 142–147). Normal lock screen. `GPUPERF` armed 69/69.
+  - **The new rows read back:** `CT`, `CS` and `CS2` print; 8 sites, no dropped calls. Three of the five warning rows gave way (two warning kinds are shown).
+  - **The counts agree with the GPU.** Over the owner's use (309 s, 2,776 command buffers, against a 77 s idle reading):
+    - The runtime's copy units: 9.22 M a command buffer, against TP's 2D source pixels 9.13 M (101 %).
+    - Copies plus the render-pass clears: 14.49 M, against the RB's 2D pixels 14.43 M (100.4 %). Nothing else is left: image clears outside passes are too few to see.
+    - In the idle minute: 16.92 M units against 16.92 M source pixels.
+  - **Where the 2D engine's pixels come from** (per command buffer, in use; GPU busy 17.6 ms, the 2D engine alive 15.8 ms of it, 90 %):
+
+    | Source | Pixels | Share | Time, by pixels |
+    |---|---|---|---|
+    | Render-pass clears at a pass's first instance (7.8 attachments, 0.67 M each) | 5.28 M | 37 % | 5.8 ms |
+    | Shadow copies in, `shadow.rs:1907` (14.6 calls, 317 k each) | 4.62 M | 32 % | 5.1 ms |
+    | Shadow merge copies out, `shadow_merge.rs:839` (1.8 calls, 2.5 M each: about a screen) | 4.52 M | 31 % | 5.0 ms |
+    | Copies back, `shadow.rs:1915` | 0.07 M | 0.5 % | 0.1 ms |
+
+  - **The unexplained copies of run 148 are the shadow merges.** `shadow_merge.rs:839` copies a shadowed texture's texels into a scratch buffer, the *kept* part before the commands and the *changed* part after them. A compute kernel then writes into the buffer only the words the commands changed, so another writer's bytes survive. A plain copy back would be one copy, and the module's *fetched* variant has no *changed* copy at all. These are about one screen each, most likely Core Animation's render targets over IOSurfaces. Why they merge rather than copy back is not yet read.
+  - **The shadow copies in:** 2.80 M a command buffer are first copies into large surfaces' shadows, and 2.75 M of those (98 %) are of surfaces that stood earlier. If their bytes did not change since, the seed-gated copy would skip them; the count doesn't say whether they changed.
+  - **The clears:** 7.8 attachments a command buffer, of 0.67 M pixels each on average (not full-screen). In GMEM they would stay on chip.
+  - GPU busy per command buffer varies with the use: 21.7 ms (147), 25.6 (148), 17.6 (149); the shares are what compare.
+- **What it means for 120 Hz:** three levers of about a third each, all in the runtime or Turnip, none in the shaders:
+  1. GMEM for the clears (a plug-in policy build, researched above).
+  2. The merges: why a merge and not a copy back or the fetched merge (research, source only).
+  3. The shadow copies in: whether the surfaces changed (the seed-gated copy).
+
 - **Next, to be asked (speed):**
-  - **Run 149: hj-0010's counts** (`out/kebab-p127g10stage.img`, then `out/kebab-p127g10l6.img`), as above. Then the seed-gated copy, GMEM, or the unexplained copies, by size.
+  - **The three thirds of the 2D work (run 149):**
+    - GMEM: a plug-in build on hj-0010 with Turnip's autotune and `nobin` (no kernel change), to remove the render-pass clears (5.3 M pixels a command buffer). hj-0010's rows would show it directly (`pc`/`pp` against the RB's 2D pixels).
+    - The shadow merges (4.5 M): research, source only, on why these surfaces merge rather than copy back, and whether the fetched merge applies.
+    - The shadow copies in (4.6 M): the seed-gated copy, after reading whether the surfaces' bytes change.
   - **GMEM (Turnip's tiles in on-chip memory):** researched (below). No kernel change; a plug-in build with Turnip's autotune and `nobin`, asked first, after run 148 says how much of the 2D work is clears.
   - **The surface copies:** lever 1 above first (two counts the runtime keeps, printed by the plug-in; a plug-in build), then the seed-gated copy.
   - **hj-0009's black:** the A/B with host-page textures shadowed.
