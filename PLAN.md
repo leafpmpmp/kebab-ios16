@@ -4446,8 +4446,12 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - hj-0009 did what it was built for: no pitch refusal, and the first copies over host pages fell from 0.96 M to 0.013 M texels a command buffer. That is a small part of the copies.
     - **It also brought two faults:** the home bar animates without end, and the App Library's background is black. Both are Core Animation's material effects: the bar's colour follows the brightness behind it, and the App Library's background is a blur of the wallpaper. Both read textures that hj-0009 now lets Turnip read in place, perhaps the 8-byte `RGBA16Float` ones (507 kinds over buffers) that the counts' 128 admits. Not checked.
     - So hj-0009 costs more than it gains as it is.
+- **Run 146: back to generation 8** (owner: "Yes, back to 8"; `out/kebab-p125g8l6.img`, run 144's image, `logs/p146.log`). Generation 8 mounted (8 names listed, check 0.73 s), the coherency probe passed (1.7 ms).
+  - At 154 s of serving: **49 command buffers (0.3 a second, run 145b: 32)**, the GPU busy 0.67 s in all. Pitch refusals are back (`pi27`), as before hj-0009.
+  - All 20,065 submissions retired; no fault, recovery or process exit.
+  - The lock screen on camera is as in run 144 (`captures/p146/screen.jpg`).
+  - So the endless frames came with hj-0009's answers, not with anything else on the phone. Generation 9 stays on Preboot, unused.
 - **Next, to be asked (speed):**
-  - **Back to generation 8:** boot run 144's image (`out/kebab-p125g8l6.img`); generation 8 is still on Preboot. A flash of boot_b and a boot of an image already run.
   - **Research, source only: the IOSurface shadows copied in every frame.** Why metal2vulkan shadows a full-screen surface for "placement" (what Turnip would need for it in place) and when it re-copies one. This is now the larger copy lever.
   - **Research, source only: why textures in place draw black.** Which of hj-0009's newly in-place textures the materials read (the 8-byte formats first), and what Turnip or the A650 needs for them.
   - **A Turnip overlay change: no per-overlap flush for a draw whose fragment shader reads no attachment.** The fetching draws keep it.
