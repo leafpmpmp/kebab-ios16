@@ -4802,13 +4802,39 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **The rows:** `SL la` above 0 shows CA asked; `rr` and `rb` show what it uploaded instead; `TS pi` and `pl` and `TC hin` should fall to about 0, `TP ip` stay.
     - **Compare with run 152** (the same runtime and gate): the 2D engine's alive cycles, TP's 2D pixels, GPU busy and span per command buffer, RAM reads.
     - **Watch for:** images missing or wrong (icons, text, pictures), and slower scrolling or app launches if the uploads cost much CPU.
+- **Run 153a** (owner: "Yes, run 153"; `out/kebab-p127g14stage.img`, `logs/p153a.log`): generation 14 checked against its manifest, `WRITTEN (0)` under `/private/preboot/.hios-gpu-14` (6 files, 42,273,059 bytes), `PASS (8 names listed)`, then the deliberate panic.
+- **Run 153b: the alignment answer removes the per-row host-page copies, but GPU busy per command buffer did not fall** (`out/kebab-p127g14l6.img`, kernel 127, generation 14, `logs/p153b.log`). Generation 14 mounted, sysmem. No fault, recovery or panic; all 22,563 submissions retired; mediaserverd aborted once, as in runs 149–152. The lock screen looked as in run 152 (`captures/p153/lock.jpg`); the owner used the phone and mentioned nothing wrong on screen.
+  - **What hj-0014 changed** (the use window: 2,403 command buffers in 150 s, against run 152's 2,794 in 269 s):
+    - QuartzCore asked the device-wide alignment 3 times (`la`), and the per-format answer was never asked (`lf` 0). It uploaded 534 images in the window (`rr`; 720 since boot, 602 MiB): about 2.2 MB a second of CPU copies.
+    - Pitch refusals (`TS pi`): 615 → 3. Shadows made (`TP sh`): 1,038 → 354. Linear wraps (`TF`): A8 894 → 361, BGRA8 254 → 138 since boot. `TS pl` (refused offsets or layouts other than the pitch) stayed: 166 → 138.
+    - Host-page copies in: 13.6 → 1.3 a command buffer, 1.08 → 0.29 M pixels.
+  - **Per command buffer, against run 152:**
+
+    | | Run 152 | Run 153 |
+    |---|---|---|
+    | Passes / draws | 6.45 / 57.1 | 6.58 / 56.2 |
+    | 3D pixels | 10.00 M | 10.61 M |
+    | GPU busy (span) | 18.44 ms (18.07) | 18.69 ms (18.68) |
+    | 2D engine alive | 13.76 ms | 9.58 ms |
+    | Outside the 2D engine | 4.68 ms | 9.11 ms |
+    | RB busy | 18.73 ms | 15.60 ms |
+    | SP busy / 4 | 19.72 ms | 22.25 ms |
+    | Host-page / surface copies in | 1.08 / 0.23 M px | 0.29 / 0.22 M px |
+    | Keeps / clears (2D) | 4.78 / 6.05 M px | 5.23 / 6.03 M px |
+    | RAM reads / writes | 12.5 / 6.3 M | 14.0 / 7.2 M |
+    | Commit to complete | 32.4 ms | 36.2 ms |
+
+    - The 2D engine's time fell by 4.2 ms, as the fit predicted (0.79 M fewer host-page pixels at about 3.9 cycles each, less the extra keeps). The render backend's busy time fell by 3.1 ms.
+    - But the GPU stayed busy as long: the time outside the 2D engine doubled. About 3 ms a command buffer the GPU was busy with the render backend idle, where in run 152 there was none. The shaders were busier (SP +13 %, stalls on UCHE +1 ms) for 6 % more 3D pixels and the same draws.
+    - This use was denser: 16 command buffers a second against 10.4, and 39 % of them waited behind another on the ring (run 152: 34 %, 24.8 → 28.7 ms each). So part of the change may be the use, not the build. Across the sysmem runs 149, 152 and 153 the 2D engine's time fell 15.8 → 13.8 → 9.6 ms while GPU busy stayed at 17.6 → 18.4 → 18.7. That points to something else setting the command buffer's length; the 2D engine's time no longer predicts it.
+  - **Verdict:** kept. It does what it was built for (the per-row copies are gone, at a small CPU cost, with nothing wrong on screen), but it does not shorten the GPU's time per command buffer. What fills the time outside the 2D engine is the next question.
 
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
     - **The copies are 78 % of GPU busy** (run 150's per-pixel costs): the shadow copies in and the merges' keeps. Moving them to compute dispatches (hj-0012, run 151) was much slower: off.
     - **The seed gate (hj-0013, run 152)** skips 92 % of the surface copies in, but they cost only about 0.7 cycles a pixel: the 2D engine's time fell by about 2 ms a command buffer, not 6–8. Kept.
-    - **Next:** the host-page copies in (researched above): QuartzCore wraps an image's memory as a linear texture when it meets the alignment we report (16), but Turnip needs 64, so those textures become shadows copied in one row per blit, about 7 ms a command buffer. hj-0014 (built; run 153 to be asked): the plug-in answers Turnip's alignment (64), so CA uploads such images once instead. Then the GPU's system cache (LLCC), which our kernel never turns on.
+    - **Next:** the host-page copies in (researched above): QuartzCore wraps an image's memory as a linear texture when it meets the alignment we report (16), but Turnip needs 64, so those textures become shadows copied in one row per blit, about 7 ms a command buffer. hj-0014 (run 153): the plug-in answers Turnip's alignment (64), so CA uploads such images once instead. The per-row copies are gone and the 2D engine's time fell by 4.2 ms a command buffer, but GPU busy did not fall: the time outside the 2D engine doubled. Kept. Next: what sets the command buffer's length outside the 2D engine (research), then the GPU's system cache (LLCC), which our kernel never turns on.
   - **GMEM (Turnip's tiles in on-chip memory):** researched (below). No kernel change; a plug-in build with Turnip's autotune and `nobin`, asked first, after run 148 says how much of the 2D work is clears.
   - **The surface copies:** lever 1 above first (two counts the runtime keeps, printed by the plug-in; a plug-in build), then the seed-gated copy.
   - **hj-0009's black:** the A/B with host-page textures shadowed.
