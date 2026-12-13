@@ -4501,8 +4501,19 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **What it means for 120 Hz** (owner: the end-to-end time should sit below 8.3 ms):
     - Without the 2D work, a command buffer's GPU time would be about 3.3 ms; the queueing behind earlier GPU work (961 of 2,698 fences queued) would shrink with it.
     - So the levers are the blits, not the shaders: the clears (GMEM, where clears stay on-chip) and the shadow copies (the seed-gated copy).
+- **0095 built (kernel 127): `GPUPERF` splits the 2D engine's pixels into copies and clears** (owner: "Yes, both", to this and the GMEM research). `local-changes/0095-kebab-gpu-perf-split.patch`, from `tools/patch-kebab-gpu-perf-split.py` over 0094's header.
+  - **The idea:** a copy reads its source through TP and the CCU; a clear reads nothing. So the source pixels TP fetched for the 2D engine, against the 2D engine's pixels written, give the copies' share.
+  - **Six countables swapped** (Mesa's `a6xx_perfcntrs.xml`), for counters that told little in run 147:
+    - TP `LATENCY_CYCLES`, `LATENCY_TRANS`, `STARVE_CYCLES_SP` → `2D_OUTPUT_PIXELS`, `2D_OUTPUT_PIXELS_POINT`, `2D_OUTPUT_PIXELS_BILINEAR` (`LATENCY_TRANS` read 0, and the other two grew faster than the clock).
+    - RB `STARVE_CYCLES_SP` → `2D_STARVE_CYCLES_SRC` (it read 0): the 2D engine waiting for its source.
+    - CCU `STALL_CYCLES_RB_COLOR_RETURN`, `PARTIAL_BLOCK_READ` → `2D_RD_REQ`, `2D_WR_REQ` (1 % and 0.3 % of their block counts).
+    - The same 69 select registers, written the same way, in the same command buffer; only the values and the lines' keys change. No new kind of register write.
+  - **Host test** (`tools/host-tests/gpu-perf/`, now with 0095's countables against Mesa's names): passed, the five mutants caught, the longest line 214 bytes.
+  - **Build:** kernel 127 (`rebuild.sh 127`; `ATH11K_SYMBOLS=805`, prelink and storage checks passed): `kernel.macho` `eb241520…`, prelink `aa51930d…`, unmuted `c3de3394…`. No warning from the header. The tree's header is byte for byte the host-tested one (`0d9fc11c…`).
+  - `out/kebab-p127g8l6.img` (`c9714620…`, 74,199,040 B): run 147's image with kernel 127 (`build-records/payload-p127g8l6.json`; only the kernel and payload hashes differ from 126's).
+  - **Run 148, to be asked:** boot it, arm at the lock screen, the owner uses the phone as in run 144, then `GPUPERF` and `ACCEL?`. Copies' share of the 2D pixels = TP's 2D output pixels / RB's 2D pixels; the rest are clears (or fills). `2D_RD_REQ` against `2D_WR_REQ` gives the same from the colour cache's side.
 - **Next, to be asked (speed):**
-  - **Split the 2D pixels into copies and clears.** CCU's `2D_RD_REQ` and `2D_WR_REQ` (a copy reads, a clear does not) and RB's `2D_STARVE_CYCLES_SRC` would do it with a different choice of countables: a kernel build of `GPUPERF`'s table and a run. Or count clears by size in the plug-in or runtime.
+  - **Run 148: 0095's split of the 2D pixels** (`out/kebab-p127g8l6.img`), as above.
   - **GMEM (Turnip's tiles in on-chip memory):** clears on-chip, no per-overlap flush, one store per tile. Needs the kernel's UCHE GMEM range (`0xe0b`–`0xe0e`, a new kind of register write) and `gmem_base` agreed; houji's BGRA8 GMEM note to be understood first. Research first, source only.
   - **The surface copies:** lever 1 above first (two counts the runtime keeps, printed by the plug-in; a plug-in build), then the seed-gated copy.
   - **hj-0009's black:** the A/B with host-page textures shadowed.

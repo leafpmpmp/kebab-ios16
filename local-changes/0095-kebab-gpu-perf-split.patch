@@ -1,0 +1,41 @@
+diff -ruN a/iokit/Kernel/arm/KebabNativeA650Perf.h b/iokit/Kernel/arm/KebabNativeA650Perf.h
+--- a/iokit/Kernel/arm/KebabNativeA650Perf.h	2026-12-13 14:52:53.465987003 +0800
++++ b/iokit/Kernel/arm/KebabNativeA650Perf.h	2026-12-13 14:52:53.466606116 +0800
+@@ -30,6 +30,12 @@
+  * another writer) is marked stale, and the next GPUPERF arms again.
+  * The words (KPFArm, KPFReadWords), the reading (KPFRead) and the lines (KPFFormat) are host-tested
+  * (tools/host-tests/gpu-perf) on a CP model.
++ *
++ * kebab 0095: six countables swapped to split the 2D engine's pixels into copies and clears (run 147: it is alive
++ * 85 % of a frame's GPU time). A copy reads its source through TP and the CCU, a clear reads nothing: TP's
++ * 2D_OUTPUT_PIXELS (and its point and bilinear parts) for TP's latency counts and SP starve, RB's
++ * 2D_STARVE_CYCLES_SRC for its SP starve, CCU's 2D_RD_REQ and 2D_WR_REQ for its colour-return stall and partial
++ * reads.
+  */
+ #ifndef KEBAB_NATIVE_A650_PERF_H
+ #define KEBAB_NATIVE_A650_PERF_H
+@@ -84,15 +90,16 @@
+     {2, 39, "fs_efu"}, {2, 37, "fs_tex"}, {2, 42, "fs_bary"}, {2, 52, "icl1_miss"}, {2, 72, "any_eu"},
+     {2, 71, "eu"}, {2, 69, "starve_hlsq"},
+     /* FS_STAGE_EFU_/TEX_/BARY_INSTRUCTIONS ICL1_MISSES ANY_EU_WORKING WORKING_EU STARVE_CYCLES_HLSQ */
+-    {3, 0, "busy"}, {3, 1, "st_uche"}, {3, 2, "lat"}, {3, 3, "lat_n"}, {3, 6, "l1"}, {3, 7, "l1_miss"},
+-    /* TP: BUSY_CYCLES STALL_CYCLES_UCHE LATENCY_CYCLES LATENCY_TRANS L1_CACHELINE_REQUESTS _MISSES */
+-    {3, 10, "px"}, {3, 11, "f16"}, {3, 12, "f32"}, {3, 13, "quads"}, {3, 55, "starve_sp"}, {3, 56, "starve_uche"},
+-    /* OUTPUT_PIXELS FILTER_WORKLOAD_16BIT _32BIT QUADS_RECEIVED STARVE_CYCLES_SP _UCHE */
+-    {4, 0, "busy"}, {4, 44, "st_ccu"}, {4, 5, "starve_sp"}, {4, 14, "c_rd"}, {4, 15, "c_wr"}, {4, 29, "px3d"},
++    {3, 0, "busy"}, {3, 1, "st_uche"}, {3, 33, "px2d"}, {3, 34, "px2d_pt"}, {3, 6, "l1"}, {3, 7, "l1_miss"},
++    /* TP: BUSY_CYCLES STALL_CYCLES_UCHE 2D_OUTPUT_PIXELS 2D_OUTPUT_PIXELS_POINT L1_CACHELINE_REQUESTS _MISSES */
++    {3, 10, "px"}, {3, 11, "f16"}, {3, 12, "f32"}, {3, 13, "quads"}, {3, 35, "px2d_bil"}, {3, 56, "starve_uche"},
++    /* OUTPUT_PIXELS FILTER_WORKLOAD_16BIT _32BIT QUADS_RECEIVED 2D_OUTPUT_PIXELS_BILINEAR STARVE_CYCLES_UCHE */
++    {4, 0, "busy"}, {4, 44, "st_ccu"}, {4, 25, "starve_src2d"}, {4, 14, "c_rd"}, {4, 15, "c_wr"}, {4, 29, "px3d"},
+     {4, 23, "alive2d"}, {4, 28, "px2d"},
+-    /* RB: BUSY_CYCLES STALL_CYCLES_CCU STARVE_CYCLES_SP C_READ C_WRITE 3D_PIXELS 2D_ALIVE_CYCLES 2D_VALID_PIXELS */
+-    {5, 0, "busy"}, {5, 2, "st_color"}, {5, 5, "blocks"}, {5, 7, "hits"}, {5, 8, "partial"},
+-    /* CCU: BUSY_CYCLES STALL_CYCLES_RB_COLOR_RETURN COLOR_BLOCKS COLOR_BLOCK_HIT PARTIAL_BLOCK_READ */
++    /* RB: BUSY_CYCLES STALL_CYCLES_CCU 2D_STARVE_CYCLES_SRC C_READ C_WRITE 3D_PIXELS 2D_ALIVE_CYCLES
++     * 2D_VALID_PIXELS */
++    {5, 0, "busy"}, {5, 27, "rd2d"}, {5, 5, "blocks"}, {5, 7, "hits"}, {5, 28, "wr2d"},
++    /* CCU: BUSY_CYCLES 2D_RD_REQ COLOR_BLOCKS COLOR_BLOCK_HIT 2D_WR_REQ */
+     {6, 0, "busy"}, {6, 1, "st_arb"}, {6, 2, "lat"}, {6, 3, "lat_n"}, {6, 4, "rd_tp"}, {6, 27, "rd_ch0"},
+     /* UCHE: BUSY_CYCLES STALL_CYCLES_ARBITER VBIF_LATENCY_CYCLES _SAMPLES VBIF_READ_BEATS_TP _CH0 */
+     {6, 28, "rd_ch1"}, {6, 9, "req_tp"}, {6, 18, "evicts"}, {6, 33, "st_wr"}, {6, 38, "ram_rd"},

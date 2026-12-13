@@ -1,9 +1,9 @@
 #!/bin/bash
-# Host test of kebab 0094 (tools/patch-kebab-gpu-perf.py): GPUPERF's words on a CP model, its reading and lines,
+# Host test of kebab 0094 and 0095 (tools/patch-kebab-gpu-perf.py, tools/patch-kebab-gpu-perf-split.py): GPUPERF's words on a CP model, its reading and lines,
 # under ASan and UBSan, then four mutants of the header, each of which must fail.
 # Usage, in an empty directory:
 #   bash <repo>/tools/host-tests/gpu-perf/build.sh KebabNativeA650Perf.h KebabA650CpCore.h MESA_COUNTABLES_INC
-# KebabNativeA650Perf.h from a tree patched through 0094; KebabA650CpCore.h from the same tree (osfmk/kern);
+# KebabNativeA650Perf.h from a tree patched through 0095 (tools/KebabNativeA650Perf.h is 0094's; 0095 edits it); KebabA650CpCore.h from the same tree (osfmk/kern);
 # MESA_COUNTABLES_INC generated from Mesa's a6xx_perfcntrs.xml (each countable's name and value, see test.cpp).
 set -u
 [ $# -eq 3 ] || { echo "usage: build.sh PERF_H CPCORE_H MESA_COUNTABLES_INC" >&2; exit 2; }
