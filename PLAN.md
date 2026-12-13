@@ -4203,11 +4203,39 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **What it showed: in use, a command buffer completes 2.3 times sooner** (37.6 ms against 85.8 ms on average). The waiting behind earlier ones fell from 64 ms to 17 ms a command buffer.
     - The gain is smaller than at boot because the GPU's own 21 ms (at 587 MHz, the top clock) is now more than half of it.
     - The two flush passes now cost about 7 ms a command buffer under the lock: 3.6 ms before the submission, 3.4 ms after the retirement. In use each pass covers about 150 imports, against 31 at boot.
+- **The import flushes' options, researched (2026-12-13, owner: "Yes, research"; source reading only, no phone step).**
+  - **Why both flushes are needed now:** GPUVM programs bank 1 with MAIR0 = 0x44 and MAIR1 = 0 (`KVGProgram` in `KebabA650GpuVmCore.h`). So every GPU mapping, imports included, is Normal non-cacheable (index 0) and inner shareable (`KGAttrs`). The CPU maps the surfaces write-back. The kernel therefore cleans before the GPU reads and invalidates before the CPU reads.
+  - **Mainline Linux treats the A650 as IO-coherent** (torvalds/linux, master):
+    - `adreno/a6xx_catalog.c`: the A650 entry (0x06050002) carries `ADRENO_QUIRK_HAS_CACHED_COHERENT`. `adreno_device.c` sets `priv->has_cached_coherent` from it.
+    - `msm_gem.c`: a `MSM_BO_CACHED_COHERENT` buffer is mapped with `IOMMU_CACHE` and gets no cache maintenance. Turnip on msm then offers host-cached, host-coherent memory (`tu_knl_drm_msm.cc`).
+    - `iommu/io-pgtable-arm.c`: `IOMMU_CACHE` gives MAIR index 1 (0xff, write-back, read- and write-allocate) and inner shareable; without it, index 0 (0x44).
+    - `arch/arm64/boot/dts/qcom/sm8250.dtsi`: the GPU's SMMU (`adreno_smmu`, 0x3da0000, the one we program) is `dma-coherent`.
+    - No GPU register for coherency was found in `a6xx_gpu.c`.
+  - **Downstream KGSL** (LineageOS's sm8250 kernel) has the mechanism (`KGSL_MEMFLAGS_IOCOHERENT` maps with `IOMMU_CACHE`). What turns on `KGSL_MMU_IO_COHERENT` was not found, and kona's GPU DT has no property for it. That is neither for nor against.
+  - **The rest of our bank already matches Linux.**
+    - CBAR 0x1f300 is stage 1 with stage 2 bypassed as write-back, non-shareable. That is the value Linux's arm-smmu writes for a stage-1 bank.
+    - The GPU stream's S2CR is 1: translate through bank 1, with no attribute overrides.
+    - So the page-table entries' attributes decide.
+  - **What coherent imports would take (0092, to be asked):**
+    - In GPUVM, MAIR0 0x44 → 0xff44. Index 1 becomes write-back; index 0 stays as it is for the kernel's own memory. This is a new value in a register already written: a new kind of SMMU write.
+    - Writable and pinned imports' entries with AttrIndx 1, in `KUCMap`. These are page-table memory, not registers.
+    - No flush for those imports on either side. 0091's skip stays for the fallback.
+    - **A self-test before trusting it, at the start of serving:**
+      1. The CPU leaves dirty lines in one test page and clean cached lines in another.
+      2. The GPU copies the first page into the second (CP_MEM_TO_MEM).
+      3. The CPU reads without invalidating.
+      - A stale value in either direction turns coherency off for that boot, and the flushes stay.
+      - This is a new GPU command stream, so it is asked with the rest.
+      - Reading the SMMU's ID0 (coherent table walks) would add evidence.
+    - A kill switch in the ADT (`hios-gpu-coherent` = 0), and 0091's host test extended.
+  - **What it would save in use:** both passes, about 7 ms a command buffer under `kuc_lock`, and 24 s of CPU over run 142's use. Commit-to-complete would fall from 37.6 ms toward 30 ms. The GPU's own 21 ms remains.
+  - **If coherency doesn't hold:** wrong data shows as stale pixels, and the GPU, SMMU and memory take no harm. The self-test is there so that it falls back instead.
+  - **The other two options, weighed and set aside:**
+    - **The VM's modified bits** would help only the submission side. On arm64, XNU tracks modification by write-protecting the page, so clearing the bit makes the next CPU write to each page fault. The VM's own dirty state would also have to be carried into `vm_page`. That is a change to XNU's VM for half the gain.
+    - **Imports named per submission:** Turnip on msm sends its whole buffer list with every submission and tracks no per-command-buffer use. metal2vulkan knows its resources, but they would need a path through Turnip and the ABI. One missed import gives stale data. That is three projects for about the same gain.
+  - **Later, once imports are coherent:** the kernel's own buffers could be CPU-cached as well. houji's ABI already reserves `NativeAdrenoDeviceCachedCoherent` ("unused until IO-coherent BO memory exists"), which Turnip's Darwin backend turns into `has_cached_coherent_memory`.
 - **Next, to be asked (speed):**
-  - **The submission side's cleaning, now the largest kernel cost in use** (3.6 ms a submission, 153 imports, 47 MiB). Every submission cleans every writable or pinned import, because the kernel can't tell which ones the CPU wrote. The wait side's remaining 3.4 ms has the same cause: each retirement invalidates every writable import. Options, to be researched before asking:
-    - GPU mappings that snoop the CPU's caches (IO coherency), if the A650's path through the SMMU on SM8250 supports it. Neither side would then flush. It would mean new SMMU attribute writes, a new kind of hardware write.
-    - Cleaning only the pages the CPU wrote, from the VM's modified bits. Clearing those bits would hide writes from the VM's own dirty tracking, so it needs care.
-    - Turnip naming the imports each submission uses: an ABI change, and Turnip's Darwin backend would have to track them.
+  - **0092, coherent imports, as above:** the MAIR0 value, the entries' index and the self-test are the steps to ask for.
   - **Turnip's CPU wait before each submission** (`darwin_queue_submit`). It no longer flushes each time, but it is still a kernel round trip per submission in 1 ms slices. A wait on the GPU could replace it: CP_WAIT_FOR_IDLE or CP_WAIT_REG_MEM on the previous fence at the head of the kernel's submission, with an ABI flag Turnip reads. This changes the GPU's command stream, so it is asked first.
   - hj-0008: move the shader cache's scan later (5.2 s in 138).
   - Host time stamps on the console log, so boots can be timed. This is a tool change, not a phone step.
