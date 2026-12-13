@@ -4278,9 +4278,40 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - Storage as before: one failed UFS command in 84,587, the same one at boot (`command 0x00`, line 185).
     - The longest command buffer took 117 ms (runs 140 and 142: 84 and 70 ms). It is one value in 104, at boot; the use will show whether it recurs.
   - **The screen was not seen yet.** The power key was pressed at line 10,154 (`KEBAB KEYS: power PRESSED`), and backboardd turned the display off at line 10,192 by the same path as every display-off in runs 140 and 142. So the camera's frame (`captures/p143/`) shows the panel asleep. Runs 139–142 stayed lit at the lock screen until used.
+  - **In use** (owner: "Done, go on", given in place of "Screen looks wrong"). The owner used the phone for about 5 minutes and put it to sleep with the power key. Then `UFS?` and `ACCEL?` were read at 487 s of serving. The figures below are this reading less the boot one: 305 s and 3,054 command buffers, about 10 a second. That use was much busier than run 142's, which also held idle time.
+
+    | | Run 142 in use (kernel 123) | Run 143 in use (kernel 124, coherent) |
+    |---|---|---|
+    | Command buffers / submissions | 3,450 / 3,498 | 3,054 / 3,093 |
+    | Mean commit-to-complete / GPU span / host submit | 37.6 / 20.9 / 4.9 ms | **38.2** / 22.0 / **0.9** ms |
+    | Commit-to-complete less the GPU span | 16.7 ms | **16.2 ms** |
+    | Import flushes | 998,843 (307 GiB in 24.2 s) | **0** |
+    | Submission-side pass / wait-side pass | 3.6 ms / about 3.4 ms a command buffer | **49 µs / 10 µs** |
+    | Waiting for `kuc_lock`, wait side | 1.69 s (longest 10.3 ms) | 45 ms (longest 30 ms) |
+
+    - 1,913 imports were mapped coherent. 447,263 submission-side flushes (145 a submission), 3,706,089 wait-side flushes and 1,636 flushes at free were skipped.
+    - The longest command buffer took 281 ms, and the longest GPU span 195 ms (run 142: 422 and 178 ms).
+    - Waits: 143,345 calls, 89,430 of them polls; 34,044 returned, 109,301 timed out (Turnip's 1 ms slices), 59.7 s blocked in all.
+    - All 23,215 submissions retired, with no recoveries, losses, late fences or GPU fault.
+    - backboardd's connection reached 1,001 objects at a capacity of 1,024, with `full=0` and `grow_failed=0`.
+    - **mediaserverd aborted (signal 6) during the use** (line 19,141), as in run 142. It is not a GPU client.
+    - The framebuffer swap still flushes its surface (0092 leaves it alone): 31 flushes in 58 calls, 838 µs each.
+- **What 0092 showed: the flushes were not what kept a command buffer waiting in use.**
+  - **The kernel's side is now small.** A submission's pass takes 49 µs, and its hold on the lock 0.2 ms. The host submit span fell from 4.9 to 0.9 ms. About 24 s of CPU cache maintenance under the lock, over a use like run 142's, is gone.
+  - **At boot, a command buffer completes about 3 ms sooner** (22.2 ms against 25.2–26.9).
+  - **In use, commit-to-complete did not change** (38.2 ms against 37.6). The 16 ms beyond the GPU's own time is still there, so the flushes ran while command buffers were waiting for something else.
+  - **What is left, per command buffer in use:** the GPU's own 22 ms, and 16 ms more. The likely parts of the 16 ms are:
+    - waiting behind earlier command buffers on the GPU (at 22 ms each, a second one committed with the first waits about 22 ms);
+    - Turnip's CPU wait before each submission, in 1 ms slices (109,301 time-outs in 305 s).
+    - The console's counts can't yet separate them.
+  - **The GPU span rose from 20.9 to 22.0 ms in use**, but not at boot (13.2 against 12.9–13.4). The two uses were different, so this doesn't show whether the GPU's snooped reads cost time.
+  - **The screen:** the owner reported nothing wrong, so the shaders' paths look coherent as well as the command processor's. 0092 stays on.
 - **Next, to be asked (speed):**
-  - **Run 143 in use:** the owner wakes the phone, checks the lock screen and home screen for stale or torn surfaces, and uses it as in run 142. Then `UFS?` and `ACCEL?` are read and compared with run 142 in use (37.6 ms mean).
-    - The screen wrong (stale or torn surfaces): run `out/kebab-p124g8l6nc.img` to confirm, and coherency stays off.
+  - **Split the 16 ms (0093, kernel only, no GPU command or register change).** The kernel already has each submission's time and each fence's retirement time (the interrupt). For each submission it would also record:
+    - how long it queued behind an earlier submission still running (from its arrival to the previous fence's retirement);
+    - how long its own fence took after that;
+    - the gap from the retirement of the fence a space waited on to that space's next submission. That gap is Turnip's CPU wait plus the host's turnaround.
+    - Counted in a new `ACCEL?` line, read at boot and in use. That says whether the GPU-side wait below is worth its change to the command stream.
   - **Turnip's CPU wait before each submission** (`darwin_queue_submit`). It no longer flushes each time, but it is still a kernel round trip per submission in 1 ms slices. A wait on the GPU could replace it: CP_WAIT_FOR_IDLE or CP_WAIT_REG_MEM on the previous fence at the head of the kernel's submission, with an ABI flag Turnip reads. This changes the GPU's command stream, so it is asked first.
   - hj-0008: move the shader cache's scan later (5.2 s in 138).
   - Host time stamps on the console log, so boots can be timed. This is a tool change, not a phone step.
