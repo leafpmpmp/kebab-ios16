@@ -4183,9 +4183,28 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - Wait side: 85,588 imports flushed (76.7 GiB in 6.04 s, about 2.6 ms per command buffer), 9,762,310 skipped (99.1 %). Lock waits there totalled 0.49 s, longest 9.5 ms.
     - Waits: 326,737 calls, 292,436 of them polls; 278,288 returned, 48,449 timed out, 38.2 s blocked in all.
     - Storage was steady: one failed UFS command in 214,778, the same one at boot as in runs 139–141 (`command 0x00`, line 185).
+  - **In use** (owner: "Done, go on"). The owner used the phone as in run 139, then `UFS?` and `ACCEL?` were read at 52,858 s. The figures below are this reading less the 12-hour idle one. The 9,670 s between them also hold idle time: at the idle rate, about 500 of the 3,450 command buffers.
+
+    | | Run 139 in use (kernel 122) | Run 142 in use (kernel 123, skip on) |
+    |---|---|---|
+    | Command buffers / submissions | 2,174 submissions | 3,450 / 3,498 |
+    | Mean commit-to-complete / GPU span / host submit | 85.8 / 22.0 / 7.7 ms | **37.6** / 20.9 / 4.9 ms |
+    | Commit-to-complete less the GPU span | 63.8 ms | **16.7 ms** |
+    | Import flushes a submission | about 1,900 | **286** |
+    | `T pipeline` since boot | 221 in 1,539 ms (longest 77 ms) | 236 in 1,530 ms (longest 44 ms) |
+
+    - The longest command buffer took 422 ms, and the longest GPU span 178 ms (33 ms when idle). The console's counts can't say which frame they were.
+    - Submission side: 3,498 passes, 534,862 imports (153 a pass), 161.3 GiB in 12.68 s. That is 3.6 ms a pass (47 MiB), longest 11.1 ms. Waiting for `kuc_lock` took 0.48 s in all (longest 11.7 ms).
+    - Wait side: 463,981 imports flushed (146.1 GiB in 11.56 s, 3.4 ms a command buffer), 7,684,099 skipped (94.3 %). Lock waits there totalled 1.69 s (longest 10.3 ms).
+    - Waits: 206,944 calls, 154,180 of them polls; 92,642 returned, 114,302 timed out, 58.1 s blocked.
+    - All 25,836 submissions retired, with no recoveries, losses, late fences or GPU fault.
+    - backboardd's connection reached 1,024 objects at a capacity of 1,024 (it grows to 4,096), with `full=0` and `grow_failed=0`. Its `refused=161,408` counts every call that returned an error (`KGDCall`), the fence waits' timeouts included; run 139 showed the same.
+    - **mediaserverd aborted (signal 6) during the use** (`logs/p142b.log` line 81,208). It did so in the five boots before 0090, and not in run 139. With storage now fast, the slow storage is a less likely cause. It is not a GPU client.
+  - **What it showed: in use, a command buffer completes 2.3 times sooner** (37.6 ms against 85.8 ms on average). The waiting behind earlier ones fell from 64 ms to 17 ms a command buffer.
+    - The gain is smaller than at boot because the GPU's own 21 ms (at 587 MHz, the top clock) is now more than half of it.
+    - The two flush passes now cost about 7 ms a command buffer under the lock: 3.6 ms before the submission, 3.4 ms after the retirement. In use each pass covers about 150 imports, against 31 at boot.
 - **Next, to be asked (speed):**
-  - **The owner's use on run 142,** as in run 139, then `ACCEL?` through `logs/p142b-cmd`, less the 12-hour idle reading. Compare commit-to-complete (run 139 in use: 86 ms mean) and the three flush lines.
-  - **The submission side's cleaning, the largest flush cost left.** Every submission cleans every writable or pinned import, because the kernel can't tell which ones the CPU wrote. Options, to be researched before asking:
+  - **The submission side's cleaning, now the largest kernel cost in use** (3.6 ms a submission, 153 imports, 47 MiB). Every submission cleans every writable or pinned import, because the kernel can't tell which ones the CPU wrote. The wait side's remaining 3.4 ms has the same cause: each retirement invalidates every writable import. Options, to be researched before asking:
     - GPU mappings that snoop the CPU's caches (IO coherency), if the A650's path through the SMMU on SM8250 supports it. Neither side would then flush. It would mean new SMMU attribute writes, a new kind of hardware write.
     - Cleaning only the pages the CPU wrote, from the VM's modified bits. Clearing those bits would hide writes from the VM's own dirty tracking, so it needs care.
     - Turnip naming the imports each submission uses: an ABI change, and Turnip's Darwin backend would have to track them.
