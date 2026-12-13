@@ -4677,12 +4677,40 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - The sysmem primitive-mode and sysmem clear-coherency patches are for the A750 (`has_coherent_ubwc_flag_caches`, `has_generic_clear`, A7xx). A data point from them: on the A750, `FLUSH_PER_OVERLAP_AND_OVERWRITE` made backboardd's GPU time 3.5 times longer. On the A650 Turnip needs it in sysmem for UBWC (`tu_pipeline.cc:3786`), and our 3D work is 1.8 ms a command buffer, so not our limit now.
   - The submission split guards against A7xx concurrent binning (a BV thread); the A650 has none, and we run `nocb`.
   - Two GMEM patches (mutable-format swap, dynamic feedback loops in GMEM): GMEM is parked here (run 150).
+- **Research, source and counters only: why the copies are slow** (owner: "Research copy speed"; Turnip, the runtime, the plug-in, our kernel and Linux 7.3's msm on this PC read as data; runs 149–151's readings fitted again). Nothing built or run.
+  - **The copies in are the costly pixels.** Fitted exactly over the three uses (the 2D engine's cycles against each kind's pixels): a copy from host memory into an image costs 1.26 cycles a pixel, an image-to-image keep 0.46, a clear 0.26. So in run 149's use the copies in took about 9.9 ms of the 17.6 ms, the keeps 3.5 ms and the clears 2.3 ms.
+    - A fit over all six readings with four kinds is less sure, since the readings move together. It puts the IOSurface copies at 1.7 cycles a pixel and the copies over host pages at 1.0.
+  - **Turnip's row-by-row path is not the main cost.**
+    - On A6xx Turnip copies a buffer into an image one row per blit when the source's address or pitch is not a multiple of 64 bytes (`tu_clear_blit.cc:2843`).
+    - That path certainly runs for the pitch-refused textures over host pages: 0.78 M pixels a command buffer in run 149's use, 17 % of the copies in.
+    - The full-screen surfaces' flushed size, 11,239,424 bytes (343 × 32 KiB), fits a 4,608-byte row, which is a multiple of 64. It does not fit 4,500 or 4,544. The fit also makes the surface copies the dearer ones.
+  - **What sets a copy in apart from a keep** (each a candidate; the counters can't separate them):
+    - The source is linear and uncompressed. A keep reads a UBWC image.
+    - The source is the surface's own pages, mapped coherent (snooped) since 0092. This is the weakest candidate: 0092 left the boot command buffers' GPU span unchanged (13.2 ms against 12.9–13.4), though each of them copies a full screen in.
+    - The GPU uses 4 KiB pages with non-cacheable table walks: bank 1's TCR is 0x00802020 (IRGN0 and ORGN0 0). A full-screen source spans 2,744 pages. Linux walks this SMMU coherently (`dma-coherent`).
+    - **The GPU has no system cache.** Linux 7.3 activates the GPU's two LLCC slices on the A650 (`a6xx_llc_activate`, `a6xx_gpu.c:1969`: `LLCC_GPU` and `LLCC_GPUHTW`). It also writes the GPU's slice ID into `GBIF_SCACHE_CNTL1` (0x3c02); with an MMU-500, the XBL programs the walker's. Our kernel never activates a slice and never writes 0x3c01 or 0x3c02.
+    - UCHE's mean read latency is 182–225 cycles (310–380 ns). It is highest in the readings with the most copies in.
+  - **The copies in are mostly re-copies.**
+    - 98 % of the texels first copied into large surfaces' shadows are for shadows that stood earlier (`CT` `se` 2.75 M of `ls` 2.80 M a command buffer in run 149's use).
+    - The runtime copies a standing shadow in again at each command buffer's first encoder, to catch the CPU's writes since (`shadow.rs:10-23`).
+    - Its `DirtyPages` hook (`dirty_pages.rs`) lets a source name the pages changed since a stamp. It already reports the runtime's own merges by writer, so a shadow is not copied again for its own writes.
+    - The plug-in gives no source (`HostMemory::new`).
+  - **Levers, by size and cost:**
+    1. **A seed-driven `DirtyPages` source for IOSurface imports** (plug-in only; no new kind of GPU command):
+       - If the seed is unchanged, no page changed except those the runtime reports. If the seed moved, the whole surface changed.
+       - The plug-in bumps a surface's seed (lock and unlock) after a command buffer's merges into it complete, so other processes see them. It keeps its own bumps apart.
+       - Gain: up to 6–8 ms a command buffer at run 149's use (2.75 M pixels at 1.26–1.7 cycles).
+       - Risk: a writer that does not bump the seed gives stale pixels, never a fault.
+       - Counters: copies skipped and taken, seeds moved, own bumps.
+    2. **The system cache for the GPU** (kernel: activate the two slices through the LLCC controller and write `GBIF_SCACHE_CNTL1`). It helps every GPU memory access, not only the copies. These are new kinds of hardware writes (the LLCC controller), so research comes first: what the XBL leaves set, and SM8250's slice table.
+    3. **Cacheable table walks** (bank 1's TCR): a new value in a register already written.
+    4. **Render IOSurfaces in place** (no copy in, keep or merge): the largest gain, about 13 of the 17.6 ms in run 149. But the runtime shadows render targets by design (`in_place.rs:27-31`), so this is a policy question for the owner.
 
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
     - **The copies are 78 % of GPU busy** (run 150's per-pixel costs): the shadow copies in and the merges' keeps. Moving them to compute dispatches (hj-0012, run 151) was much slower: off.
-    - **Next:** why the 2D engine copies at only 4.5 bytes a cycle (research, source and counters: the memory's GPU mapping and caching, UBWC, Turnip's copy path), which would speed every copy; or the seed-driven `DirtyPages` source, which removes copies in of unchanged surfaces (up to 2.75 M of 4.6 M) at a risk of stale frames.
+    - **Next** (the copy research, after run 151): the copies in cost 1.26 cycles a pixel, and 98 % of the large surfaces' copies are re-copies of standing shadows. A seed-driven `DirtyPages` source in the plug-in would skip them (up to 6–8 ms a command buffer). After that comes the GPU's system cache (LLCC), which our kernel never turns on.
   - **GMEM (Turnip's tiles in on-chip memory):** researched (below). No kernel change; a plug-in build with Turnip's autotune and `nobin`, asked first, after run 148 says how much of the 2D work is clears.
   - **The surface copies:** lever 1 above first (two counts the runtime keeps, printed by the plug-in; a plug-in build), then the seed-gated copy.
   - **hj-0009's black:** the A/B with host-page textures shadowed.
