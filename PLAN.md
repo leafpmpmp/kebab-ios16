@@ -4387,10 +4387,10 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - Per pass: a clear is a blit plus a cache flush and a WFI; the end-of-pass barrier is a flush and a WFI. Both are small at 7.5 passes.
   - **GMEM** (Turnip's tiles in on-chip memory, instead of sysmem):
     - Autotune would send every metal2vulkan colour pass to GMEM, because of the flush above (`tu_autotune.cc:1769`). There draws flush only per overlap, and blending and clears stay on-chip.
-    - It needs the kernel to program the UCHE GMEM range and agree on `gmem_base`, a new kind of GPU register write. Our kernel reports base 0 and writes no such range.
+    - ~~It needs the kernel to program the UCHE GMEM range~~ **Corrected 2026-12-13:** it doesn't. Linux leaves the UCHE GMEM range unwritten on the A650 family and reports `gmem_base` 0, as we do (see "Research, source only: GMEM" below).
     - houji's BGRA8 GMEM colour note has no detail in their tree. It is the riskiest lever.
   - **UBWC:** on for Turnip's own optimal images; never for IOSurfaces (imported linear).
-    - Nothing programs `RB_NC_MODE_CNTL`, `TPL1_NC_MODE_CNTL` or `SP_NC_MODE_CNTL` (not our kernel, not Turnip; Linux sets them in `a6xx_set_ubwc_config`). Turnip lays UBWC images out for a highest bank bit of 16.
+    - ~~Nothing programs `RB_NC_MODE_CNTL`, `TPL1_NC_MODE_CNTL` or `SP_NC_MODE_CNTL`~~ **Corrected 2026-12-13:** our init table writes all three (`0x8e08` = 0x816, `0xb604` = 6, `0xae02` = 0x26, `KebabA650CpRegisters.h`); whether the values match Linux's `a6xx_set_ubwc_config` for the A650 is not checked. Turnip lays UBWC images out for a highest bank bit of 16.
     - A lead for the rendering faults (the purple tint), not for speed. Set aside, as the owner asked.
   - **The polls, traced** (`tu_knl_darwin.cc`, Mesa's `vk_sync_timeline.c`, metal2vulkan's `completion.rs`):
     - Most of the "already done" waits are Turnip reaping freed buffers (`darwin_reap_locked`) and Mesa's timeline clean-ups (`vk_sync_timeline_gc_locked`), not the completion path. So their 9.5 ms average is not how late completions are seen.
@@ -4512,15 +4512,28 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Build:** kernel 127 (`rebuild.sh 127`; `ATH11K_SYMBOLS=805`, prelink and storage checks passed): `kernel.macho` `eb241520…`, prelink `aa51930d…`, unmuted `c3de3394…`. No warning from the header. The tree's header is byte for byte the host-tested one (`0d9fc11c…`).
   - `out/kebab-p127g8l6.img` (`c9714620…`, 74,199,040 B): run 147's image with kernel 127 (`build-records/payload-p127g8l6.json`; only the kernel and payload hashes differ from 126's).
   - **Run 148, to be asked:** boot it, arm at the lock screen, the owner uses the phone as in run 144, then `GPUPERF` and `ACCEL?`. Copies' share of the 2D pixels = TP's 2D output pixels / RB's 2D pixels; the rest are clears (or fills). `2D_RD_REQ` against `2D_WR_REQ` gives the same from the colour cache's side.
+- **Research, source only: GMEM on our stack** (owner: "Yes, both"; a helper read Turnip, houji, our tree and Linux 7.3's and 5.10's msm on this PC; the UCHE, autotune and policy claims checked by hand). Nothing built or run.
+  - **The kernel needs nothing new.** Linux writes `UCHE_GMEM_RANGE_MIN/MAX` only outside the A650 family (`a6xx_gpu.c:1279-1290`, `adreno_is_a650_family` = 6xx gen 3 and 4) and reports `MSM_PARAM_GMEM_BASE` 0 from gen 3 on (`adreno_gpu.c:384-389`). Our DeviceInfo sends base 0 and 0x120000; Turnip uses the base only in descriptors that read GMEM and never writes `0xe0b`–`0xe0e`. Our UCHE writes (`0xe05`–`0xe0a`) match Linux's, and none of the registers GMEM rendering adds falls in our `CP_PROTECT` ranges (ours equal Linux's `a650_protect_regs`).
+  - **The colour cache:** in GMEM mode a 48 KiB colour cache at 0x114000, the tiles below it (`tu_cmd_buffer.cc:622-688`, `fd6_gmem_cache.h`).
+  - **How the plug-in picks:** `NativeTurnipPolicy.h` sets `TU_DEBUG=sysmem,nocb`, or `nocb` when built with `--turnip-render-mode autotune`. `nocb` does nothing on the A650 (A7xx only). With autotune, every pass whose pipeline flushes per overlap goes to GMEM (`tu_autotune.cc:1769`): all metal2vulkan colour passes with a draw. Passes that sample their own attachment (feedback loops) stay sysmem. Forcing `gmem` would also send clear-only passes to GMEM, which load and store the whole area: worse.
+  - **GMEM still flushes per overlap,** but on-chip.
+  - **houji's BGRA8 note:** only a pointer to UniXNU's web guide (not on disk, not fetched). houji's GPU is an A750, with other CCU and GMEM paths; their autotune run reported no change. BGRA8 in GMEM on an A650 is Linux's ordinary case. Unknown; to be checked by eye.
+  - **Risks, highest first:**
+    1. Hardware binning, a GPU path new to us: a full-screen BGRA8 pass is 10–12 tiles, so binning turns on. A visibility-stream overflow is caught and the buffer grown on the next command buffer (most likely a wrong frame, not a hang). `TU_DEBUG=nobin` avoids it.
+    2. The BGRA8 question.
+    3. Clears outside render passes stay 2D blits; how many of the clear pixels are in-pass is not known.
+    4. metal2vulkan's "dont-care" degrade: its Load answer, and the pass after a reach clear, would read the whole area into GMEM, which sysmem never did.
+    5. Each switch between GMEM and sysmem cache layouts costs a flush and a wait for idle.
+  - **The smallest experiment:** a plug-in build with `--turnip-render-mode autotune` and `NativeTurnipPolicy.h`'s flags `nocb,nobin`; no kernel change. Compare with runs 147 and 148: GPU busy and span per command buffer, RB 2D pixels and alive cycles, TP's 2D pixels (copies should stay), colour reads and writes, UCHE, faults; colours and black areas on screen. Then without `nobin`.
 - **Next, to be asked (speed):**
   - **Run 148: 0095's split of the 2D pixels** (`out/kebab-p127g8l6.img`), as above.
-  - **GMEM (Turnip's tiles in on-chip memory):** clears on-chip, no per-overlap flush, one store per tile. Needs the kernel's UCHE GMEM range (`0xe0b`–`0xe0e`, a new kind of register write) and `gmem_base` agreed; houji's BGRA8 GMEM note to be understood first. Research first, source only.
+  - **GMEM (Turnip's tiles in on-chip memory):** researched (below). No kernel change; a plug-in build with Turnip's autotune and `nobin`, asked first, after run 148 says how much of the 2D work is clears.
   - **The surface copies:** lever 1 above first (two counts the runtime keeps, printed by the plug-in; a plug-in build), then the seed-gated copy.
   - **hj-0009's black:** the A/B with host-page textures shadowed.
   - **A Turnip overlay change: no per-overlap flush for a draw whose fragment shader reads no attachment.** The fetching draws keep it.
     - The shader's own "reads an input attachment" fact is to be found before the design.
     - A change of one register value per draw in the command stream, with a correctness risk for fetching draws, so it is asked first. An A/B run against hj-0009's.
-  - Later: GMEM (the kernel's UCHE GMEM range first, a new kind of register write); the completion waiter's arming (metal2vulkan); Turnip's 1 ms slices and the busy ANY waits.
+  - Later: the completion waiter's arming (metal2vulkan); Turnip's 1 ms slices and the busy ANY waits.
   - hj-0008: move the shader cache's scan later (5.2 s in 138).
   - Host time stamps on the console log, so boots can be timed. This is a tool change, not a phone step.
   - The bridge's lock and its host copies are no longer worth doing for now (not the GPU's shadow copies above).
