@@ -4425,9 +4425,9 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - Each one is the same: 1 full-screen pass of about 9 draws, 7.3 ms of GPU time, commit-to-complete 8.5 ms.
     - Two full-screen surfaces go through the surface cache (11.2 MB each, 1125 x 2436 x 4), and 3 shadow copies bring in one full screen of texels (2.74 M). Nothing is copied back.
     - The GPU ran 55.7 s of the first 202 s (28 %). Only 64 gaps over 50 ms since serving began, so it ran from the start, not from the power presses.
-    - **On camera the screen does not change** (`captures/p145b/idle-clip.mp4`, 6 s). Frame differences inside the screen are the panel stripes' edges after one small step of the camera image, then flat.
-    - The lock screen looks as in run 139 (`captures/p139/screen-idle.jpg`).
-    - Only the plug-in's answers changed (same kernel, same Turnip), so the answers most likely set this off: Core Animation re-renders a frame that has not changed. Why is not known.
+    - **The home bar moves constantly** (owner: "the nav bar is also moving constantly"). So the frames are real: something animates without end. A 6 s camera clip at 10 frames a second (`captures/p145b/idle-clip.mp4`) was too coarse to see the thin bar; the rest of the screen holds still. The lock screen looks as in run 139 (`captures/p139/screen-idle.jpg`).
+    - **No earlier boot did this.** Command buffers a second at the first reading: 0.1 to 1 in most runs from 120 to 144 (run 144: 0.9), 7 to 9 in runs 128, 131 and 134b; **32 in run 145b**, and 49 between its two readings.
+    - Only the plug-in's answers changed (same kernel, same Turnip), so they most likely set this off. How the alignment of Core Animation's read-only linear textures leads to an endless home-bar animation is not known. One guess, not checked: the bar's colour follows the brightness behind it, which Core Animation measures from the rendered frame; a wrong measurement each frame could keep the bar changing.
   - **The kernel's own steps** at boot: queued 87 of 5,557 fences; run 7.4 ms a fence; a blocked waiter woken 0.09 ms after retirement (5,082 of them).
   - `UFS?`: 96,356 commands, 1 failed (the usual command `0x00`).
 - **Next, to be asked (speed):**
