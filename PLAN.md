@@ -4414,6 +4414,22 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **145a, staging:** `out/kebab-p125g9stage.img` (`8caef2c2…`, 88,801,280 B): run 136a's arguments with a fresh clock. Records `payload-p125g9stage.json`, `boot-tail-p125g9stage.json`.
     - **145b, normal:** `out/kebab-p125g9l6.img` (`d3348d9b…`, 74,199,040 B): run 144's image with the generation-9 ADT and owner module 8; the same kernel and arguments. Record `payload-p125g9l6.json`.
     - The kill switch: run 144's image `out/kebab-p125g8l6.img` (generation 8 stays on Preboot).
+- **Run 145a** (owner: "Yes, run 145"; `out/kebab-p125g9stage.img`, `logs/p145a.log`): generation 9 checked against its manifest, `WRITTEN (0)` under `/private/preboot/.hios-gpu-9` (6 files, 42,239,139 bytes), `PASS (8 names listed)`, then the deliberate panic. The GENI `ADT/backend resource contract rejected` line is in every staging boot (134a, 136a).
+- **Run 145b** (`out/kebab-p125g9l6.img`, kernel 125, `logs/p145b.log`): generation 9 mounted (8 names listed), the coherency probe passed (`result=0 state=2`, 1.6 ms). No fault, panic, recovery or process exit by 202 s. The power key was pressed twice (lines 8,392 and 9,480); the display was on at the readings.
+  - **What hj-0009 aimed at worked:**
+    - **No pitch refusal** (`TS pi0`; run 144 at boot: 177). Shadows 107 (run 144 at boot: 295): 53 render targets, 51 placement.
+    - **Core Animation reads Apple's private `deviceLinearReadOnlyTextureAlignmentBytes`** (`LA o344`). Also `iosurfaceReadOnlyTextureAlignmentBytes` twice (`r2`); never the per-format query or the other counts.
+    - Textures in place 292, 128 of them pitched (run 144: 212, 86).
+  - **Unexpected: the idle lock screen is composited about 49 times a second.**
+    - 5,111 command buffers by 158 s, and 2,160 more in the next 44 s. Run 144 made 153 by 163 s, with the display on for most of its boot.
+    - Each one is the same: 1 full-screen pass of about 9 draws, 7.3 ms of GPU time, commit-to-complete 8.5 ms.
+    - Two full-screen surfaces go through the surface cache (11.2 MB each, 1125 x 2436 x 4), and 3 shadow copies bring in one full screen of texels (2.74 M). Nothing is copied back.
+    - The GPU ran 55.7 s of the first 202 s (28 %). Only 64 gaps over 50 ms since serving began, so it ran from the start, not from the power presses.
+    - **On camera the screen does not change** (`captures/p145b/idle-clip.mp4`, 6 s). Frame differences inside the screen are the panel stripes' edges after one small step of the camera image, then flat.
+    - The lock screen looks as in run 139 (`captures/p139/screen-idle.jpg`).
+    - Only the plug-in's answers changed (same kernel, same Turnip), so the answers most likely set this off: Core Animation re-renders a frame that has not changed. Why is not known.
+  - **The kernel's own steps** at boot: queued 87 of 5,557 fences; run 7.4 ms a fence; a blocked waiter woken 0.09 ms after retirement (5,082 of them).
+  - `UFS?`: 96,356 commands, 1 failed (the usual command `0x00`).
 - **Next, to be asked (speed):**
   - **Runs 145a and 145b: hj-0009 on the phone.**
     - 145a stages generation 9 to Preboot (`WRITTEN`, `PASS`, then the deliberate panic), as 136a did.
