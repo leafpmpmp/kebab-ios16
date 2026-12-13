@@ -4330,8 +4330,24 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - Five mutants are caught: a first fence's end taken when seen, the unknown count dropped, a fifth thread not replacing the oldest slot, a wait used by two submissions, and a queue boundary moved by 1 µs.
   - **Build:** kernel 125: kernel.macho `594887b2…`, prelink `19e1689a…`, unmuted `bb9a87aa…`. The patched headers on the Mac are byte for byte the ones the host test ran. No diagnostics on added lines in either unit (16 and 87, all on old lines).
     - `out/kebab-p125g8l6.img` (`09ad9a7c…`, 74,199,040 B): same ADT, trust cache and kernel args as p124 (`build-records/payload-p125g8l6.json`). 0092's coherent imports are in it. `out/kebab-p124g8l6.img` is the one without 0093.
+- **Run 144** (owner: "Yes, run 144"; `out/kebab-p125g8l6.img`, kernel 125, `logs/p144.log`). Overlay generation 8 mounted and XTS checked. The coherency probe passed as in run 143 (`result=0 state=2`, 64 of 64, 1.7 ms). The power key was pressed before the reading (line 13,093), so the display was off.
+  - **First reading, at 163 s of serving:** 153 command buffers, commit-to-complete 22.9 ms mean (run 143: 22.2), GPU span 13.9 ms, host submit span 1.7 ms. All 20,169 submissions retired; no fault, panic or process exit. No import flushed.
+  - **The GPUTIME lines, 160 fences:**
+    - **Run:** 2,131 ms in all, 13.3 ms a fence (longest 36 ms). That is the GPU span (13.9 ms), so a fence's run is the GPU's own time.
+    - **Queued:** 11 fences, 143 ms in all (longest 21 ms): 0.9 ms a fence. At boot, command buffers rarely wait behind each other.
+    - **Bubbles:** 65, 1,093 ms in all (16.8 ms each, longest 50 ms). **Idle** (over 50 ms): 84. The GPU mostly waits for work at the lock screen.
+    - **Delivery:** the driver thread took 0.14 ms on average from the interrupt to the retirement (longest 0.37 ms). No fence retired together with another.
+  - **Waits that returned: 5,738.**
+    - 116 were woken by the retirement, 0.16 ms after it on average (longest 0.39 ms).
+    - 5,563 found the fence already done, on average **5.4 ms after its retirement** (longest 48 ms); 59 more over 50 ms after. These are polls (7,810 of the 9,604 calls had no time-out).
+  - **Submissions: 160.** None was gated by a blocking wait on its own thread. 39 came after a wait that found its fence done (71 ms in all from that wait's return); 121 had no wait on their thread.
+  - **What the boot reading says:**
+    - The kernel's own steps are quick: the driver retires a fence 0.14 ms after the interrupt, and a blocked waiter wakes 0.16 ms after that.
+    - **The fences are found late.** Most completions are found by polls that come about 5 ms after the retirement. A blocking wait would see them at once.
+    - Turnip's CPU wait before a submission did not hold any back at boot.
+    - The use will show whether this holds under load, where run 143 had 16 ms beyond the GPU's time.
 - **Next, to be asked (speed):**
-  - **Run 144: `out/kebab-p125g8l6.img`.** As run 143: read `ACCEL?` at boot, then the owner's use, then `ACCEL?` again. The `GPUTIME` lines split the 16 ms. It runs the same GPU commands as kernel 124.
+  - **Run 144 in use:** the owner uses the phone as in run 143, then `UFS?` and `ACCEL?` are read again.
   - **Turnip's CPU wait before each submission** (`darwin_queue_submit`). It no longer flushes each time, but it is still a kernel round trip per submission in 1 ms slices. A wait on the GPU could replace it: CP_WAIT_FOR_IDLE or CP_WAIT_REG_MEM on the previous fence at the head of the kernel's submission, with an ABI flag Turnip reads. This changes the GPU's command stream, so it is asked first.
   - hj-0008: move the shader cache's scan later (5.2 s in 138).
   - Host time stamps on the console log, so boots can be timed. This is a tool change, not a phone step.
