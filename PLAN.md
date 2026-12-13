@@ -4306,12 +4306,32 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - The console's counts can't yet separate them.
   - **The GPU span rose from 20.9 to 22.0 ms in use**, but not at boot (13.2 against 12.9–13.4). The two uses were different, so this doesn't show whether the GPU's snooped reads cost time.
   - **The screen:** the owner reported nothing wrong, so the shaders' paths look coherent as well as the command processor's. 0092 stays on.
+- **0093 built (kernel 125): where a command buffer's time goes, kernel side** (owner: "Yes, build 0093"). `local-changes/0093-kebab-gpu-times.patch`, from `tools/patch-kebab-gpu-times.py`. Counts only: no GPU command, register or command-stream change. Nothing has run on the phone.
+  - **Each fence's two times, kept by sequence (the last 256):**
+    - put on the ring: in `KGFSubmitWords`, under `kgf_lock`, just before the CP's write pointer moves;
+    - retired: the GPU interrupt handler's time of the delivery that retired it (`KGFService`), stored before `kgf_retired` moves, so a waiter that sees the fence retired finds its time.
+  - **At each retirement** (`KEBAB GPUTIME: ring;` and `run;`):
+    - The first fence a delivery retires either **queued** behind the one before it (it was put on the ring before that one retired; queue = from its submission to that retirement) or found the GPU waiting for it (**bubble** = from that retirement to its submission; over 50 ms counts as **idle**).
+    - It then **ran** until its own retirement.
+    - Other fences retired by the same delivery are counted **together**: their own ends aren't known, so the time the driver saw them is kept as their end.
+    - **Deliver** is the driver thread's time from the interrupt to the retirement.
+  - **Waits that returned** (`waits;`): called before the fence retired, the wait was **woken** (wake = from the retirement to its return). Called after, it found the fence **done** (late = from the retirement to the call; over 50 ms, **stale**).
+  - **Submissions** (`submits;`), against the same thread's last wait that returned since its last submission. Each space keeps its last four threads' waits.
+    - **Host** is the time from that wait's return to this submission's call.
+    - If that wait was woken by its fence's retirement, the submission was **gated** by it: **detect** is from the retirement to the wait's return. **On_prev** counts those whose fence was the one just before.
+    - **None** counts submissions with no such wait on their thread.
+  - **What it should show:** queue against bubble says whether command buffers wait for the GPU or the GPU waits for them. Gated, detect and host say how much of a bubble is Turnip's CPU wait and the host's turnaround. Run against the GPU span (`ACCEL?` row 13) says how much of a fence's time is the GPU's own.
+  - **Host test `tools/host-tests/gpu-times/`:**
+    - It lifts 0093's code from the patched headers and checks that each call sits where it should: the submission's time before the write pointer moves, the retirement's before `kgf_retired` moves, the reset with each run, the wait's record under `kuc_lock`.
+    - Hand-worked timings: an idle GPU, bubbles, a queued fence, two fences in one delivery, a fence put on the ring before the one before it was seen; woken, late, stale and unknown waits; submissions gated on the fence before, on an older one, after a wait that found its fence done, and with none.
+    - A space's thread slots, the 32-bit sequence wrap, and a delivery of 1,000 fences (the oldest 744 counted unknown).
+    - 8 random runs of 4,000 submissions on an in-order GPU, a quarter of them short enough to retire together, half across the wrap, against a reference written apart from the code.
+    - The four report lines fit the kernel's 255 bytes with 16-digit counts.
+    - Five mutants are caught: a first fence's end taken when seen, the unknown count dropped, a fifth thread not replacing the oldest slot, a wait used by two submissions, and a queue boundary moved by 1 µs.
+  - **Build:** kernel 125: kernel.macho `594887b2…`, prelink `19e1689a…`, unmuted `bb9a87aa…`. The patched headers on the Mac are byte for byte the ones the host test ran. No diagnostics on added lines in either unit (16 and 87, all on old lines).
+    - `out/kebab-p125g8l6.img` (`09ad9a7c…`, 74,199,040 B): same ADT, trust cache and kernel args as p124 (`build-records/payload-p125g8l6.json`). 0092's coherent imports are in it. `out/kebab-p124g8l6.img` is the one without 0093.
 - **Next, to be asked (speed):**
-  - **Split the 16 ms (0093, kernel only, no GPU command or register change).** The kernel already has each submission's time and each fence's retirement time (the interrupt). For each submission it would also record:
-    - how long it queued behind an earlier submission still running (from its arrival to the previous fence's retirement);
-    - how long its own fence took after that;
-    - the gap from the retirement of the fence a space waited on to that space's next submission. That gap is Turnip's CPU wait plus the host's turnaround.
-    - Counted in a new `ACCEL?` line, read at boot and in use. That says whether the GPU-side wait below is worth its change to the command stream.
+  - **Run 144: `out/kebab-p125g8l6.img`.** As run 143: read `ACCEL?` at boot, then the owner's use, then `ACCEL?` again. The `GPUTIME` lines split the 16 ms. It runs the same GPU commands as kernel 124.
   - **Turnip's CPU wait before each submission** (`darwin_queue_submit`). It no longer flushes each time, but it is still a kernel round trip per submission in 1 ms slices. A wait on the GPU could replace it: CP_WAIT_FOR_IDLE or CP_WAIT_REG_MEM on the previous fence at the head of the kernel's submission, with an ABI flag Turnip reads. This changes the GPU's command stream, so it is asked first.
   - hj-0008: move the shader cache's scan later (5.2 s in 138).
   - Host time stamps on the console log, so boots can be timed. This is a tool change, not a phone step.
