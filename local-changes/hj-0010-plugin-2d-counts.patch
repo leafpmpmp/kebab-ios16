@@ -1,0 +1,144 @@
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -2180,7 +2180,8 @@
+  // kebab hj-0004: the hj rows after the problem rows, so that a render problem's rows are never cut for them; the warning kinds
+  // most counted first (the W rows gave the last warning alone), then how textures were made, what draws and copies were skipped.
+  if(gDevice) {
+-  for(size_t i=0;i<5;i++){uint64_t count=0;char kind[200];if(!nmb_warning_kind(i,&count,kind,sizeof kind))break;row("WK%zu n%llu %.80s",i,(unsigned long long)count,kind);}
++  // kebab hj-0010: two warning kinds, from five, so the CT and CS rows below fit in the 48 rows the kernel keeps.
++  for(size_t i=0;i<2;i++){uint64_t count=0;char kind[200];if(!nmb_warning_kind(i,&count,kind,sizeof kind))break;row("WK%zu n%llu %.80s",i,(unsigned long long)count,kind);}
+   uint64_t tp[NMB_TEXTURE_PATHS]={};
+   if(nmb_device_texture_paths(gDevice,tp)){
+    row("TP ip%llu ipd%llu ipf%llu pit%llu sh%llu shz%llu shf%llu dbi%llu dbf%llu wk%zu+%llu",(unsigned long long)tp[0],(unsigned long long)tp[1],
+@@ -2203,6 +2204,31 @@
+     (unsigned long long)dp[13],(unsigned long long)dp[14],(unsigned long long)dp[15],(unsigned long long)dp[16]);
+    row("DC dg%llu dw%llu dsk%llu chm%llu chr%llu cin%llu csk%llu",(unsigned long long)dp[17],(unsigned long long)dp[18],(unsigned long long)dp[19],
+     (unsigned long long)dp[20],(unsigned long long)dp[21],(unsigned long long)dp[22],(unsigned long long)dp[23]);
++  }
++  // kebab hj-0010: CT, the 2D engine's work the runtime recorded: the units its copy sites recorded (u, thousands: vkCmdCopyBuffer
++  // blocks, texels copied, fill words, blit texels; image clears none), calls at places past the sites kept (d), sites used (n);
++  // attachments cleared as a pass's first instance began (pc) and their pixels (pp, thousands); texels first copied into large
++  // surfaces' shadows (ls), of surfaces that stood earlier (se) and never stood (un), thousands.
++  uint64_t ct[NMB_COPY_COUNTS]={};
++  if(nmb_device_copy_counts(gDevice,ct))
++   row("CT u%lluk d%llu n%llu pc%llu pp%lluk ls%lluk se%lluk un%lluk",(unsigned long long)(ct[0]/1000),(unsigned long long)ct[1],
++    (unsigned long long)ct[2],(unsigned long long)ct[3],(unsigned long long)(ct[4]/1000),(unsigned long long)(ct[5]/1000),
++    (unsigned long long)(ct[6]/1000),(unsigned long long)(ct[7]/1000));
++  else row("CT unavailable");
++  // kebab hj-0010: CS and CS2, the copy sites most units first: file:line, the command (B copy buffer, I buffer to image, O image
++  // to buffer, C copy image, F fill, K clear color, D clear depth/stencil, L blit), units in thousands/calls. Whole entries only,
++  // each row at most 90 characters; the entries past CS2 are left out (CT's totals hold them). Both rows always, so TF keeps its
++  // row.
++  {char sites[2048]={};nmb_device_copy_sites(gDevice,sites,sizeof sites);const char *next=sites;
++   for(const char *prefix:{"CS","CS2"}){
++    char text[96];size_t len=(size_t)snprintf(text,sizeof text,"%s",prefix);
++    while(*next){
++     const char *end=strchr(next,' ');const size_t n=end?(size_t)(end-next):strlen(next);
++     if(len+1+n>90)break;
++     text[len++]=' ';memcpy(text+len,next,n);len+=n;text[len]=0;next=end?end+1:next+n;
++    }
++    row("%s",text);
++   }
+   }
+  }
+  {
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+@@ -665,7 +665,77 @@
+         ];
+         out.copy_from_slice(&values);
+         Ok(true)
++    })
++}
++
++/// kebab hj-0010: the words nmb_device_copy_counts writes (NMB_COPY_COUNTS in the header).
++const NMB_COPY_COUNTS: usize = 8;
++
++/// kebab hj-0010: the 2D engine's work the runtime recorded, from its work counts, into the caller's NMB_COPY_COUNTS words (the
++/// header gives the order): the units its copy sites recorded, the calls at places past the sites it keeps, the sites used; the
++/// attachments its passes cleared as their first instance began, and those clears' pixels; the texels first copied into large
++/// surfaces' shadows (all, of surfaces that stood earlier, of surfaces never stood). `Device::work_counts` first lowers what open
++/// render encoders logged, as for `nmb_device_texture_paths`.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_device_copy_counts(device: *const NmbDevice, out: *mut u64) -> bool {
++    guard(false, || {
++        if out.is_null() {
++            return Err("null copy counts".into());
++        }
++        // SAFETY: the header's NMB_COPY_COUNTS words.
++        let out = unsafe { std::slice::from_raw_parts_mut(out, NMB_COPY_COUNTS) };
++        let w = get(device)?.0.work_counts();
++        let used = || w.copy_sites.iter().filter(|site| !site.command.is_empty());
++        let values: [u64; NMB_COPY_COUNTS] = [
++            used().fold(0, |units: u64, site| units.saturating_add(site.units)),
++            w.copy_sites_dropped,
++            used().count() as u64,
++            w.pass_clears,
++            w.pass_clear_pixels,
++            w.shadow_texels_first_copied_in_large_surfaces,
++            w.shadow_texels_first_copied_in_large_surfaces_stood_earlier,
++            w.shadow_texels_first_copied_in_large_surfaces_unstood,
++        ];
++        out.copy_from_slice(&values);
++        Ok(true)
++    })
++}
++
++/// kebab hj-0010: the copy sites used, most units first, then most calls, as space-separated `<file>:<line><K>:<units/1000>k/<calls>`
++/// entries (`copy_site_entry`) into `out` (`size` bytes, NUL-terminated); returns the whole text's length.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_device_copy_sites(device: *const NmbDevice, out: *mut c_char, size: usize) -> usize {
++    guard(0, || {
++        let w = get(device)?.0.work_counts();
++        let mut sites: Vec<_> = w.copy_sites.iter().filter(|site| !site.command.is_empty()).collect();
++        sites.sort_by(|a, b| b.units.cmp(&a.units).then(b.calls.cmp(&a.calls)));
++        let text = sites.iter().map(|site| copy_site_entry(site)).collect::<Vec<_>>().join(" ");
++        Ok(copy_out(&text, out, size))
+     })
++}
++
++/// kebab hj-0010: one copy site's entry: its source file's last component without `.rs`, cut to 8 characters, `:`, its line, its
++/// command's letter (`copy_site_letter`), `:`, its units in thousands, `k/`, its calls.
++fn copy_site_entry(site: &metal2vulkan_runtime::CopySite) -> String {
++    let name = site.file.rsplit('/').next().unwrap_or(site.file);
++    let name: String = name.strip_suffix(".rs").unwrap_or(name).chars().take(8).collect();
++    format!("{name}:{}{}:{}k/{}", site.line, copy_site_letter(site.command), site.units / 1000, site.calls)
++}
++
++/// kebab hj-0010: the letter of a copy site's command: B vkCmdCopyBuffer, I vkCmdCopyBufferToImage, O vkCmdCopyImageToBuffer, C
++/// vkCmdCopyImage, F vkCmdFillBuffer, K vkCmdClearColorImage, D vkCmdClearDepthStencilImage, L vkCmdBlitImage; `?` for another.
++fn copy_site_letter(command: &str) -> char {
++    match command {
++        "vkCmdCopyBuffer" => 'B',
++        "vkCmdCopyBufferToImage" => 'I',
++        "vkCmdCopyImageToBuffer" => 'O',
++        "vkCmdCopyImage" => 'C',
++        "vkCmdFillBuffer" => 'F',
++        "vkCmdClearColorImage" => 'K',
++        "vkCmdClearDepthStencilImage" => 'D',
++        "vkCmdBlitImage" => 'L',
++        _ => '?',
++    }
+ }
+ 
+ /// The last warning the device's sink received, as a C string; returns its length.
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
+@@ -87,6 +87,17 @@
+ // bytes copied in, bytes skipped.
+ enum { NMB_DRAW_PATHS = 24 };
+ bool nmb_device_draw_paths(const NmbDevice *, uint64_t out[NMB_DRAW_PATHS]);
++// kebab hj-0010: the 2D engine's work from the runtime's work counts, NMB_COPY_COUNTS words: the units its copy sites recorded
++// (vkCmdCopyBuffer blocks, texels copied, fill words, blit texels; image clears none), calls at places past the sites kept, sites
++// used; attachments cleared as a pass's first instance began, and their pixels; texels first copied into large surfaces' shadows
++// (all, of surfaces that stood earlier, of surfaces never stood).
++#define NMB_COPY_COUNTS 8
++bool nmb_device_copy_counts(const NmbDevice *, uint64_t out[NMB_COPY_COUNTS]);
++// kebab hj-0010: the copy sites used, most units first, then most calls: space-separated <file>:<line><K>:<units/1000>k/<calls>,
++// <file> the source file's name without .rs cut to 8 characters, K the command (B copy buffer, I buffer to image, O image to
++// buffer, C copy image, F fill buffer, K clear color image, D clear depth/stencil image, L blit); into out (size bytes,
++// NUL-terminated). Returns the whole text's length.
++size_t nmb_device_copy_sites(const NmbDevice *, char *out, size_t size);
+ bool nmb_device_max_threads_per_threadgroup(const NmbDevice *, uint64_t out[3]);
+ /* Free only retired image spares and empty pool blocks on memory pressure. */
+ size_t nmb_device_release_kept_memory(const NmbDevice *);

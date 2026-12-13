@@ -1,0 +1,757 @@
+diff -ruN a/crates/metal2vulkan-runtime/src/churn_counts.rs b/crates/metal2vulkan-runtime/src/churn_counts.rs
+--- a/crates/metal2vulkan-runtime/src/churn_counts.rs	2026-12-12 15:44:05
++++ b/crates/metal2vulkan-runtime/src/churn_counts.rs	2026-12-13 15:17:47
+@@ -67,13 +67,13 @@
+         VkRelease::BufferView => "vkDestroyBufferView",
+         VkRelease::Memory => "vkFreeMemory",
+     };
+-    RELEASE_SITES.count(command, at, 0);
++    RELEASE_SITES.count(command, at, 0, 0);
+ }
+ 
+ /// A making of `what` (`creation.rs`), called `at`.
+ pub(crate) fn vk_made(what: VkMaking, at: &Location<'static>) {
+     VK_MAKINGS[what as usize].fetch_add(1, Ordering::Relaxed);
+-    MAKING_SITES.count(what.command(), at, 0);
++    MAKING_SITES.count(what.command(), at, 0, 0);
+ }
+ 
+ impl VkMaking {
+@@ -236,8 +236,9 @@
+ 
+ /// Released objects MoltenVK commits its residency set for (the module docs): the process's
+ /// Vulkan releases by entry point, and a device's images and program textures by what owned them.
+-/// A field of `WorkCounts`, for the lanes: not part of the API.
+-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++/// A field of `WorkCounts`, for the lanes: not part of the API. kebab hj-0010: no `Default`, as
++/// its places are 48 (`COPY_SITES`), past the arrays that have one.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct ObjectChurn {
+     /// `vkDestroyImage` calls of the process.
+     pub vk_images_destroyed: u64,
+@@ -298,18 +299,20 @@
+     /// held all of them (`host_aliases.rs`): imports a buffer could have lain in, at an offset.
+     pub imports_inside_live: u64,
+     /// The places that released the images, buffers, buffer views and memory counted above, each
+-    /// with its calls (`regions` unused): the first 32 the process met.
++    /// with its calls (`regions` and `units` unused): the first 48 the process met (32 before
++    /// kebab hj-0010).
+     pub release_sites: [CopySite; COPY_SITES],
+-    /// The releases counted above made at places past those 32, which no slot holds: while this
++    /// The releases counted above made at places past those 48, which no slot holds: while this
+     /// is 0 the places account for every release counted here, and past it they do not, so a
+     /// breakdown read from `release_sites` alone is short by this many. The runtime calls these
+-    /// entry points from far more than 32 places, so a long run reaches it.
++    /// entry points from far more than 48 places, so a long run reaches it.
+     pub release_sites_dropped: u64,
+     /// The places that made the images, buffers, views, memory and bindings counted above, each
+-    /// with its calls (`regions` unused): the first 32 the process met. What a creation call of
+-    /// the API made the driver do, and the line of the runtime that asked for it.
++    /// with its calls (`regions` and `units` unused): the first 48 the process met (32 before
++    /// kebab hj-0010). What a creation call of the API made the driver do, and the line of the
++    /// runtime that asked for it.
+     pub making_sites: [CopySite; COPY_SITES],
+-    /// The makings counted above made at places past those 32, as `release_sites_dropped` is for
++    /// The makings counted above made at places past those 48, as `release_sites_dropped` is for
+     /// the releases: while it is 0 `making_sites` accounts for every making counted here.
+     pub making_sites_dropped: u64,
+ }
+diff -ruN a/crates/metal2vulkan-runtime/src/device/functions.rs b/crates/metal2vulkan-runtime/src/device/functions.rs
+--- a/crates/metal2vulkan-runtime/src/device/functions.rs	2026-12-12 15:44:05
++++ b/crates/metal2vulkan-runtime/src/device/functions.rs	2026-12-13 15:19:13
+@@ -14,6 +14,12 @@
+ //! `vkSetDebugUtilsObjectNameEXT` where its instance reports messages (`pipeline/graphics.rs`).
+ //! Its copy commands count each place in the runtime that records them ([`CopySites`]).
+ //!
++//! kebab hj-0010: with the 2D engine's units each recorded, as Turnip records the command (its
++//! `tu_clear_blit.cc`; [`CopySite::units`]), and its fills, image clears and blits counted so too:
++//! wrappers of ash's own signatures, so a call on a `Vk` reaches them unchanged. Each records the
++//! same command, with the same arguments, as before. A call on a bare `ash::Device` is not
++//! counted.
++//!
+ //! Each `vkCmdCopyBuffer` region over [`SPLIT_ABOVE`] bytes whose size is no multiple of
+ //! [`SPLIT_UNIT`] is recorded as two regions of the same command: its bytes up to the last whole
+ //! multiple of [`SPLIT_UNIT`], and the rest. The same bytes are copied, by the same command, so
+@@ -71,6 +77,91 @@
+     ])
+ }
+ 
++// kebab hj-0010: the 2D engine's units of each counted command, as Turnip records it.
++
++/// The block a `vkCmdCopyBuffer` of `regions` copies in on Turnip (`tu_CmdCopyBuffer2`), one for
++/// the whole call: 16 bytes where every region's size and offsets are multiples of 16, else 4
++/// where they are of 4, else 1.
++fn copy_block(regions: &[vk::BufferCopy]) -> u64 {
++    regions.iter().fold(16, |block, region| {
++        let alignment = region.size | region.src_offset | region.dst_offset;
++        let own = if alignment % 16 == 0 {
++            16
++        } else if alignment % 4 == 0 {
++            4
++        } else {
++            1
++        };
++        block.min(own)
++    })
++}
++
++/// The 2D engine's units of a `vkCmdCopyBuffer` of `regions` on Turnip: its blocks
++/// ([`copy_block`]), every region's.
++fn buffer_copy_units(regions: &[vk::BufferCopy]) -> u64 {
++    let block = copy_block(regions);
++    regions
++        .iter()
++        .fold(0, |units, region| units.saturating_add(region.size / block))
++}
++
++/// The layers a subresource's `layer_count` names: `REMAINING_ARRAY_LAYERS` as 1, the image's
++/// layers not being known here.
++fn layers(layer_count: u32) -> u64 {
++    match layer_count {
++        vk::REMAINING_ARRAY_LAYERS => 1,
++        count => u64::from(count),
++    }
++}
++
++/// The texels of `extent` in `layer_count` layers ([`layers`]).
++fn texels(extent: vk::Extent3D, layer_count: u32) -> u64 {
++    u64::from(extent.width)
++        .saturating_mul(u64::from(extent.height))
++        .saturating_mul(u64::from(extent.depth))
++        .saturating_mul(layers(layer_count))
++}
++
++/// The 2D engine's units of a `vkCmdCopyBufferToImage` or `vkCmdCopyImageToBuffer` of
++/// `regions`: their image texels.
++fn buffer_image_units(regions: &[vk::BufferImageCopy]) -> u64 {
++    regions.iter().fold(0, |units, region| {
++        let texels = texels(region.image_extent, region.image_subresource.layer_count);
++        units.saturating_add(texels)
++    })
++}
++
++/// The 2D engine's units of a `vkCmdCopyImage` of `regions`: their texels.
++fn image_copy_units(regions: &[vk::ImageCopy]) -> u64 {
++    regions.iter().fold(0, |units, region| {
++        let texels = texels(region.extent, region.src_subresource.layer_count);
++        units.saturating_add(texels)
++    })
++}
++
++/// The 2D engine's units of a `vkCmdFillBuffer` of `size` bytes: its 4-byte words, none for
++/// `WHOLE_SIZE`, whose bytes the call does not give.
++fn fill_units(size: vk::DeviceSize) -> u64 {
++    match size {
++        vk::WHOLE_SIZE => 0,
++        size => size / 4,
++    }
++}
++
++/// The 2D engine's units of a `vkCmdBlitImage` of `regions`: their destination texels, each
++/// region's span between its two destination offsets.
++fn blit_units(regions: &[vk::ImageBlit]) -> u64 {
++    regions.iter().fold(0, |units, region| {
++        let [from, to] = region.dst_offsets;
++        let span = |a: i32, b: i32| u64::from(a.abs_diff(b));
++        let texels = span(from.x, to.x)
++            .saturating_mul(span(from.y, to.y))
++            .saturating_mul(span(from.z, to.z))
++            .saturating_mul(layers(region.dst_subresource.layer_count));
++        units.saturating_add(texels)
++    })
++}
++
+ /// A device's functions as the runtime records commands with them: the `ash::Device`, the reads
+ /// a global memory barrier recorded into a command buffer of the device's queue family for
+ /// encoders names in place of `MEMORY_READ`, the push command and the naming of an object, and
+@@ -127,6 +218,12 @@
+         self.copies.read()
+     }
+ 
++    /// kebab hj-0010: the calls made at places past those its copy sites hold
++    /// (`WorkCounts::copy_sites_dropped`).
++    pub(crate) fn copy_sites_dropped(&self) -> u64 {
++        self.copies.dropped()
++    }
++
+     /// The `vkCmdCopyBuffer` regions it split so far (`WorkCounts::copy_regions_split`).
+     pub(crate) fn copy_regions_split(&self) -> u64 {
+         self.copies.regions_split()
+@@ -146,7 +243,10 @@
+         dst: vk::Buffer,
+         regions: &[vk::BufferCopy],
+     ) {
+-        (self.copies).count("vkCmdCopyBuffer", Location::caller(), regions.len());
++        // kebab hj-0010: the units of the caller's regions; a split keeps the block (its parts'
++        // sizes and offsets keep the region's low bits) and the bytes.
++        let units = buffer_copy_units(regions);
++        (self.copies).count("vkCmdCopyBuffer", Location::caller(), regions.len(), units);
+         let splits = regions
+             .iter()
+             .filter(|region| split(region).is_some())
+@@ -193,7 +293,9 @@
+         layout: vk::ImageLayout,
+         regions: &[vk::BufferImageCopy],
+     ) {
+-        (self.copies).count("vkCmdCopyBufferToImage", Location::caller(), regions.len());
++        let units = buffer_image_units(regions);
++        let at = Location::caller();
++        (self.copies).count("vkCmdCopyBufferToImage", at, regions.len(), units);
+         // SAFETY: the caller's contract.
+         unsafe {
+             (self.device).cmd_copy_buffer_to_image(command_buffer, src, dst, layout, regions);
+@@ -215,7 +317,9 @@
+         dst: vk::Buffer,
+         regions: &[vk::BufferImageCopy],
+     ) {
+-        (self.copies).count("vkCmdCopyImageToBuffer", Location::caller(), regions.len());
++        let units = buffer_image_units(regions);
++        let at = Location::caller();
++        (self.copies).count("vkCmdCopyImageToBuffer", at, regions.len(), units);
+         // SAFETY: the caller's contract.
+         unsafe {
+             (self.device).cmd_copy_image_to_buffer(command_buffer, src, layout, dst, regions);
+@@ -237,12 +341,124 @@
+         dst_layout: vk::ImageLayout,
+         regions: &[vk::ImageCopy],
+     ) {
+-        (self.copies).count("vkCmdCopyImage", Location::caller(), regions.len());
++        let units = image_copy_units(regions);
++        (self.copies).count("vkCmdCopyImage", Location::caller(), regions.len(), units);
+         // SAFETY: the caller's contract.
+         unsafe {
+             (self.device).cmd_copy_image(command_buffer, src, src_layout, dst, dst_layout, regions);
+         }
+     }
++
++    /// kebab hj-0010: `vkCmdFillBuffer`, counted at the place in the runtime that calls it
++    /// ([`CopySites`]), of one region and its 4-byte words ([`fill_units`]).
++    ///
++    /// # Safety
++    ///
++    /// As `ash::Device::cmd_fill_buffer`'s.
++    #[track_caller]
++    pub(crate) unsafe fn cmd_fill_buffer(
++        &self,
++        command_buffer: vk::CommandBuffer,
++        buffer: vk::Buffer,
++        offset: vk::DeviceSize,
++        size: vk::DeviceSize,
++        data: u32,
++    ) {
++        (self.copies).count("vkCmdFillBuffer", Location::caller(), 1, fill_units(size));
++        // SAFETY: the caller's contract.
++        unsafe { (self.device).cmd_fill_buffer(command_buffer, buffer, offset, size, data) };
++    }
++
++    /// kebab hj-0010: `vkCmdClearColorImage`, counted at the place in the runtime that calls it
++    /// ([`CopySites`]), a region a range, of no units: the ranges give no extent.
++    ///
++    /// # Safety
++    ///
++    /// As `ash::Device::cmd_clear_color_image`'s.
++    #[track_caller]
++    pub(crate) unsafe fn cmd_clear_color_image(
++        &self,
++        command_buffer: vk::CommandBuffer,
++        image: vk::Image,
++        image_layout: vk::ImageLayout,
++        clear_color_value: &vk::ClearColorValue,
++        ranges: &[vk::ImageSubresourceRange],
++    ) {
++        (self.copies).count("vkCmdClearColorImage", Location::caller(), ranges.len(), 0);
++        // SAFETY: the caller's contract.
++        unsafe {
++            (self.device).cmd_clear_color_image(
++                command_buffer,
++                image,
++                image_layout,
++                clear_color_value,
++                ranges,
++            );
++        }
++    }
++
++    /// kebab hj-0010: `vkCmdClearDepthStencilImage`, counted at the place in the runtime that
++    /// calls it ([`CopySites`]), a region a range, of no units: the ranges give no extent.
++    ///
++    /// # Safety
++    ///
++    /// As `ash::Device::cmd_clear_depth_stencil_image`'s.
++    #[track_caller]
++    pub(crate) unsafe fn cmd_clear_depth_stencil_image(
++        &self,
++        command_buffer: vk::CommandBuffer,
++        image: vk::Image,
++        image_layout: vk::ImageLayout,
++        clear_depth_stencil_value: &vk::ClearDepthStencilValue,
++        ranges: &[vk::ImageSubresourceRange],
++    ) {
++        let at = Location::caller();
++        (self.copies).count("vkCmdClearDepthStencilImage", at, ranges.len(), 0);
++        // SAFETY: the caller's contract.
++        unsafe {
++            (self.device).cmd_clear_depth_stencil_image(
++                command_buffer,
++                image,
++                image_layout,
++                clear_depth_stencil_value,
++                ranges,
++            );
++        }
++    }
++
++    /// kebab hj-0010: `vkCmdBlitImage`, counted at the place in the runtime that calls it
++    /// ([`CopySites`]), of its destination texels ([`blit_units`]).
++    ///
++    /// # Safety
++    ///
++    /// As `ash::Device::cmd_blit_image`'s.
++    #[track_caller]
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) unsafe fn cmd_blit_image(
++        &self,
++        command_buffer: vk::CommandBuffer,
++        src_image: vk::Image,
++        src_image_layout: vk::ImageLayout,
++        dst_image: vk::Image,
++        dst_image_layout: vk::ImageLayout,
++        regions: &[vk::ImageBlit],
++        filter: vk::Filter,
++    ) {
++        let units = blit_units(regions);
++        (self.copies).count("vkCmdBlitImage", Location::caller(), regions.len(), units);
++        // SAFETY: the caller's contract.
++        unsafe {
++            (self.device).cmd_blit_image(
++                command_buffer,
++                src_image,
++                src_image_layout,
++                dst_image,
++                dst_image_layout,
++                regions,
++                filter,
++            );
++        }
++    }
+ }
+ 
+ impl Deref for Vk {
+@@ -346,5 +562,119 @@
+         } else {
+             &self.all
+         }
++    }
++}
++
++/// kebab hj-0010: the 2D engine's units of each counted command.
++#[cfg(test)]
++mod units {
++    use super::*;
++
++    fn buffer_copy(src_offset: u64, dst_offset: u64, size: u64) -> vk::BufferCopy {
++        vk::BufferCopy {
++            src_offset,
++            dst_offset,
++            size,
++        }
++    }
++
++    fn layers_of(layer_count: u32) -> vk::ImageSubresourceLayers {
++        vk::ImageSubresourceLayers {
++            aspect_mask: vk::ImageAspectFlags::COLOR,
++            mip_level: 0,
++            base_array_layer: 0,
++            layer_count,
++        }
++    }
++
++    fn extent(width: u32, height: u32, depth: u32) -> vk::Extent3D {
++        vk::Extent3D {
++            width,
++            height,
++            depth,
++        }
++    }
++
++    #[test]
++    fn copy_units_take_one_block_for_the_whole_call() {
++        // Every region a multiple of 16: blocks of 16.
++        let aligned = [buffer_copy(0, 64, 4096), buffer_copy(16, 32, 160)];
++        assert_eq!(copy_block(&aligned), 16);
++        assert_eq!(buffer_copy_units(&aligned), 256 + 10);
++        // One region's offset a multiple of 4 only: blocks of 4 for every region.
++        let one_word = [buffer_copy(0, 0, 4096), buffer_copy(4, 0, 160)];
++        assert_eq!(copy_block(&one_word), 4);
++        assert_eq!(buffer_copy_units(&one_word), 1024 + 40);
++        // A size of no multiple of 4: bytes.
++        let bytes = [buffer_copy(0, 0, 4096), buffer_copy(0, 0, 7)];
++        assert_eq!(copy_block(&bytes), 1);
++        assert_eq!(buffer_copy_units(&bytes), 4096 + 7);
++        // The destination offset counts as the source's.
++        assert_eq!(buffer_copy_units(&[buffer_copy(0, 2, 64)]), 64);
++        assert_eq!(buffer_copy_units(&[]), 0);
++    }
++
++    #[test]
++    fn copy_units_hold_across_a_split() {
++        // A long region of no multiple of 4 KiB: its two parts keep the block and the bytes.
++        for region in [buffer_copy(0, 0, 8_294_411), buffer_copy(16, 32, 8_294_576)] {
++            let parts = split(&region).expect("split");
++            assert_eq!(buffer_copy_units(&parts), buffer_copy_units(&[region]));
++        }
++    }
++
++    #[test]
++    fn buffer_image_units_are_texels_of_every_layer() {
++        let region = |width, height, depth, layer_count| vk::BufferImageCopy {
++            image_subresource: layers_of(layer_count),
++            image_extent: extent(width, height, depth),
++            ..Default::default()
++        };
++        assert_eq!(buffer_image_units(&[region(1170, 2532, 1, 1)]), 1170 * 2532);
++        assert_eq!(
++            buffer_image_units(&[region(64, 32, 1, 6), region(8, 8, 4, 1)]),
++            64 * 32 * 6 + 8 * 8 * 4
++        );
++        let remaining = region(16, 16, 1, vk::REMAINING_ARRAY_LAYERS);
++        assert_eq!(buffer_image_units(&[remaining]), 256);
++        assert_eq!(buffer_image_units(&[region(u32::MAX, u32::MAX, u32::MAX, 2)]), u64::MAX);
++    }
++
++    #[test]
++    fn image_copy_units_are_source_texels_of_every_layer() {
++        let region = |width, height, layer_count| vk::ImageCopy {
++            src_subresource: layers_of(layer_count),
++            dst_subresource: layers_of(1),
++            extent: extent(width, height, 1),
++            ..Default::default()
++        };
++        assert_eq!(image_copy_units(&[region(100, 50, 2), region(10, 10, 1)]), 10_100);
++        let remaining = region(4, 4, vk::REMAINING_ARRAY_LAYERS);
++        assert_eq!(image_copy_units(&[remaining]), 16);
++    }
++
++    #[test]
++    fn fill_units_are_words_but_of_the_whole_size() {
++        assert_eq!(fill_units(4096), 1024);
++        assert_eq!(fill_units(6), 1);
++        assert_eq!(fill_units(vk::WHOLE_SIZE), 0);
++    }
++
++    #[test]
++    fn blit_units_are_destination_texels() {
++        let offset = |x, y, z| vk::Offset3D { x, y, z };
++        let region = |dst_offsets, layer_count| vk::ImageBlit {
++            src_subresource: layers_of(layer_count),
++            src_offsets: [offset(0, 0, 0), offset(1, 1, 1)],
++            dst_subresource: layers_of(layer_count),
++            dst_offsets,
++        };
++        let down = region([offset(0, 0, 0), offset(512, 256, 1)], 1);
++        // A mirrored blit spans as far.
++        let mirrored = region([offset(100, 0, 0), offset(0, 10, 1)], 3);
++        assert_eq!(blit_units(&[down]), 512 * 256);
++        assert_eq!(blit_units(&[down, mirrored]), 512 * 256 + 100 * 10 * 3);
++        let remaining = region([offset(0, 0, 0), offset(8, 8, 1)], vk::REMAINING_ARRAY_LAYERS);
++        assert_eq!(blit_units(&[remaining]), 64);
+     }
+ }
+diff -ruN a/crates/metal2vulkan-runtime/src/render/executions.rs b/crates/metal2vulkan-runtime/src/render/executions.rs
+--- a/crates/metal2vulkan-runtime/src/render/executions.rs	2026-12-12 15:44:05
++++ b/crates/metal2vulkan-runtime/src/render/executions.rs	2026-12-13 15:19:55
+@@ -3298,7 +3298,11 @@
+                     if let Some(run_steps) = run_steps {
+                         run_steps.before(raw, cb);
+                     }
+-                    steps.begin(raw, cb, at + first, pass, framebuffer);
++                    // kebab hj-0010: the pass's first render pass instance is its first
++                    // instance's first run alone (`Position::first`, above): the later runs of
++                    // instance 0 load.
++                    let pass_first = at + first == 0 && run_index == 0;
++                    steps.begin(raw, cb, at + first, pass_first, pass, framebuffer);
+                     raw.cmd_execute_commands(cb, run);
+                     raw.cmd_end_render_pass(cb);
+                     steps.ended(raw, cb, at + first);
+diff -ruN a/crates/metal2vulkan-runtime/src/render/inline_first.rs b/crates/metal2vulkan-runtime/src/render/inline_first.rs
+--- a/crates/metal2vulkan-runtime/src/render/inline_first.rs	2026-12-12 15:44:05
++++ b/crates/metal2vulkan-runtime/src/render/inline_first.rs	2026-12-13 15:20:08
+@@ -500,6 +500,11 @@
+         // every image rests in `GENERAL`.
+         unsafe { raw.cmd_begin_render_pass(held, &info, vk::SubpassContents::INLINE) };
+         device.shared().counts.render_pass_begun(PassBegun::Inline);
++        // kebab hj-0010: the pass's first instance (`Position::first`, `inline_begin`): its
++        // clears, over its render area, the framebuffer's extent.
++        let area = u64::from(width) * u64::from(height);
++        let cleared = u64::from(clear_values.cleared());
++        device.shared().counts.pass_cleared(cleared, area);
+         self.current.draws = held;
+         self.current.inline = true;
+         self.current.rerecord = None;
+diff -ruN a/crates/metal2vulkan-runtime/src/render/pass_steps.rs b/crates/metal2vulkan-runtime/src/render/pass_steps.rs
+--- a/crates/metal2vulkan-runtime/src/render/pass_steps.rs	2026-12-12 15:44:05
++++ b/crates/metal2vulkan-runtime/src/render/pass_steps.rs	2026-12-13 15:19:55
+@@ -193,11 +193,16 @@
+     ///
+     /// As for [`PassSteps::before`]; `pass` and `framebuffer` are the instance's (or a run's
+     /// pass compatible with it) and live until the command buffer completes.
++    ///
++    /// kebab hj-0010: `first`: `pass` is the pass's first render pass instance, of Metal's own
++    /// loads (`render_target::load_at`): instance 0, and of an instance an execution runs as
++    /// several, its first run alone. Its clears are counted (`WorkCounts::pass_clears`).
+     pub(super) unsafe fn begin(
+         &self,
+         raw: &ash::Device,
+         command_buffer: vk::CommandBuffer,
+         index: usize,
++        first: bool,
+         pass: vk::RenderPass,
+         framebuffer: vk::Framebuffer,
+     ) {
+@@ -205,6 +210,11 @@
+         let moved = self.instances.get(index).map_or(&[][..], |i| &i.moved[..]);
+         let counts = &self.staged_rows.device.shared().counts;
+         counts.render_pass_begun(PassBegun::Instance);
++        if first {
++            let extent = self.render_area.extent;
++            let area = u64::from(extent.width) * u64::from(extent.height);
++            counts.pass_cleared(u64::from(self.clear_values.cleared()), area);
++        }
+         // SAFETY: the caller's contract; the moved attachments rest in `GENERAL` until here.
+         unsafe {
+             render_target::moved_barriers(raw, command_buffer, moved, true, self.family);
+diff -ruN a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+--- a/crates/metal2vulkan-runtime/src/render.rs	2026-12-12 15:44:05
++++ b/crates/metal2vulkan-runtime/src/render.rs	2026-12-13 15:20:03
+@@ -5312,7 +5312,16 @@
+                                 Barrier::everything().record(raw, command_buffer);
+                             }
+                             steps.before(raw, command_buffer, index);
+-                            steps.begin(raw, command_buffer, index, pass.raw, framebuffer.raw);
++                            // kebab hj-0010: instance 0 is the pass's first (`Position::first`).
++                            let first = index == 0;
++                            steps.begin(
++                                raw,
++                                command_buffer,
++                                index,
++                                first,
++                                pass.raw,
++                                framebuffer.raw,
++                            );
+                             // An instance whose secondary never began recorded nothing: its
+                             // render pass instance runs its loads and stores alone.
+                             if *draws != vk::CommandBuffer::null() {
+diff -ruN a/crates/metal2vulkan-runtime/src/render_target.rs b/crates/metal2vulkan-runtime/src/render_target.rs
+--- a/crates/metal2vulkan-runtime/src/render_target.rs	2026-12-12 15:44:05
++++ b/crates/metal2vulkan-runtime/src/render_target.rs	2026-12-13 15:19:28
+@@ -2081,6 +2081,10 @@
+ pub(super) struct ClearValues {
+     values: [vk::ClearValue; MAX_COLOR_ATTACHMENTS + 1],
+     len: usize,
++    /// kebab hj-0010: the attachments the pass's first instance clears: its colors loaded
++    /// `Clear`, and its depth/stencil attachment where its depth or stencil is (counted alone,
++    /// `WorkCounts::pass_clears`).
++    cleared: u32,
+ }
+ 
+ impl ClearValues {
+@@ -2093,6 +2097,11 @@
+     pub(super) fn as_slice(&self) -> &[vk::ClearValue] {
+         &self.values[..self.len]
+     }
++
++    /// kebab hj-0010: the attachments the pass's first instance clears (`ClearValues::cleared`).
++    pub(super) fn cleared(&self) -> u32 {
++        self.cleared
++    }
+ }
+ 
+ /// The clear values of `layout`'s attachments, in the framebuffer's order (ignored where the load
+@@ -2101,12 +2110,16 @@
+     let mut values = ClearValues {
+         values: [vk::ClearValue::default(); MAX_COLOR_ATTACHMENTS + 1],
+         len: 0,
++        cleared: 0,
+     };
+     for color in layout.colors.iter().flatten() {
+         values.push(vk::ClearValue { color: color.clear });
++        // kebab hj-0010: counted, as `load_at` clears it in the first instance.
++        values.cleared += u32::from(color.load == LoadAction::Clear);
+     }
+     if let Some(ds) = &layout.depth_stencil {
+         let mut value = vk::ClearDepthStencilValue::default();
++        let mut cleared = false;
+         for aspect in [ds.depth.as_ref(), ds.stencil.as_ref()]
+             .into_iter()
+             .flatten()
+@@ -2115,10 +2128,13 @@
+                 AspectClear::Depth(depth) => value.depth = depth,
+                 AspectClear::Stencil(stencil) => value.stencil = stencil,
+             }
++            cleared |= aspect.load == LoadAction::Clear;
+         }
+         values.push(vk::ClearValue {
+             depth_stencil: value,
+         });
++        // kebab hj-0010: one attachment, whichever of its aspects clears.
++        values.cleared += u32::from(cleared);
+     }
+     values
+ }
+diff -ruN a/crates/metal2vulkan-runtime/src/work_counts.rs b/crates/metal2vulkan-runtime/src/work_counts.rs
+--- a/crates/metal2vulkan-runtime/src/work_counts.rs	2026-12-12 15:44:05
++++ b/crates/metal2vulkan-runtime/src/work_counts.rs	2026-12-13 15:17:34
+@@ -158,6 +158,8 @@
+     command_buffers_begun_by: [AtomicU64; Begun::COUNT],
+     render_encoders_ended: AtomicU64,
+     render_passes_begun_by: [AtomicU64; PassBegun::COUNT],
++    pass_clears: AtomicU64,
++    pass_clear_pixels: AtomicU64,
+     instance_splits_by: [AtomicU64; Split::COUNT],
+     encoder_primaries_begun_ahead: AtomicU64,
+     primaries_begun_ahead: AtomicU64,
+@@ -1284,6 +1286,18 @@
+         self.render_passes_begun_by[site as usize].fetch_add(1, Ordering::Relaxed);
+     }
+ 
++    /// kebab hj-0010: a pass's first render pass instance began, clearing `attachments`
++    /// attachments over a render area of `pixels_each` pixels (`WorkCounts::pass_clears`,
++    /// `pass_clear_pixels`).
++    pub(crate) fn pass_cleared(&self, attachments: u64, pixels_each: u64) {
++        if attachments == 0 {
++            return;
++        }
++        self.pass_clears.fetch_add(attachments, Ordering::Relaxed);
++        let pixels = attachments.saturating_mul(pixels_each);
++        self.pass_clear_pixels.fetch_add(pixels, Ordering::Relaxed);
++    }
++
+     /// A render encoder's pass split for `cause`: its next draw records into a new instance after
+     /// one that recorded.
+     pub(crate) fn instance_split(&self, cause: Split) {
+@@ -2782,8 +2796,10 @@
+     }
+ }
+ 
+-/// How many places [`WorkCounts::copy_sites`] holds.
+-pub(crate) const COPY_SITES: usize = 32;
++/// How many places [`WorkCounts::copy_sites`] holds. kebab hj-0010: 48, from 32, as the clears,
++/// fills and blits counted with the copies take places of their own. Past 32 an array has no
++/// `Default`, so `WorkCounts` and `ObjectChurn`, which hold such arrays, no longer derive it.
++pub(crate) const COPY_SITES: usize = 48;
+ 
+ /// The places in the runtime that recorded copy commands through a device's functions
+ /// (`device/functions.rs`), each with what it recorded: the first [`COPY_SITES`] they met; a
+@@ -2794,8 +2810,15 @@
+ pub(crate) struct CopySites(Mutex<Vec<CopySite>>, AtomicU64, AtomicU64);
+ 
+ impl CopySites {
+-    /// Count a call of `command` of `regions` regions made at `at`.
+-    pub(crate) fn count(&self, command: &'static str, at: &Location<'static>, regions: usize) {
++    /// Count a call of `command` of `regions` regions made at `at`, of `units` of the 2D
++    /// engine's work ([`CopySite::units`]; kebab hj-0010).
++    pub(crate) fn count(
++        &self,
++        command: &'static str,
++        at: &Location<'static>,
++        regions: usize,
++        units: u64,
++    ) {
+         let regions = regions as u64;
+         let (file, line) = (at.file(), at.line());
+         let mut sites = lock(&self.0);
+@@ -2807,6 +2830,7 @@
+                 site.calls += 1;
+                 site.regions += regions;
+                 site.most = site.most.max(regions);
++                site.units = site.units.saturating_add(units);
+             }
+             None if sites.len() < COPY_SITES => sites.push(CopySite {
+                 command,
+@@ -2815,6 +2839,7 @@
+                 calls: 1,
+                 regions,
+                 most: regions,
++                units,
+             }),
+             // Past [`COPY_SITES`] places: no slot is left for this one, so the call is counted
+             // only as dropped. Without this a reader cannot tell the places' calls summing to
+@@ -2857,7 +2882,8 @@
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct CopySite {
+     /// The command: `vkCmdCopyBuffer`, `vkCmdCopyBufferToImage`, `vkCmdCopyImageToBuffer` or
+-    /// `vkCmdCopyImage`; empty in an entry no place took.
++    /// `vkCmdCopyImage`, and since kebab hj-0010 `vkCmdFillBuffer`, `vkCmdClearColorImage`,
++    /// `vkCmdClearDepthStencilImage` or `vkCmdBlitImage`; empty in an entry no place took.
+     pub command: &'static str,
+     /// The runtime's source file that called it.
+     pub file: &'static str,
+@@ -2869,6 +2895,12 @@
+     pub regions: u64,
+     /// The most regions one of them had.
+     pub most: u64,
++    /// kebab hj-0010: the 2D engine's units its calls recorded, as Turnip records each command
++    /// (`device/functions.rs`): a `vkCmdCopyBuffer`'s blocks of the one size (16, 4 or 1 bytes)
++    /// the call takes, a copy between a buffer and an image's or between images' texels, a
++    /// fill's 4-byte words, a blit's destination texels; 0 for an image clear, whose extent the
++    /// call does not give, and for the places `churn_counts.rs` counts.
++    pub units: u64,
+ }
+ 
+ /// Every `VkDeviceMemory` block the runtime's own allocator freed, by what made it go
+@@ -2916,8 +2948,9 @@
+ }
+ 
+ /// What a device's commit path did so far (`Device::work_counts`), for the lanes: not part of the
+-/// API.
+-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++/// API. kebab hj-0010: no `Default`, as `copy_sites` holds 48 places, past the arrays that have
++/// one.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct WorkCounts {
+     /// `VkCommandPool`s made for command buffers, where no spare one was free.
+     pub command_pools_made: u64,
+@@ -2932,14 +2965,28 @@
+     pub commands_recorded: CommandsRecorded,
+     /// The places in the runtime that recorded `vkCmdCopyBuffer`, `vkCmdCopyBufferToImage`,
+     /// `vkCmdCopyImageToBuffer` and `vkCmdCopyImage` through the device's functions, as encoders
+-    /// and the runtime's own work recorded them: the first 32 places met, each with its calls,
+-    /// their regions and the most regions one had. What names the copy behind a recording's time
+-    /// on a driver that records each region as an operation of its own (`row_copies.rs`).
+-    pub copy_sites: [CopySite; 32],
++    /// and the runtime's own work recorded them: the first 48 places met (32 before kebab
++    /// hj-0010), each with its calls, their regions, the most regions one had and the 2D
++    /// engine's units they recorded. What names the copy behind a recording's time on a driver
++    /// that records each region as an operation of its own (`row_copies.rs`). Since kebab
++    /// hj-0010 also `vkCmdFillBuffer`, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`
++    /// and `vkCmdBlitImage` called on the device's functions; a call on a bare `ash::Device` is
++    /// not counted.
++    pub copy_sites: [CopySite; COPY_SITES],
++    /// kebab hj-0010: the calls made at places past those 48, which no entry of `copy_sites`
++    /// holds (`CopySites::dropped`): while it is 0 the places account for every call counted.
++    pub copy_sites_dropped: u64,
+     /// The `vkCmdCopyBuffer` regions over 16 KiB whose size is no multiple of 4 KiB that the
+     /// device's functions recorded as two, the bytes up to the last whole multiple of 4 KiB and
+     /// the rest (`device/functions.rs`), as a driver may record such a region slowly (ANV).
+     pub copy_regions_split: u64,
++    /// kebab hj-0010: attachments a render encoder's pass cleared as its first render pass
++    /// instance began, each a `CLEAR` load operation (`render/pass_steps.rs`,
++    /// `render/inline_first.rs`): its colors loaded `Clear`, and its depth/stencil attachment
++    /// where its depth or stencil is. Instances after the first load (`render_target::load_at`).
++    pub pass_clears: u64,
++    /// kebab hj-0010: their pixels: each clear's render area, its width times its height.
++    pub pass_clear_pixels: u64,
+     /// Spare `VkCommandPool`s command buffers took, made by earlier ones. The pool is not reset
+     /// where the command buffer that gave it back completed and ended every command buffer of it
+     /// it was handed: each is reset as it is begun again.
+@@ -5057,7 +5104,10 @@
+             object_churn: churn.0,
+             shadow_keeps: churn.1,
+             copy_sites: self.shared().vk().copy_sites(),
++            copy_sites_dropped: self.shared().vk().copy_sites_dropped(),
+             copy_regions_split: self.shared().vk().copy_regions_split(),
++            pass_clears: counters.pass_clears.load(Ordering::Relaxed),
++            pass_clear_pixels: counters.pass_clear_pixels.load(Ordering::Relaxed),
+             spare_command_pools_taken: counters.spare_command_pools_taken.load(Ordering::Relaxed),
+             spare_command_pools_reset: counters.spare_command_pools_reset.load(Ordering::Relaxed),
+             live_tables_uploaded: counters.live_tables_uploaded.load(Ordering::Relaxed),
