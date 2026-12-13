@@ -4611,11 +4611,34 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Options, ranked:**
     - Merges (4.5 M): (1) print the runtime's merge counters (counting only) to confirm keeps-only and fetched; (2) Turnip rows for the two dispatch facts (a two-row runtime table change), as an A/B: the cost moves to the shaders, which measured no gain on AMD; (3) render targets in place: removes all of it but carries hj-0009's black-screen risk.
     - Copies in (4.6 M): (1) a `DirtyPages` source on surface imports, driven by the IOSurface seed and the runtime's own writes (plug-in only; the runtime's hook exists), up to the 2.75 M stood-earlier texels. Risk: a writer that does not bump the seed leaves a stale image (old or black frames), including GPU writes from other processes through our plug-in unless it locks and unlocks the surface after them. (2) The dispatch facts above also take the merged targets' copies in off the 2D engine.
+- **Run 150a** (owner: "Yes, run 150"; `out/kebab-p127g11stage.img`, `logs/p150a.log`): generation 11 checked against its manifest, `WRITTEN (0)` under `/private/preboot/.hios-gpu-11` (6 files, 42,272,739 bytes), `PASS (8 names listed)`, then the deliberate panic.
+- **Run 150b: GMEM takes the clears off the 2D engine, but the GPU is no faster** (`out/kebab-p127g11l6.img`, kernel 127, generation 11, `logs/p150b.log`). Generation 11 mounted, `TU mode=autotune flags=nocb,nobin`. No fault, recovery or panic; all 23,287 submissions retired; mediaserverd aborted once, as before. The lock screen looked as in run 149 (`captures/p150/lock.jpg`); the owner reported nothing wrong on screen.
+  - **In use** (owner: "Done."; 253 s, 3,114 command buffers, against a 61 s idle reading; per command buffer, run 149 for comparison):
+
+    | | Run 149 (sysmem) | Run 150 (GMEM) |
+    |---|---|---|
+    | Passes, full-screen, draws | 5.4, 1.8, 47 | 7.1, 2.1, 57 |
+    | GPU busy (plug-in's span) | 17.6 ms (17.6) | 21.1 ms (21.1) |
+    | 2D engine alive | 15.8 ms | 15.7 ms |
+    | 2D copies (TP) | 9.13 M px | 10.48 M px |
+    | 2D clears (RB less TP) | 5.30 M px | 0.05 M px |
+    | Pass clears counted by the runtime | 5.28 M px | 6.20 M px |
+    | GPU busy outside the 2D engine | 1.8 ms | 5.4 ms |
+    | Outside the 2D engine, per 3D pixel | 0.15 cycles | 0.32 cycles |
+
+  - **Every render-pass clear left the 2D engine** (0.05 M left of the 6.2 M the runtime counted); the idle minute shows the same (12.0 M to 1.1 M, the rest clears outside passes).
+  - **But clears were cheap pixels.** Fitted over the two runs' use, the 2D engine spends 0.88 cycles a copied pixel and 0.24 a cleared one (the idle minutes: 0.77 and 0.13). So in run 149 the clears were about 2.2 ms of the 2D engine's 15.8 ms, and **the copies 13.7 ms: 78 % of GPU busy**. Run 149's "a third each, by pixels" overstated the clears.
+  - **GMEM's own cost ate the gain:** the work outside the 2D engine doubled per 3D pixel (tile loads and stores, each tile replaying its draws without binning). Run 150's use was heavier (more passes, draws and copies); at run 149's per-pixel costs it would have taken about 20.7 ms in sysmem against 21.1 ms measured: no gain, within the fit's error. Binning (dropping `nobin`) could cut the replay but not the loads and stores, and the clears it can save are worth about 2 ms at most. **GMEM is parked;** the next builds go back to sysmem.
+  - **The lever is the copies:** the shadow copies in (`shadow.rs:1907`) and the merges' keeps (`shadow_merge.rs:839`), at about 1.1 pixels a cycle, 4–7 times a clear's cost.
+- **Found in passing: the first touch after every boot is lifted at once** (owner: "my first swipe on the lockscreen in a fresh boot has never worked").
+  - In runs 147–150 alike, the HID event of the first touch after boot carries two children with contact ID 0: the finger (`touch=1 range=1`) and a second one with `touch=0 range=0` at (0,0): a lift in the same event (`KEBAB HID EDGE: event=1`, logged by `KebabHIDInput.cpp`). The next event, 7 ms later, starts the finger again. No later event has it.
+  - **The likely cause:** our touch report (`bsd/dev/kebab_hid_reports.h`) describes 10 finger collections and sends unused ones as zeros, so their contact ID is 0 too; only the contact-count field says one is used. On the first report, iOS's HID parser makes a child of one empty slot as well. Not yet checked against IOHIDFamily's source.
+  - **Fix candidates (a kernel change):** give unused slots an ID no finger uses, or send their in-range/tip values so the parser drops them; to be chosen after reading how IOHIDFamily picks the transducers of a report.
 
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
-    - GMEM: hj-0011 built (Turnip's autotune and `nobin`); run 150 to be asked.
-    - The shadow merges (4.5 M) and the copies in (4.6 M): researched above. Next: the dispatch facts for Turnip as an A/B (both, onto the shaders), or a seed-driven `DirtyPages` source (the copies in), after run 150.
+    - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
+    - **The copies are 78 % of GPU busy** (run 150's per-pixel costs): the shadow copies in and the merges' keeps. Next: the dispatch facts for Turnip as an A/B (both onto the shaders), or a seed-driven `DirtyPages` source (the copies in).
   - **GMEM (Turnip's tiles in on-chip memory):** researched (below). No kernel change; a plug-in build with Turnip's autotune and `nobin`, asked first, after run 148 says how much of the 2D work is clears.
   - **The surface copies:** lever 1 above first (two counts the runtime keeps, printed by the plug-in; a plug-in build), then the seed-gated copy.
   - **hj-0009's black:** the A/B with host-page textures shadowed.
