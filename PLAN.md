@@ -4379,7 +4379,7 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Textures re-copied on the GPU for every command buffer.**
     - metal2vulkan answers `minimumLinearTextureAlignmentForPixelFormat:` with 16 bytes, Apple's value (`capabilities.rs:350`). Turnip takes a linear image only at a 64-byte pitch (128 for 8-byte pixels; run 120's finding).
     - So rows laid at Apple's alignment are refused (`tu_image.cc:769`, `WK0` 897 times) and become shadows. In run 144: 1,331 shadows, 897 for the pitch, 203 as render targets, 194 for placement.
-    - Each shadow is copied in whole by GPU commands in the command buffer (`encoder.rs:1580`; no dirty-page log is offered, `dg0`). In use that is **21 copies and 5.0 M texels per command buffer**, about two full screens.
+    - Each shadow is copied in whole by GPU commands in the command buffer (`encoder.rs:1580`; no dirty-page log is offered, `dg0`). In use that is **21 copies and 5.0 M texels per command buffer**, about two full screens. *(Corrected in run 145: the pitch-refused shadows over host pages are copied only once each; the texels copied in every command buffer are re-copies of IOSurface shadows.)*
     - A rough fit of the GPU span over the readings of runs 135–144 (all at 587 MHz) gives 1.3–2.4 ms per million texels: 6–12 ms of the 20 ms. The inputs move together, so this is a pointer, not a measurement.
   - **Ruled out or small:**
     - `nocb` does nothing on the A650: it is read only on A7xx.
@@ -4430,12 +4430,26 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - Only the plug-in's answers changed (same kernel, same Turnip), so they most likely set this off. How the alignment of Core Animation's read-only linear textures leads to an endless home-bar animation is not known. One guess, not checked: the bar's colour follows the brightness behind it, which Core Animation measures from the rendered frame; a wrong measurement each frame could keep the bar changing.
   - **The kernel's own steps** at boot: queued 87 of 5,557 fences; run 7.4 ms a fence; a blocked waiter woken 0.09 ms after retirement (5,082 of them).
   - `UFS?`: 96,356 commands, 1 failed (the usual command `0x00`).
+  - **In use** (owner: "Used it."). `UFS?` and `ACCEL?` read at 1,988 s of serving, less the 202 s reading: 1,786 s, 34,513 command buffers (19 a second), with the home bar's frames mixed in, so the figures per command buffer do not compare with run 144's.
+    - Per command buffer: commit-to-complete 10.8 ms, GPU span 8.5 ms, host submit 0.45 ms; 1.8 passes, 15 draws, 1.15 full-screen. Queued 4.8 % of fences, 0.9 ms a fence. The GPU ran 16 % of the time.
+    - Per full-screen pass: GPU 7.4 ms (run 144's use: 9.4), texels copied in 2.54 M (run 144: 2.33 M).
+    - **Texels first copied in over host pages: 0.013 M a command buffer** (run 144's use: 0.96 M). Pitch refusals 0; shadows 479 (188 render targets, 260 placement).
+    - Core Animation asked `deviceLinearReadOnlyTextureAlignmentBytes` 2,059 times, `iosurfaceReadOnlyTextureAlignmentBytes` 3 times, nothing else.
+    - All 61,945 submissions retired; no recovery, loss or GPU fault; no stand-in or stale read (`si0 sd0`). **mediaserverd aborted (signal 6) again** (line 30,843), as in runs 142–144.
+    - **The owner: "app library has the background black again".** The App Library's background is drawn black, as the sheet's wallpaper was in runs 117–120, again without any error counted.
+    - The new camera placement (owner: `FOCUS=550 QP=23`) shows the Home Screen sharp and normal (`captures/p145b/after-use.jpg`).
+  - **A correction to the research above** (metal2vulkan's `work_counts.rs`, read as data): `TC hin` counts only the *first* copy of a shadow over host pages, and `hre`, their re-copies, has been 0 in every run.
+    - So the textures Turnip refused for their pitch were copied once each, not in every command buffer.
+    - The texels copied in every command buffer (5.0 M in run 144's use, 2.5 M a full-screen pass now) are re-copies of shadows over IOSurfaces (`Backing::Surface`), which the `TC` row does not show apart. Two full-screen surfaces go through the surface cache in every frame. That fits a full-screen surface from another process, copied in whole because its writer cannot be seen.
+    - Those shadows are made for "placement" (260) or as render targets (188), not for the pitch.
+  - **What 145 showed:**
+    - hj-0009 did what it was built for: no pitch refusal, and the first copies over host pages fell from 0.96 M to 0.013 M texels a command buffer. That is a small part of the copies.
+    - **It also brought two faults:** the home bar animates without end, and the App Library's background is black. Both are Core Animation's material effects: the bar's colour follows the brightness behind it, and the App Library's background is a blur of the wallpaper. Both read textures that hj-0009 now lets Turnip read in place, perhaps the 8-byte `RGBA16Float` ones (507 kinds over buffers) that the counts' 128 admits. Not checked.
+    - So hj-0009 costs more than it gains as it is.
 - **Next, to be asked (speed):**
-  - **Runs 145a and 145b: hj-0009 on the phone.**
-    - 145a stages generation 9 to Preboot (`WRITTEN`, `PASS`, then the deliberate panic), as 136a did.
-    - 145b boots the normal image; then `ACCEL?` at boot, the owner's use as in run 144, and `ACCEL?` again.
-    - Read: `LA` (whether the answers are asked at all), `TS pi` (pitch refusals; run 144: 177 at boot, 897 after use), `TP sh`, `TC` copies and texels in per command buffer, the GPU span and commit-to-complete, and the screen.
-    - The GPU runs fewer copies, so the run is asked first.
+  - **Back to generation 8:** boot run 144's image (`out/kebab-p125g8l6.img`); generation 8 is still on Preboot. A flash of boot_b and a boot of an image already run.
+  - **Research, source only: the IOSurface shadows copied in every frame.** Why metal2vulkan shadows a full-screen surface for "placement" (what Turnip would need for it in place) and when it re-copies one. This is now the larger copy lever.
+  - **Research, source only: why textures in place draw black.** Which of hj-0009's newly in-place textures the materials read (the 8-byte formats first), and what Turnip or the A650 needs for them.
   - **A Turnip overlay change: no per-overlap flush for a draw whose fragment shader reads no attachment.** The fetching draws keep it.
     - The shader's own "reads an input attachment" fact is to be found before the design.
     - A change of one register value per draw in the command stream, with a correctness risk for fetching draws, so it is asked first. An A/B run against hj-0009's.
