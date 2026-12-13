@@ -4346,9 +4346,32 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **The fences are found late.** Most completions are found by polls that come about 5 ms after the retirement. A blocking wait would see them at once.
     - Turnip's CPU wait before a submission did not hold any back at boot.
     - The use will show whether this holds under load, where run 143 had 16 ms beyond the GPU's time.
+  - **In use** (owner: "Done, go on"). `UFS?` and `ACCEL?` were read at 346 s of serving. The figures are this reading less the boot one: 184 s, 2,571 command buffers (14 a second, busier than run 143's 10), 2,606 fences, about 60 draws a command buffer.
+
+    | Per command buffer, in use | Run 143 (kernel 124) | Run 144 (kernel 125) |
+    |---|---|---|
+    | Commit-to-complete / GPU span / host submit | 38.2 / 22.0 / 0.9 ms | 37.1 / 20.3 / 1.0 ms |
+    | Commit-to-complete less the GPU span | 16.2 ms | 16.8 ms |
+
+    - **Run:** 20.1 ms a fence (longest 135 ms), the GPU span again.
+    - **Queued:** 904 fences (35 %), 32.7 ms each on average (longest 179 ms). That is **11.3 ms a fence**.
+    - **Bubbles:** 1,502, 13.1 ms each (19.7 s in all). **Idle:** 146. **Together:** 54.
+    - **The kernel's own steps:** delivery 0.14 ms; a blocked waiter woken 0.15 ms after the retirement (2,000 of them, longest 0.48 ms).
+    - **Waits that returned: 29,257.** 26,227 found their fence already done, on average **9.5 ms after it retired** (longest 50 ms); 1,030 more over 50 ms after. 86,629 of the 128,846 calls were polls.
+    - **Submissions:** none gated by a blocking wait on its own thread; 180 after a wait that found its fence done; 2,426 with no wait on their thread.
+    - The GPU ran 52.3 s of the 183.6 s (28 %), in bursts.
+    - All 22,775 submissions retired; no recovery, loss or GPU fault. backboardd's connection reached 1,245 objects (it grew to 2,048) with `full=0`.
+    - **mediaserverd aborted (signal 6) again** (line 17,464), as in runs 142 and 143. It is not a GPU client.
+- **What 0093 showed: in use, a command buffer waits mostly for the GPU.**
+  - **Of the 16.8 ms beyond the GPU's own time, about 11.3 ms is queueing behind earlier command buffers.** A third of the fences arrive while the GPU is still running earlier work, and wait 33 ms on average: about one and a half command buffers ahead. The GPU is busy only 28 % of the time, but in bursts.
+  - **Turnip's CPU wait before a submission held none back** (gated 0, at boot and in use). The GPU-side wait that was to replace it would gain nothing; it is dropped.
+  - **The kernel's own steps are fast:** 0.14 ms from the interrupt to the retirement, 0.15 ms more to wake a blocked waiter.
+  - **The remaining 5 ms or so** is before the kernel (commit to submission, about 1 ms) and after it: completions are mostly found by polls, 9.5 ms after the retirement on average. How many of those polls stand between a retirement and its completion handler isn't known from the kernel's side.
+  - **So the lever is the GPU's own time:** 20 ms a command buffer of about 60 draws, in Turnip's sysmem mode (`TU_DEBUG=sysmem,nocb`, forced by our plug-in, as houji's), at the top clock (587 MHz). Shorter GPU work also shortens the queue behind it.
 - **Next, to be asked (speed):**
-  - **Run 144 in use:** the owner uses the phone as in run 143, then `UFS?` and `ACCEL?` are read again.
-  - **Turnip's CPU wait before each submission** (`darwin_queue_submit`). It no longer flushes each time, but it is still a kernel round trip per submission in 1 ms slices. A wait on the GPU could replace it: CP_WAIT_FOR_IDLE or CP_WAIT_REG_MEM on the previous fence at the head of the kernel's submission, with an ABI flag Turnip reads. This changes the GPU's command stream, so it is asked first.
+  - **Research, source only, no phone step: where the GPU's 20 ms goes.** What backboardd's command buffers draw (the passes, their sizes and formats, blurs) and how Turnip renders them in sysmem. Whether GMEM rendering is usable here: houji's comparison build lets Turnip choose per pass (`--turnip-render-mode autotune`), and UniXNU's guide notes a BGRA8 GMEM colour issue. Also whether UBWC is on for these surfaces.
+  - **Research, source only: the polls.** Which path polls the fences (Mesa's emulated timelines, Turnip's Darwin sync or metal2vulkan's waiter) and how long it sleeps between polls; whether a blocking wait could replace it for completions.
+  - GPU performance counters would show the GPU's time by unit. That is a new kind of register write, asked first.
   - hj-0008: move the shader cache's scan later (5.2 s in 138).
   - Host time stamps on the console log, so boots can be timed. This is a tool change, not a phone step.
   - The bridge's lock and copies are no longer worth doing for now.
