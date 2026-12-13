@@ -1,0 +1,38 @@
+diff -ruN a/checks/build-inputs.py b/checks/build-inputs.py
+--- a/checks/build-inputs.py	2026-12-11 11:11:17
++++ b/checks/build-inputs.py	2026-12-13 15:52:29
+@@ -57,7 +57,7 @@
+     # builds retain sysmem; the opt-in build still disables concurrent binning.
+     command = ['clang++', '-std=c++17', '-I', str(ROOT / 'graphics/metal/AdrenoMetal'),
+                str(ROOT / 'checks/turnip-policy.cpp'), '-o', str(root / 'turnip-policy')]
+-    for define, flags, mode in [(None, 'sysmem,nocb', 'sysmem'), (1, 'nocb', 'autotune')]:
++    for define, flags, mode in [(None, 'sysmem,nocb', 'sysmem'), (1, 'nocb,nobin', 'autotune')]:
+         subprocess.run(command + ([] if define is None else ['-DHOUJI_TURNIP_RENDER_AUTOTUNE=1']), check=True)
+         subprocess.run([str(root / 'turnip-policy'), flags, mode], check=True)
+     assert subprocess.run(command + ['-DHOUJI_TURNIP_RENDER_AUTOTUNE=2'], capture_output=True).returncode != 0
+diff -ruN a/graphics/metal/AdrenoMetal/NativeTurnipPolicy.h b/graphics/metal/AdrenoMetal/NativeTurnipPolicy.h
+--- a/graphics/metal/AdrenoMetal/NativeTurnipPolicy.h	2026-12-11 11:11:17
++++ b/graphics/metal/AdrenoMetal/NativeTurnipPolicy.h	2026-12-13 15:52:29
+@@ -16,7 +16,9 @@
+     return HOUJI_TURNIP_RENDER_AUTOTUNE ? "autotune" : "sysmem";
+ }
+ inline const char *defaultDebugFlags() {
+-    return HOUJI_TURNIP_RENDER_AUTOTUNE ? "nocb" : "sysmem,nocb";
++    // kebab hj-0011: the comparison build also turns hardware binning off (`nobin`), a GPU path new to the A650
++    // port; Turnip then renders each GMEM pass's tiles without a visibility stream.
++    return HOUJI_TURNIP_RENDER_AUTOTUNE ? "nocb,nobin" : "sysmem,nocb";
+ }
+ inline void configure() {
+     // Preserve an explicit process environment, as the existing plugin does.
+diff -ruN a/tools/build-metal.py b/tools/build-metal.py
+--- a/tools/build-metal.py	2026-12-11 11:11:38
++++ b/tools/build-metal.py	2026-12-13 15:52:29
+@@ -189,7 +189,7 @@
+     report['client_allowlist'] = dict(file=client_list.name, processes=len(clients), sha256=digest(client_list),
+                                     requires_matching_kernel_client_windows=True)
+     report['turnip_policy'] = dict(render_mode=args.turnip_render_mode,
+-                                  default_debug_flags='nocb' if args.turnip_render_mode == 'autotune' else 'sysmem,nocb',
++                                  default_debug_flags='nocb,nobin' if args.turnip_render_mode == 'autotune' else 'sysmem,nocb',
+                                   explicit_environment_preserved=True, hardware_qualified=False)
+     report['shader_prime_list'] = (dict(embedded=True, libraries=len(prime.read_text().splitlines()),
+                                       sha256=digest(prime)) if args.primelist else dict(embedded=False))

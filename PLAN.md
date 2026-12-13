@@ -4583,10 +4583,28 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   1. GMEM for the clears (a plug-in policy build, researched above).
   2. The merges: why a merge and not a copy back or the fetched merge (research, source only).
   3. The shadow copies in: whether the surfaces changed (the seed-gated copy).
+- **hj-0011 built: the GMEM experiment** (owner: "Yes, both", to this and the research on the merges; `local-changes/hj-0011-plugin-gmem-nobin.patch`, 38 lines, on hj-0010's houji). Changes what the GPU runs; nothing on the phone yet.
+  - **The change:** houji's comparison build, `build-metal.py --turnip-render-mode autotune`, with `NativeTurnipPolicy.h`'s flags for it `nocb,nobin` (houji's: `nocb`). So `TU_DEBUG=nocb,nobin`: no `sysmem`, so Turnip picks per pass (`use_sysmem_rendering`, `tu_cmd_buffer.cc:1384`).
+    - A pass whose pipelines flush per overlap goes to GMEM (`tu_autotune.cc:1769`, `rp.sysmem_single_prim_mode`): our colour passes with a draw, as researched above.
+    - `nobin` makes `binning_useful` false (`tu_util.cc:513`), so no visibility stream: each tile replays the pass's draws. It also keeps the "too many tiles, no binning" rule from sending passes back to sysmem.
+    - Unchanged: passes that sample their own attachment (feedback loops) stay sysmem; clears outside passes and every copy stay 2D blits; hj-0010's counts and rows stay.
+    - houji's build record and its policy check (`checks/build-inputs.py`) say `nocb,nobin`. The policy check compiled and run by hand for both modes on the Mac: passes; with the old flags it fails, as wanted.
+  - **The plug-in:** `metal-kebab10`, offline, Rust 1.98.0 only. Against build 9 only the plug-in's hash and the policy record differ (the runtime archive is the same); the same 3 warnings, 444 imports, 7,242 exports; the plug-in holds `nocb,nobin` and `autotune` and no longer `sysmem,nocb`. Info.plist, Turnip, CodeResources and the clients file unchanged. 24,994,080 B, cdhash `e4404d49…`, SHA-256 `59ebfd64…`. Record `build-records/metal-build-10.json`.
+  - **Owner module generation 10:** generation 9 rebuilt byte for byte first. `work/payload/kernel.macho-app-owner10.trustcache`: 68,588 B, `0df5546c…`, ValidTrustCaches port passed; Apple's three modules unchanged. Record `build-records/trust-bundle-owner10.json`.
+  - **Overlay generation 11:** generation 10's 8 entries with only the plug-in changed. Files 42,272,739 B; manifest `7eb7b3d4…`, stage record `6f1d88db…`, blob 13,321,188 B (`329e77d6…`). On the phone `/private/preboot/.hios-gpu-11`. 0072's host test on its real files: 591 passed. Record `build-records/gpu-overlay-11.json`.
+  - **ADTs** (`build-records/adt-gpu-overlay11.json`): staging `925a8478…`, normal (switch 2) `7e4fdc43…`, with `hios-gpu-level` = 6 `675dc590…`.
+  - **Images** (kernel 127, owner module 10):
+    - **150a, staging:** `out/kebab-p127g11stage.img` (`13ae25dc…`, 88,821,760 B): run 149a's arguments with a fresh clock. Records `payload-p127g11stage.json`, `boot-tail-p127g11stage.json`.
+    - **150b, normal:** `out/kebab-p127g11l6.img` (`583f7992…`, 74,199,040 B): run 149b's image with the generation-11 ADT and owner module 10; the same kernel and arguments. Record `payload-p127g11l6.json`.
+    - The kill switch: run 149's image `out/kebab-p127g10l6.img` (generation 10 stays on Preboot).
+  - **Run 150, to be asked:** 150a stages generation 11 (then the deliberate panic); 150b boots it. `ACCEL?` row 9 should read `TU mode=autotune flags=nocb,nobin`. A photo at the lock screen, `GPUPERF` armed there; the owner uses the phone as in run 149, then `GPUPERF` and `ACCEL?`.
+    - **Compare with run 149:** GPU busy and the 2D engine's alive cycles per command buffer; the RB's 2D pixels against `CT`'s copy units plus `pp` (the clears that left the 2D engine); the colour cache's reads and writes; RAM traffic; recoveries and faults.
+    - **On screen:** colours, black areas or wrong frames, which GMEM's loads and stores could bring (BGRA8, the dont-care degrade).
+    - Then, if it is faster and right, the same without `nobin`.
 
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
-    - GMEM: a plug-in build on hj-0010 with Turnip's autotune and `nobin` (no kernel change), to remove the render-pass clears (5.3 M pixels a command buffer). hj-0010's rows would show it directly (`pc`/`pp` against the RB's 2D pixels).
+    - GMEM: hj-0011 built (Turnip's autotune and `nobin`); run 150 to be asked.
     - The shadow merges (4.5 M): research, source only, on why these surfaces merge rather than copy back, and whether the fetched merge applies.
     - The shadow copies in (4.6 M): the seed-gated copy, after reading whether the surfaces' bytes change.
   - **GMEM (Turnip's tiles in on-chip memory):** researched (below). No kernel change; a plug-in build with Turnip's autotune and `nobin`, asked first, after run 148 says how much of the 2D work is clears.
