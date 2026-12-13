@@ -4234,8 +4234,37 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **The VM's modified bits** would help only the submission side. On arm64, XNU tracks modification by write-protecting the page, so clearing the bit makes the next CPU write to each page fault. The VM's own dirty state would also have to be carried into `vm_page`. That is a change to XNU's VM for half the gain.
     - **Imports named per submission:** Turnip on msm sends its whole buffer list with every submission and tracks no per-command-buffer use. metal2vulkan knows its resources, but they would need a path through Turnip and the ABI. One missed import gives stale data. That is three projects for about the same gain.
   - **Later, once imports are coherent:** the kernel's own buffers could be CPU-cached as well. houji's ABI already reserves `NativeAdrenoDeviceCachedCoherent` ("unused until IO-coherent BO memory exists"), which Turnip's Darwin backend turns into `has_cached_coherent_memory`.
+- **0092 built (kernel 124): coherent imports** (owner: "Yes, build 0092"). `local-changes/0092-kebab-gpu-coherent.patch`, from `tools/patch-kebab-gpu-coherent.py`. Nothing has run on the phone.
+  - **GPUVM:** bank 1's MAIR0 is 0xff44 (`KVGProgram`). Index 1 is write-back, read- and write-allocate; index 0 stays 0x44, so the kernel's own memory and every mapping not marked coherent are as before. `KVGProgram` refuses any other value.
+  - **The switch:** `/chosen` `hios-gpu-coherent`, a 32-bit word read when GPUVM attaches. 0 keeps MAIR0 at 0x44, and no import is ever coherent: kernel 123's behaviour. Absent, on.
+  - **Coherent imports:** `KUCMap` marks an import coherent when it is writable or pinned (not a copy, 0080) and coherency is on. Its entries get AttrIndx 1, and it is never cleaned or invalidated: not before a submission, not after a wait, not when freed. Each skip is counted. `KUCSeen()` still runs, so 0070's `seen` and `kuc_dirty` keep their meaning. Imports not coherent are flushed as in 0091.
+  - **The self-test, once, on the boot thread right after serving begins** (`kebab_gpu_coherent_probe()`):
+    - Coherency starts off for the boot. The probe opens a space of the kernel's own, and only imports in that space may be coherent while it runs.
+    - It imports 16 KiB of kernel memory (cleaned when allocated, then never again) and maps it writable. It checks the import is marked coherent and its leaf entry has AttrIndx 1.
+    - The CPU writes a word into each of 32 source lines (left dirty in its caches) and reads 32 target and 32 destination lines (zero; now clean in its caches).
+    - One submission: for each line, CP_MEM_TO_MEM copies the source word into the target, and CP_MEM_WRITE writes a word into the destination. The GPU's read must see the CPU's dirty line, and its writes must reach the CPU's view of lines the CPU holds.
+    - After the fence (1 s limit), the CPU reads the 64 words without any flush. It also checks that both sides counted the import's flush as not made.
+    - All 64 right: coherency on for the boot (state 2), for every process. Anything else: off (state 0), and every import is flushed as before. The step that failed and its value are kept.
+    - For the record, the targets and destinations are then cleaned and read again: what reached memory.
+    - The memory stays the probe's for the boot, so nothing else can be given lines it left in a cache.
+    - This is a new GPU command stream (two packet kinds, one submission) and a new MAIR0 value; the owner approved both with the build. Running it is asked separately.
+  - **Printed:** at boot `KEBAB GPUSERVE: coherent probe; result= state= asked= mair0= step= why= bo= attrs= copied= written= mem_copied= mem_written= us=`; console `ACCEL?` adds `KEBAB GPUSERVE: coherent; state= maps= submit_skipped= wait_skipped= free_skipped= probe= step= copied= written=`.
+  - **What it doesn't test:** the probe uses the command processor's memory path. Shaders reach memory through UCHE and CCU, which it doesn't exercise. For those, the evidence is mainline Linux's (the same chip, mapped the same way) and the screen in the run.
+  - **Host test `tools/host-tests/gpu-coherent/`** (0091's, extended; it lifts the patched code from the headers):
+    - Which imports are coherent in each state: off, the probe's space only, on. Copies and owned buffers never are; pinned ones are.
+    - The leaf attributes: index 1 when coherent, otherwise exactly 0091's.
+    - 0091's frame, unchanged with coherency off. A frame with coherent, non-coherent, pinned and copied imports: coherent ones are never flushed, `seen` follows the retired fences, `kuc_dirty` stays right, and a freed coherent import isn't flushed.
+    - 12 random runs of 20,000 steps, every other import coherent, half across the 32-bit fence wrap and half with 0091's skip off: after every wait, each import not coherent still meets 0091's rule.
+    - The report's four lines fit the kernel's 255 bytes with 16-digit counts.
+    - Three mutants are caught: copies made coherent, the wait side skipping imports that are not coherent, and coherent imports still flushed before a submission.
+  - **Build:** kernel 124: kernel.macho `fb7c029f…`, prelink `7a800ebf…`, unmuted `0f00587b…`. The patched headers on the Mac are byte for byte the ones the host test ran. No diagnostics on added lines in either unit that includes them (the GPU unit: 16, the framebuffer unit: 87, all on old lines).
+    - `out/kebab-p124g8l6.img` (`f617b860…`, 74,199,040 B): same ADT, trust cache and kernel args as p123 (`build-records/payload-p124g8l6.json`).
+    - `out/kebab-p124g8l6nc.img` (`a598f286…`): the same with `hios-gpu-coherent` = 0, ADT `kernel.macho-gpu-overlay8-metal2-level6-nocoherent.adt` (`26ce0bda…`, `build-records/adt-gpu-nocoherent.json`). It is the kill switch with the same kernel; `out/kebab-p123g8l6.img` is the one without 0092.
 - **Next, to be asked (speed):**
-  - **0092, coherent imports, as above:** the MAIR0 value, the entries' index and the self-test are the steps to ask for.
+  - **Run 143: `out/kebab-p124g8l6.img`** (a GPU step: the new MAIR0 value and the probe's submission). Read the probe's line and `ACCEL?` at boot, as in runs 140 and 142, and look at the screen with the camera. Then the owner's use, as in run 142.
+    - The probe passing and the screen right: compare commit-to-complete with run 142 (25.2 ms at boot, 37.6 ms in use).
+    - The probe failing: the boot runs as kernel 123 does, with the step and value that failed in its line.
+    - The probe passing and the screen wrong (stale or torn surfaces): run `out/kebab-p124g8l6nc.img` to confirm, and coherency stays off.
   - **Turnip's CPU wait before each submission** (`darwin_queue_submit`). It no longer flushes each time, but it is still a kernel round trip per submission in 1 ms slices. A wait on the GPU could replace it: CP_WAIT_FOR_IDLE or CP_WAIT_REG_MEM on the previous fence at the head of the kernel's submission, with an ABI flag Turnip reads. This changes the GPU's command stream, so it is asked first.
   - hj-0008: move the shader cache's scan later (5.2 s in 138).
   - Host time stamps on the console log, so boots can be timed. This is a tool change, not a phone step.

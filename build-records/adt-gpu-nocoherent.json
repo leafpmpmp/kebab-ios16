@@ -1,0 +1,13 @@
+{
+  "input_sha256": "7ac5db68505ec362f76d7906b70da6a3e01c48c9f49d60069152b1a5d80d37f2",
+  "output": "work/payload/kernel.macho-gpu-overlay8-metal2-level6-nocoherent.adt",
+  "bytes": 4058212,
+  "sha256": "26ce0bda8ae128fe5c96294b01847dfbe3c3d3f684e22fddeade51a0899e7a51",
+  "added": {
+    "hios-gpu-coherent": {
+      "bytes": 4,
+      "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"
+    }
+  },
+  "replaced": {}
+}
