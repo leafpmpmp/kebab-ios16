@@ -4260,11 +4260,27 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Build:** kernel 124: kernel.macho `fb7c029f…`, prelink `7a800ebf…`, unmuted `0f00587b…`. The patched headers on the Mac are byte for byte the ones the host test ran. No diagnostics on added lines in either unit that includes them (the GPU unit: 16, the framebuffer unit: 87, all on old lines).
     - `out/kebab-p124g8l6.img` (`f617b860…`, 74,199,040 B): same ADT, trust cache and kernel args as p123 (`build-records/payload-p124g8l6.json`).
     - `out/kebab-p124g8l6nc.img` (`a598f286…`): the same with `hios-gpu-coherent` = 0, ADT `kernel.macho-gpu-overlay8-metal2-level6-nocoherent.adt` (`26ce0bda…`, `build-records/adt-gpu-nocoherent.json`). It is the kill switch with the same kernel; `out/kebab-p123g8l6.img` is the one without 0092.
+- **Run 143** (owner: "Yes, run 143"; `out/kebab-p124g8l6.img`, kernel 124, `logs/p143.log`). Overlay generation 8 mounted and XTS checked as in run 142.
+  - **The probe passed:** `result=0 state=2 asked=1 mair0=0xff44 step=0 bo=1 attrs=0xf67 copied=32 written=32 mem_copied=32 mem_written=32 us=1586`. The leaf's AttrIndx is 1 (0xf67), and all 64 words were right in the CPU's view without a flush, and in memory. Coherency was on for the boot, 1.6 ms after serving began.
+  - **First reading, at 181 s of serving** (`UFS?`, `ACCEL?`):
+
+    | | Run 140 (kernel 123, 166 s) | Run 142 (kernel 123, 159 s) | Run 143 (kernel 124, 181 s) |
+    |---|---|---|---|
+    | Command buffers | 124 | 126 | 104 |
+    | Commit-to-complete, mean / longest | 26.9 / 84 ms | 25.2 / 70 ms | **22.2** / 117 ms |
+    | GPU span / host submit span, mean | 13.4 / 4.8 ms | 12.9 / 4.4 ms | 13.2 / **1.1** ms |
+    | Commit-to-complete less the GPU span | 13.5 ms | 12.3 ms | **9.0 ms** |
+    | Import flushes | 7,835 | 8,758 (11.0 GiB in 0.82 s) | **0** |
+
+    - `KEBAB GPUSERVE: coherent; state=2 maps=346 submit_skipped=3122 wait_skipped=87577 free_skipped=250`. Both flush lines show 0 imports and 0 bytes: 113 submission passes and 2,457 wait passes found nothing to flush.
+    - All 20,122 submissions retired, with no recoveries, losses, late fences or GPU fault. No panic or process exit.
+    - Waits: 4,879 calls, 3,728 of them polls; 2,457 returned, 2,422 timed out, 1.24 s blocked in all.
+    - Storage as before: one failed UFS command in 84,587, the same one at boot (`command 0x00`, line 185).
+    - The longest command buffer took 117 ms (runs 140 and 142: 84 and 70 ms). It is one value in 104, at boot; the use will show whether it recurs.
+  - **The screen was not seen yet.** The power key was pressed at line 10,154 (`KEBAB KEYS: power PRESSED`), and backboardd turned the display off at line 10,192 by the same path as every display-off in runs 140 and 142. So the camera's frame (`captures/p143/`) shows the panel asleep. Runs 139–142 stayed lit at the lock screen until used.
 - **Next, to be asked (speed):**
-  - **Run 143: `out/kebab-p124g8l6.img`** (a GPU step: the new MAIR0 value and the probe's submission). Read the probe's line and `ACCEL?` at boot, as in runs 140 and 142, and look at the screen with the camera. Then the owner's use, as in run 142.
-    - The probe passing and the screen right: compare commit-to-complete with run 142 (25.2 ms at boot, 37.6 ms in use).
-    - The probe failing: the boot runs as kernel 123 does, with the step and value that failed in its line.
-    - The probe passing and the screen wrong (stale or torn surfaces): run `out/kebab-p124g8l6nc.img` to confirm, and coherency stays off.
+  - **Run 143 in use:** the owner wakes the phone, checks the lock screen and home screen for stale or torn surfaces, and uses it as in run 142. Then `UFS?` and `ACCEL?` are read and compared with run 142 in use (37.6 ms mean).
+    - The screen wrong (stale or torn surfaces): run `out/kebab-p124g8l6nc.img` to confirm, and coherency stays off.
   - **Turnip's CPU wait before each submission** (`darwin_queue_submit`). It no longer flushes each time, but it is still a kernel round trip per submission in 1 ms slices. A wait on the GPU could replace it: CP_WAIT_FOR_IDLE or CP_WAIT_REG_MEM on the previous fence at the head of the kernel's submission, with an ABI flag Turnip reads. This changes the GPU's command stream, so it is asked first.
   - hj-0008: move the shader cache's scan later (5.2 s in 138).
   - Host time stamps on the console log, so boots can be timed. This is a tool change, not a phone step.
