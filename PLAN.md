@@ -4965,13 +4965,46 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **156c, a reboot into the same image,** only if Pointer passed: its verdict recalled, `TP rti` above 0 and `TS rt` near 0. A photo; `GPUPERF` armed at the lock screen, `GPUPERF` and `ACCEL?` after 60 s idle, the owner uses the phone, then `GPUPERF` and `ACCEL?`.
     - **Compare with run 153:** the woken lock-screen frame (6.4 ms, expected 2.5–3.5), the keeps (`CS`'s `shadow_m:839O`) and merges, the 2D engine's pixels, GPU busy and span per command buffer.
     - **Watch for:** stale or torn frames, wrong colours, and stray pixels at the right edge of the screen or of layers.
+- **Run 156a** (owner: "Yes, run 156"; `out/kebab-p127g17stage.img`, `logs/p156a.log`): generation 17 checked against its manifest, `WRITTEN (0)` under `/private/preboot/.hios-gpu-17` (6 files, 42,390,627 bytes), `PASS (8 names listed)`, then the deliberate panic.
+- **Run 156b: Pointer pages pass with the race accepted** (`out/kebab-p127g17l6.img`, kernel 127, generation 17, `logs/p156b.log`). Generation 17 mounted, sysmem. No fault or panic; all 20,501 submissions retired. The check was done by the second `ACCEL?` (`TC rc3/1/1/1/0`: Pointer passed, Fresh failed, dma-buf unchecked).
+  - **`P0`:** `P:n+c+d+e+b~f~a+i+y+ F:n+c+d+e+b-r0f-r0a+i+y+`. Over Pointer pages the blends changed bytes beside rows' ends only: none between rows or after the image, over every shape's 3 rounds. Fresh pages failed on the blends as in run 155.
+  - Render targets made after the verdict were already in place (`TP rti4`; `TS rt2` made before it). The lock screen looked right (`captures/p156/lock-b.jpg`).
+- **Run 156c: render targets in place; the woken lock-screen frame falls from 6.4 to 0.43 ms of GPU time** (a reboot into the same image, `logs/p156c.log`). The three verdicts recalled (`rc0/0/0/0/3`); no fault, recovery or panic; all 34,560 submissions retired; mediaserverd aborted once, as in runs 149–155. Photo `captures/p156/lock-c.jpg`: right, with no stray pixels at the right edge. The owner used the phone and saw nothing wrong on screen.
+  - **Render targets:** 268 in place by the end of the use (`TP rti268`), none made a shadow (`TS rt0`). Six `shadow_m` keeps in all since the boot (`CS shadow_m:839O:6682k/6`, of other textures), where run 153's woken lock screen kept one every frame.
+  - **After the boot, idle at the lock screen:** 2 command buffers and 4.8 M busy cycles in a minute (19.5–20.7 M in earlier runs).
+  - **The woken lock screen** (the owner pressed the power key; two minutes, agreeing within 0.1 %): 46.8 command buffers a second, as in run 153. GPU 2.0 % busy (about 30 %).
+
+    | Per frame | Run 153 | Run 156 |
+    |---|---|---|
+    | GPU busy (timestamp span) | 6.40 ms | 0.43 ms (0.43) |
+    | 2D engine alive | 6.18 ms | 0.60 ms |
+    | 2D pixels | 5.64 M | 2.84 M |
+    | Texture-unit 2D pixels (the keep) | 2.82 M | 316 |
+    | 3D pixels | 0.48 M | 0.49 M |
+    | L2 accesses | 8.55 M | 0.16 M |
+    | Shader busy cycles (summed over units); stalled on L2 | 15.1 M; 6.8 M | 0.46 M; 35 |
+
+    The keep is gone, and it was most of the frame: a shader reading the shadow's 2.8 M pixels from host pages, waiting on L2. The full-screen clear stays (2.84 M 2D pixels) and costs little alone. The estimate (2.5–3.5 ms) counted the clear as half the frame; it was not.
+  - **In use** (the owner, 167 s): 5,849 command buffers (35.1 a second), GPU 14.9 % busy.
+
+    | Per command buffer | Run 153 | Run 156 |
+    |---|---|---|
+    | Draws | 56.2 | 45.7 |
+    | 3D pixels | 10.61 M | 8.39 M |
+    | GPU busy (timestamp span) | 18.69 ms (18.68) | 4.26 ms (4.28) |
+    | 2D engine alive | 9.58 ms | 2.04 ms |
+    | Commit to complete | | 7.13 ms |
+
+    The use was lighter (about 80 % of run 153's draws and 3D pixels), but GPU time per million 3D pixels fell from 1.76 to 0.51 ms: about 3.5 times less. On average a command buffer's GPU time (4.3 ms) and its commit to complete (7.1 ms) now fit in 120 Hz's 8.3 ms.
+  - **RB busy is left out:** it read more than GPU busy in both windows (1.04 against 0.43 ms a frame; 11.17 against 4.26 in use), where in run 153 it read less. The GPU's timestamps agree with RBBM's busy count, so that is the one compared.
+  - **What remains of the 2D work in use:** the host-page copies into other textures' shadows (`CS shadow:1907I`, 836 MB in 4,778 copies since boot; `TS pl227`, `pi12`) and the pass clears.
 
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
     - **The copies are 78 % of GPU busy** (run 150's per-pixel costs): the shadow copies in and the merges' keeps. Moving them to compute dispatches (hj-0012, run 151) was much slower: off.
     - **The seed gate (hj-0013, run 152)** skips 92 % of the surface copies in, but they cost only about 0.7 cycles a pixel: the 2D engine's time fell by about 2 ms a command buffer, not 6–8. Kept.
-    - **Next:** the host-page copies in (researched above): QuartzCore wraps an image's memory as a linear texture when it meets the alignment we report (16), but Turnip needs 64, so those textures become shadows copied in one row per blit, about 7 ms a command buffer. hj-0014 (run 153): the plug-in answers Turnip's alignment (64), so CA uploads such images once instead. The per-row copies are gone and the 2D engine's time fell by 4.2 ms a command buffer, but GPU busy did not fall: the time outside the 2D engine doubled. Kept. Researched after it: the GPU's time follows its L2 traffic (about 0.5 cycles an access, whatever the work), so hj-0014 saved about 2 ms a command buffer, hidden by a heavier use. The DDR vote's test at the lock screen was refused by design (the GPU core holds the RPMh lock since 0069); it needs the vote sent in the boot chain. The woken lock screen redraws about 47 times a second, each frame a full-screen keep, because render targets over host pages are always shadows. Researched: render targets over host pages in place, with metal2vulkan's check widened to passes and a CPU writer on the rows' padding. hj-0015 built; run 154: the check failed (the device writes a row's last 64-byte line back whole), so render targets stay shadows. Next for this lever: which of the check's operations writes the line back: hj-0016 (run 155): only blended draws write the line back. The owner accepted that race on the rows' padding, narrowly: hj-0017 built (blends over Pointer pages may change row ends), run 156 to be asked. Then a boot-time DDR vote, LLCC, or fewer L2 accesses.
+    - **Next:** the host-page copies in (researched above): QuartzCore wraps an image's memory as a linear texture when it meets the alignment we report (16), but Turnip needs 64, so those textures become shadows copied in one row per blit, about 7 ms a command buffer. hj-0014 (run 153): the plug-in answers Turnip's alignment (64), so CA uploads such images once instead. The per-row copies are gone and the 2D engine's time fell by 4.2 ms a command buffer, but GPU busy did not fall: the time outside the 2D engine doubled. Kept. Researched after it: the GPU's time follows its L2 traffic (about 0.5 cycles an access, whatever the work), so hj-0014 saved about 2 ms a command buffer, hidden by a heavier use. The DDR vote's test at the lock screen was refused by design (the GPU core holds the RPMh lock since 0069); it needs the vote sent in the boot chain. The woken lock screen redraws about 47 times a second, each frame a full-screen keep, because render targets over host pages are always shadows. Researched: render targets over host pages in place, with metal2vulkan's check widened to passes and a CPU writer on the rows' padding. hj-0015 built; run 154: the check failed (the device writes a row's last 64-byte line back whole), so render targets stay shadows. Next for this lever: which of the check's operations writes the line back: hj-0016 (run 155): only blended draws write the line back. The owner accepted that race on the rows' padding, narrowly: hj-0017 (run 156): render targets over Pointer pages in place; the woken lock-screen frame fell from 6.4 to 0.43 ms of GPU time, and a command buffer in use from 18.7 to 4.3 ms. Then a boot-time DDR vote, LLCC, or fewer L2 accesses.
   - **GMEM (Turnip's tiles in on-chip memory):** researched (below). No kernel change; a plug-in build with Turnip's autotune and `nobin`, asked first, after run 148 says how much of the 2D work is clears.
   - **The surface copies:** lever 1 above first (two counts the runtime keeps, printed by the plug-in; a plug-in build), then the seed-gated copy.
   - **hj-0009's black:** the A/B with host-page textures shadowed.
