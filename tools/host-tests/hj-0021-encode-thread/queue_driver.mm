@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <mach/mach.h>
 #include <memory>
 #include <mutex>
 #include <pthread.h>
@@ -102,6 +103,7 @@ int main() {
   encode_thread::wait(nil);
   const auto &c=encode_thread::gCounts;
   if(c.calls.load()!=gQueued.load())fail("the thread ran a different number of calls than were handed over");
+  if(c.cpuUs.load()==0 || c.cpuUs.load()>c.wallUs.load()+c.batches.load())fail("the thread's CPU time is not counted, or exceeds its wall time");
 
   // 5. The priority: a fixed-priority caller's policy is taken, or the refusal counted (macOS may refuse it to us).
   const char *priority="not tried";
@@ -117,7 +119,8 @@ int main() {
   });
   fixed.join();
 
-  printf("calls %llu, batches %llu (at 64: %llu, at an end: %llu, at a commit: %llu), waits %llu (waited %llu, longest %llu us), deepest %llu; priority: %s\n",
+  printf("cpu %llu of wall %llu ms; calls %llu, batches %llu (at 64: %llu, at an end: %llu, at a commit: %llu), waits %llu (waited %llu, longest %llu us), deepest %llu; priority: %s\n",
+         (unsigned long long)(c.cpuUs.load()/1000),(unsigned long long)(c.wallUs.load()/1000),
          (unsigned long long)c.calls.load(),(unsigned long long)c.batches.load(),(unsigned long long)c.full.load(),(unsigned long long)c.ends.load(),
          (unsigned long long)c.commits.load(),(unsigned long long)c.drains.load(),(unsigned long long)c.waited.load(),
          (unsigned long long)c.longestWaitUs.load(),(unsigned long long)c.deepest.load(),priority);

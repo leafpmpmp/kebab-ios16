@@ -1,0 +1,66 @@
+{
+  "bundle": "work/payload/kernel.macho-app-owner21.trustcache",
+  "bytes": 68588,
+  "sha256": "3e65c0d1cc7af05fd37bce558f3d1af20ae531c61c8c931e1637d79bb97e112e",
+  "offsets": [
+    20,
+    66284,
+    67772,
+    68516
+  ],
+  "modules": [
+    {
+      "component": "StaticTrustCache",
+      "member": "Firmware/087-86698-044.dmg.trustcache",
+      "im4p_sha256": "63e01c03b31e1532a5581a24865490673f0b5c297b0199fe0095637c6100ef4b",
+      "entries": 2760,
+      "module_bytes": 66264,
+      "module_sha256": "b7ab28e0009900326ae685a88748008a9653e6bcbd70674135dac4eb5231ad64"
+    },
+    {
+      "component": "Cryptex1,SystemTrustCache",
+      "member": "Firmware/087-86593-047.dmg.trustcache",
+      "im4p_sha256": "9cc478fe3525e2683b5b9ea1eea0851eaebebdab21d206556233400e59d2e361",
+      "entries": 61,
+      "module_bytes": 1488,
+      "module_sha256": "8aae4c42fd70770d0d211c080982b3ef9ae5cf2cf98f918fd116fadb095b3f6a"
+    },
+    {
+      "component": "Cryptex1,AppTrustCache",
+      "member": "Firmware/087-86715-047.dmg.trustcache",
+      "im4p_sha256": "4e5fc21a171e7fc0e05698c83b9c080307e7cf57a3e88b09cfe0b4e135674067",
+      "entries": 30,
+      "module_bytes": 744,
+      "module_sha256": "1ecb130157f49aff8df335017ccb8f8623fa035a2da6bc155bd359d7fbfb07f2"
+    },
+    {
+      "component": "owner",
+      "files": [
+        {
+          "file": "NativeAdrenoMetal",
+          "sha256": "f5c0a54c806b7853b1033780ada3d1d26020d8e4ba56d85dced2c2edcb29532f",
+          "cdhash": "6cc3d64ff3c96b9d291ef4fc7a5076033a86659c",
+          "identifier": "org.blu-sharky.NativeAdrenoMetal",
+          "hash_type": 2
+        },
+        {
+          "file": "libvulkan_freedreno.dylib",
+          "sha256": "5e61ecb080237e27f70ced46f6be291bd9d160473f477d114bfa9fe6f6d4931b",
+          "cdhash": "e148c441389d09d859af2cab45982c1959d0c0c3",
+          "identifier": "org.blu-sharky.turnip",
+          "hash_type": 2
+        }
+      ],
+      "entries": 2,
+      "uuid": "63e87b98bac42f69fe7ac4b99fe48230",
+      "hash_type": 2,
+      "flags": 0,
+      "constraint_category": 0,
+      "module_bytes": 72,
+      "module_sha256": "c91fbac6503f4def49083579e970857fb11024b8e31364666f6581ad3b5d607d"
+    }
+  ],
+  "valid_trust_caches_port": true,
+  "cdhashes_changed": false,
+  "owner_module": true
+}

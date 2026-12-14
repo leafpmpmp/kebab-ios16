@@ -1,6 +1,6 @@
 diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
 --- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-14 17:47:42
-+++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-14 18:28:27
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-14 18:49:48
 @@ -12,7 +12,10 @@
  #import <objc/runtime.h>
  #import <objc/message.h>
@@ -32,7 +32,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
  @property(nonatomic) uint64_t committedUs;
  @property(nonatomic) uint32_t commitIndex;
  @property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
-@@ -705,7 +714,140 @@
+@@ -705,7 +714,150 @@
  @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
  - (void)declareResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages;
  @end
@@ -60,7 +60,15 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
 +static thread_local int tPolicy=-1,tPriority;
 +static thread_local uint32_t tPolicyAge;
 +static uint64_t clockUs() {return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000;}
-+static uint64_t cpuClockUs() {return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)/1000;}
++// A thread's CPU time, user and system (microseconds), by thread_info on the thread's own port: a Mach call, which backboardd's
++// sandbox allows (NBCost makes it there). Not CLOCK_THREAD_CPUTIME_ID: libc reads that with thread_selfusage, Unix syscall 482, which
++// is not on backboardd's list (run 164: killed at the first batch). 0 if the call fails.
++static uint64_t cpuClockUs(mach_port_t self) {
++ thread_basic_info_data_t t{};mach_msg_type_number_t n=THREAD_BASIC_INFO_COUNT;
++ if(thread_info(self,THREAD_BASIC_INFO,(thread_info_t)&t,&n)!=KERN_SUCCESS)return 0;
++ return (uint64_t)t.user_time.seconds*1000000+(uint64_t)t.user_time.microseconds+
++        (uint64_t)t.system_time.seconds*1000000+(uint64_t)t.system_time.microseconds;
++}
 +static void raiseTo(std::atomic<uint64_t> &into,uint64_t value) {uint64_t seen=into.load();while(value>seen && !into.compare_exchange_weak(seen,value)){}}
 +struct Thread {
 + std::mutex lock;
@@ -81,18 +89,20 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
 +static void *run(void *arg) {
 + Thread &t=*(Thread *)arg;tOnThread=true;
 + pthread_setname_np("houji-encode");
++ const mach_port_t self=mach_thread_self();   // kept for the thread's life
 + std::unique_lock<std::mutex> lock(t.lock);
 + for(;;) {
 +  t.work.wait(lock,[&]{return !t.batches.empty();});
 +  Batch *batch=t.batches.front();t.batches.pop_front();
 +  lock.unlock();
 +  adopt(t,*batch);
-+  const uint64_t wall=clockUs(),cpu=cpuClockUs(),calls=batch->calls.size();
++  const uint64_t wall=clockUs(),cpu=cpuClockUs(self),calls=batch->calls.size();
 +  @autoreleasepool {
 +   for(dispatch_block_t call:batch->calls)call();
 +   delete batch;   // the calls' blocks, and what they held, let go here
 +  }
-+  gCounts.batches++;gCounts.calls+=calls;gCounts.wallUs+=clockUs()-wall;gCounts.cpuUs+=cpuClockUs()-cpu;
++  const uint64_t cpuEnd=cpuClockUs(self);
++  gCounts.batches++;gCounts.calls+=calls;gCounts.wallUs+=clockUs()-wall;if(cpuEnd>=cpu)gCounts.cpuUs+=cpuEnd-cpu;
 +  lock.lock();t.done++;t.idle.notify_all();
 + }
 + return nullptr;
@@ -173,7 +183,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
   const uint64_t began=nowUs();
   NSArray *pending;@synchronized(gInFlight){pending=gInFlight.allObjects;}
   for(NBCommandBuffer *commandBuffer in pending) {
-@@ -730,7 +872,7 @@
+@@ -730,7 +882,7 @@
   }
   else {gResourceApiFailures++;[_commandBuffer refuse:@"foreign residency resource"];return;}
   [_commandBuffer.resourceOwners addObject:resource];
@@ -182,7 +192,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
  }
  - (bool)check:(bool)ok what:(const char *)what {
   if(!ok)[_commandBuffer refuse:[NSString stringWithFormat:@"%s: %@",what,lastError()]];
-@@ -739,9 +881,10 @@
+@@ -739,9 +891,10 @@
  - (void)endEncoding {
   houji_cpu_profile::Scope profile(houji_cpu_profile::End);
   ScopedTimed measured(gTimeEncoderEnd,&self.commandBuffer->encodedWork.endUs);
@@ -196,7 +206,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
  }
  - (void)insertDebugSignpost:(NSString *)s {(void)s;}
  - (void)pushDebugGroup:(NSString *)s {(void)s;}
-@@ -751,35 +894,39 @@
+@@ -751,35 +904,39 @@
   houji_cpu_profile::Scope profile(houji_cpu_profile::Bind);
   if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
   if(buffer)[_commandBuffer.resourceOwners addObject:buffer];
@@ -243,7 +253,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
  }
  @end
  
-@@ -789,7 +936,7 @@
+@@ -789,7 +946,7 @@
  - (MTLDispatchType)dispatchType {return MTLDispatchTypeSerial;}
  - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
   if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}
@@ -252,7 +262,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
  }
  - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:0];}
  - (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:0];}
-@@ -803,12 +950,12 @@
+@@ -803,12 +960,12 @@
  }
  - (void)setSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self sampler:s index:i stage:0];}
  - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {
@@ -268,7 +278,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
  }
  - (void)dispatchThreads:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:true];}
  - (void)dispatchThreadgroups:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:false];}
-@@ -816,12 +963,13 @@
+@@ -816,12 +973,13 @@
   if(![(id)buffer isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign indirect buffer"];return;}
   [self.commandBuffer.resourceOwners addObject:buffer];
   gDispatches++;gIndirectDispatches++;self.commandBuffer->encodedWork.dispatches++;
@@ -285,7 +295,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
  }
  @end
  
-@@ -830,7 +978,7 @@
+@@ -830,7 +988,7 @@
  @implementation NBRenderEncoder
  - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
   if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
@@ -294,7 +304,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
  }
  - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:1];}
  - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:2];}
-@@ -853,30 +1001,31 @@
+@@ -853,30 +1011,31 @@
  - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self sampler:s index:i stage:2];}
  - (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
   if(state && ![(id)state isKindOfClass:[NBDepthStencil class]]){[self.commandBuffer refuse:@"foreign depth/stencil state"];return;}
@@ -335,7 +345,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
  }
  - (void)setFragmentTexture:(id<MTLTexture>)t atTextureIndex:(NSUInteger)ti samplerState:(id<MTLSamplerState>)s atSamplerIndex:(NSUInteger)si {
   [self texture:t index:ti stage:2];[self sampler:s index:si stage:2];
-@@ -889,18 +1038,18 @@
+@@ -889,18 +1048,18 @@
  - (void)setTileBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {(void)p;(void)n;(void)i;[self.commandBuffer refuse:@"tile shaders are not supported"];}
  - (void)dispatchThreadsPerTile:(MTLSize)size {(void)size;[self.commandBuffer refuse:@"tile shaders are not supported"];}
  - (void)dispatchThreadsPerTile:(MTLSize)size inRegion:(MTLRegion)region {(void)size;(void)region;[self.commandBuffer refuse:@"tile shaders are not supported"];}
@@ -358,7 +368,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
  }
  - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i {
   [self drawPrimitives:t vertexStart:s vertexCount:n instanceCount:i baseInstance:0];
-@@ -915,7 +1064,7 @@
+@@ -915,7 +1074,7 @@
   if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
   [self.commandBuffer.resourceOwners addObject:b];
   gDraws++;self.commandBuffer->encodedWork.draws++;
@@ -367,7 +377,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
  }
  - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
                  instanceCount:(NSUInteger)i {
-@@ -926,7 +1075,8 @@
+@@ -926,7 +1085,8 @@
  }
  - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {gResidencyRender++;[self declareResource:r usage:u stages:s];}
  - (void)memoryBarrierWithScope:(MTLBarrierScope)s afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {
@@ -377,7 +387,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
  }
  - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:true];}
  - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:false];}
-@@ -954,17 +1104,18 @@
+@@ -954,17 +1114,18 @@
  }
  - (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)dO size:(NSUInteger)n {
   if(![self buffers:NB_OBJECTS(s,d) count:2])return;
@@ -400,7 +410,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
  }
  - (void)copyFromTexture:(id<MTLTexture>)s toTexture:(id<MTLTexture>)d {
   if(![self textures:NB_OBJECTS(s,d) count:2])return;
-@@ -979,18 +1130,20 @@
+@@ -979,18 +1140,20 @@
              sourceSize:(MTLSize)z toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
       destinationOrigin:(MTLOrigin)dO {
   if(![self buffers:NB_OBJECTS(s) count:1] || ![self textures:NB_OBJECTS(d) count:1])return;
@@ -426,7 +436,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
  }
  - (void)synchronizeResource:(id<MTLResource>)r {(void)r;}
  @end
-@@ -1015,10 +1168,12 @@
+@@ -1015,10 +1178,12 @@
  }
  - (MTLCommandBufferStatus)status {
   if(self.failedLocally)return MTLCommandBufferStatusError;
@@ -439,7 +449,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
   if(self.status!=MTLCommandBufferStatusError)return nil;
   char text[512]={};nmb_command_buffer_error(_handle,text,sizeof text);
   return nbError([NSString stringWithUTF8String:text]);
-@@ -1032,15 +1187,21 @@
+@@ -1032,15 +1197,21 @@
  - (CFTimeInterval)kernelStartTime {return 0;}
  - (CFTimeInterval)kernelEndTime {return 0;}
  - (BOOL)commitAndWaitUntilSubmitted {[(id<MTLCommandBuffer>)self commit];[self waitUntilScheduled];return !self.failedLocally;}
@@ -467,7 +477,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
  }
  - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type {
   if(type!=MTLDispatchTypeSerial){[self refuse:@"concurrent compute dispatch"];return nil;}
-@@ -1048,7 +1209,8 @@
+@@ -1048,7 +1219,8 @@
  }
  - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
   gBlits++;encodedWork.blits++;
@@ -477,7 +487,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
  }
  - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
   houji_cpu_profile::Scope profile(houji_cpu_profile::Pass);
-@@ -1093,7 +1255,8 @@
+@@ -1093,7 +1265,8 @@
    [_resourceOwners addObject:d.visibilityResultBuffer];
    pass.visibility=[(NBBuffer *)d.visibilityResultBuffer handle];
   }
@@ -487,7 +497,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
  }
  - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
  - (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
-@@ -1104,9 +1267,9 @@
+@@ -1104,9 +1277,9 @@
  - (void)event:(id<MTLEvent>)event value:(uint64_t)value signal:(bool)signal {
   if(![(id)event isKindOfClass:[NBEvent class]]){[self refuse:@"foreign event"];return;}
   if(self.committed){[self refuse:@"event encoded after commit"];return;}
@@ -500,7 +510,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
  }
  - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:true];}
  - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:false];}
-@@ -1169,16 +1332,22 @@
+@@ -1169,16 +1342,22 @@
   dispatch_group_enter(_handlers);
   dispatch_group_enter(_schedulingHandlers);
   @synchronized(gInFlight){[gInFlight addObject:self];}
@@ -524,7 +534,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{[self finish];});
  }
  - (void)waitUntilCompleted {
-@@ -1186,6 +1355,7 @@
+@@ -1186,6 +1365,7 @@
   if(!self.committed)return;
   nmb_command_buffer_trace(_handle,40,0);
   const uint64_t began=nowUs();
@@ -532,7 +542,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
   if(!self.failedLocally)nmb_command_buffer_wait(_handle,0);
   dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
   gTimeWaitCompleted.add(began);
-@@ -1196,6 +1366,7 @@
+@@ -1196,6 +1376,7 @@
   if(!self.committed)return;
   nmb_command_buffer_trace(_handle,40,1);
   const uint64_t began=nowUs();
@@ -540,7 +550,7 @@ diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/m
   bool scheduledOK=true;
   {ScopedTimed measured(gTimeWaitNative);if(!self.failedLocally)scheduledOK=nmb_command_buffer_wait_scheduled(_handle);}
   if(!scheduledOK){
-@@ -2283,6 +2454,19 @@
+@@ -2283,6 +2464,19 @@
      (unsigned long long)dm[9],(unsigned long long)dm[10],(unsigned long long)dm[11],(unsigned long long)dm[12],(unsigned long long)dm[13]);
    }
   }

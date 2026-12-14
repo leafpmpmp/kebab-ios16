@@ -239,6 +239,15 @@ def check(files):
         if not (fe.find('row("DN ') < at < fe.find('#if HOUJI_GPU_CPU_PROFILE\n // hj-0019')):
             problems.append('the rows are not after DN and before the sampler')
 
+    # No call outside backboardd's syscall list (run 164: CLOCK_THREAD_CPUTIME_ID is thread_selfusage, Unix syscall 482, and the sandbox
+    # killed backboardd at the encoding thread's first batch). The thread's CPU time is read with thread_info, as NBCost reads it.
+    for banned in ('CLOCK_THREAD_CPUTIME_ID', 'CLOCK_PROCESS_CPUTIME_ID', 'thread_selfusage'):
+        if re.search(r'\b%s\b' % banned, plain):
+            problems.append('the frontend uses %s, which backboardd\'s sandbox refuses' % banned)
+    cc = body_of('cpuClockUs')
+    if 'thread_info(self,THREAD_BASIC_INFO,' not in cc:
+        problems.append("the thread's CPU time is not read with thread_info")
+
     # The bridge's check and the build option.
     for need in ('send::<NmbEncoder>();', 'send_sync::<NmbCommandBuffer>();', 'send_sync::<CommandQueue>();', 'send_sync::<NmbDevice>();'):
         if need not in rs:
@@ -292,6 +301,9 @@ MUTANTS = [
      ' ENCODE([self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"]);',
      ' ENCODE((void)0);[self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"];'),
     ('-submit outside a body, as many bodies', FE, ' ENCODE([self submit]);', ' ENCODE((void)0);[self submit];'),
+    ('the CPU time by the thread clock', FE, 'cpu=cpuClockUs(self),calls', 'cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)/1000,calls'),
+    ('the CPU time by thread_selfusage', FE, ' const uint64_t cpuEnd=cpuClockUs(self);', ' extern "C" uint64_t thread_selfusage(void);const uint64_t cpuEnd=thread_selfusage()/1000;'),
+    ('the CPU time not by thread_info', FE, 'if(thread_info(self,THREAD_BASIC_INFO,(thread_info_t)&t,&n)!=KERN_SUCCESS)return 0;', 'if(self)return 0;'),
     ('no bridge check', RS, '    send::<NmbEncoder>();\n', ''),
     ('no define from the build', BM, "              '-DHOUJI_ENCODE_THREAD=' + str(int(args.encode_thread)),\n", ''),
 ]
