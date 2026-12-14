@@ -1,0 +1,533 @@
+diff -ruN -x target a/crates/metal2vulkan-runtime/src/in_place.rs b/crates/metal2vulkan-runtime/src/in_place.rs
+--- a/crates/metal2vulkan-runtime/src/in_place.rs	2026-12-14 10:32:11
++++ b/crates/metal2vulkan-runtime/src/in_place.rs	2026-12-14 10:56:26
+@@ -51,6 +51,14 @@
+ //!   owner's ruling of 2026-10-26, which covers the first move: the kebab port's owner took it for
+ //!   rendering (the port's hj-0015). A check samples the driver, and cannot prove that no
+ //!   write-back ever races a CPU write the check missed.
++//! - **The race accepted** (kebab hj-0017; the kebab port's owner, 2026-12-14). On the A650 a
++//!   blended draw reads its destination's 64-byte line and writes it back whole (the port's run
++//!   155: every other operation the check runs writes its own bytes alone). So over
++//!   [`PagesClass::Pointer`] pages (Core Animation's surfaces), and there alone, the check lets a
++//!   blend change the bytes after a row's texels in the line that holds its last ones, and still
++//!   fails a class on any other change. A render target in place there loses a CPU write to those
++//!   bytes made while a blend into it runs: Metal promises them to the CPU, and the owner accepts
++//!   breaking that promise for them.
+ //! - **Before the verdict.** A texture made before its class's verdict is known waits for nothing:
+ //!   it is a shadow ([`ShadowCause::CheckPending`], counted apart). The first such texture starts
+ //!   the check on a thread of its own; a device whose record holds the verdict knows it as it is
+@@ -448,8 +456,9 @@
+ 
+ /// The version of the check of rendering into an image over host pages (`in_place_check.rs`'s
+ /// render rounds), as [`CHECK_VERSION`] is the first move's. kebab hj-0016: 2, its operations
+-/// checked one at a time (a verdict of version 1 is not recalled).
+-pub(crate) const RENDER_CHECK_VERSION: u32 = 2;
++/// checked one at a time (a verdict of version 1 is not recalled); hj-0017: 3, a blend's changes
++/// beside rows' ends over Pointer pages accepted.
++pub(crate) const RENDER_CHECK_VERSION: u32 = 3;
+ 
+ /// The check of rendering, in a record's name: its record lies beside the first move's.
+ const RENDER_KIND: &[u8] = b"render into\0";
+diff -ruN -x target a/crates/metal2vulkan-runtime/src/in_place_check/render.rs b/crates/metal2vulkan-runtime/src/in_place_check/render.rs
+--- a/crates/metal2vulkan-runtime/src/in_place_check/render.rs	2026-12-14 10:36:17
++++ b/crates/metal2vulkan-runtime/src/in_place_check/render.rs	2026-12-14 11:00:27
+@@ -25,7 +25,13 @@
+ //!   fail its check, `DeviceOptions::fail_in_place_check`), and is unchecked where it made none:
+ //!   no such image in place, or no render pass, view or framebuffer of it.
+ //! - **What it notes.** A line of every operation's outcome ([`summary`]: `<class> render ops:
+-//!   n+c-r0…`), then a line for each round that changed a byte ([`note`]).
++//!   n+c-r0…`), then a line for each round that changed a byte ([`note`]), and for each operation
++//!   whose accepted changes were seen.
++//! - **The race accepted** (kebab hj-0017, [`tolerates`]): over Pointer pages a blended draw's
++//!   rounds may change the bytes after a row's texels in the 64-byte line that holds its last
++//!   ones (the counted bytes and those between them). The counting thread then takes the value it
++//!   reads and goes on, and the compare passes those bytes over; any other byte changed still
++//!   fails the class.
+ //! - **Its objects.** The render passes and pipelines of each format are made as a shape first
+ //!   needs them and destroyed when the class's check ends; a round's view and framebuffer after
+ //!   its submission completed. None is the product's: its commands are recorded on the device's
+@@ -183,6 +189,14 @@
+     }
+ }
+ 
++/// kebab hj-0017 (the kebab port's owner, 2026-12-14, after run 155): whether rounds of `op` over
++/// `class`'s pages may change the bytes beside a row's end ([`Place::RowEnd`]): blended draws
++/// over Pointer pages (Core Animation's surfaces), which read their destination's line and write
++/// it back whole. Every other operation, and every class but Pointer, must keep every byte.
++pub(super) fn tolerates(class: PagesClass, op: Op) -> bool {
++    class == PagesClass::Pointer && matches!(op, Op::Blend | Op::BlendEdge)
++}
++
+ /// What the check found of one operation over a class's pages.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(super) enum OpResult {
+@@ -190,6 +204,9 @@
+     NotMade,
+     /// Every round of it the device made kept every byte.
+     Kept,
++    /// Every round of it the device made kept every byte but those beside rows' ends, which it
++    /// may change ([`tolerates`]), and some of which changed.
++    Tolerated,
+     /// A round changed a byte: where ([`Place::letter`]), in which of [`SHAPES`].
+     Changed { place: char, shape: usize },
+ }
+@@ -247,14 +264,16 @@
+ }
+ 
+ /// The summary of a class's operations, as the kebab plug-in shows it: each operation's letter,
+-/// then `+` where every round it made kept every byte, `?` where it made none, or `-`, the
+-/// changed byte's place letter and the shape's index in [`SHAPES`] (`n+c-r0d+…`).
++/// then `+` where every round it made kept every byte, `~` where only bytes it may change beside
++/// rows' ends changed ([`tolerates`]), `?` where it made none, or `-`, the changed byte's place
++/// letter and the shape's index in [`SHAPES`] (`n+c-r0d+…`).
+ pub(super) fn summary(results: &[(Op, OpResult)]) -> String {
+     let mut line = String::with_capacity(results.len() * 4);
+     for &(op, result) in results {
+         line.push(op.letter());
+         match result {
+             OpResult::Kept => line.push('+'),
++            OpResult::Tolerated => line.push('~'),
+             OpResult::NotMade => line.push('?'),
+             OpResult::Changed { place, shape } => {
+                 line.push('-');
+@@ -291,7 +310,9 @@
+     let mut results = Vec::with_capacity(Op::ALL.len());
+     let mut notes = Vec::new();
+     for op in Op::ALL {
++        let tolerant = tolerates(class, op);
+         let mut result = OpResult::NotMade;
++        let mut tolerated = 0;
+         'shapes: for (index, shape) in SHAPES.into_iter().enumerate() {
+             if shape.window(page) > BUFFER_BYTES {
+                 continue;
+@@ -299,10 +320,13 @@
+             for round in 0..ROUNDS {
+                 let outcome = {
+                     let _busy = exit_guard::enter()?;
+-                    render_round(device, &pages, shape, round, page, op, &mut kits)
++                    render_round(device, &pages, shape, round, page, op, tolerant, &mut kits)
+                 };
+                 match outcome {
+-                    Outcome::Kept => result = OpResult::Kept,
++                    Outcome::Kept { tolerated: seen } => {
++                        tolerated += seen;
++                        result = OpResult::Kept;
++                    }
+                     Outcome::NotMade => break,
+                     Outcome::Changed { at, during } => {
+                         notes.push(note(class, op, shape, round, at, during));
+@@ -316,6 +340,13 @@
+                 }
+             }
+         }
++        if result == OpResult::Kept && tolerated > 0 {
++            result = OpResult::Tolerated;
++            notes.push(format!(
++                "{class:?} render {}: {tolerated} changes beside rows' ends, accepted",
++                op.letter()
++            ));
++        }
+         results.push((op, result));
+     }
+     {
+@@ -332,8 +363,9 @@
+ 
+ /// What one round found.
+ enum Outcome {
+-    /// Every byte outside the texels read what the CPU last wrote there.
+-    Kept,
++    /// Every byte outside the texels read what the CPU last wrote there, but `tolerated` beside
++    /// rows' ends, which the round may change ([`tolerates`]).
++    Kept { tolerated: u64 },
+     /// No image in place, or no render pass, view or framebuffer of it, was made.
+     NotMade,
+     /// A byte read other than the CPU left it: where, what was due and what was read; `during`
+@@ -376,7 +408,8 @@
+ 
+ /// One round of `op` on `shape` over `pages`, inside the caller's section: the pattern, the
+ /// render target, the CPU's writes beside its image's first move and the commands after it, and
+-/// the bytes compared.
++/// the bytes compared; changes beside rows' ends passed over where `tolerant`.
++#[allow(clippy::too_many_arguments)]
+ fn render_round(
+     device: &Device,
+     pages: &ClassPages,
+@@ -384,6 +417,7 @@
+     round: usize,
+     page: u64,
+     op: Op,
++    tolerant: bool,
+     kits: &mut Kits,
+ ) -> Outcome {
+     let bytes = Bytes {
+@@ -440,7 +474,7 @@
+     let ran = std::thread::scope(|scope| {
+         let builder = std::thread::Builder::new().name("m2v-in-place-counts".to_owned());
+         let counter = exit_guard::spawn_scoped(scope, builder, || {
+-            count_until(&bytes, &counted, &stop, &counting)
++            count_until(&bytes, &counted, &stop, &counting, tolerant)
+         });
+         let Ok(counter) = counter else {
+             return None;
+@@ -476,14 +510,16 @@
+         return Outcome::NotMade;
+     };
+     drop(texture);
+-    let last = match counts {
+-        Ok(last) => last,
++    let (last, seen) = match counts {
++        Ok(counts) => counts,
+         Err(at) => return Outcome::Changed { at, during: true },
+     };
+     let written = written.load(Ordering::Acquire);
+-    match compare(&bytes, &pattern, written, shape, &counted, &last) {
+-        None => Outcome::Kept,
+-        Some(at) => Outcome::Changed { at, during: false },
++    match compare(&bytes, &pattern, written, shape, &counted, &last, tolerant) {
++        Ok(after) => Outcome::Kept {
++            tolerated: seen + after,
++        },
++        Err(at) => Outcome::Changed { at, during: false },
+     }
+ }
+ 
+@@ -516,44 +552,54 @@
+ 
+ /// The counting thread: each of `counted` read, checked against what it last wrote there (the
+ /// pattern, at first), and written one higher, again and again, until `stop`; `started` once
+-/// the first values are read. What each holds last, or the first that read otherwise: its
+-/// offset, what was due and what was read. Each byte is read and written as an atomic byte,
+-/// relaxed: a plain load and store of it, which the compiler neither drops nor merges.
++/// the first values are read. What each holds last and how many changes were passed over, or the
++/// first that read otherwise: its offset, what was due and what was read. Where `tolerant`, a
++/// byte that reads otherwise is passed over, counted: its next value is one higher than read.
++/// Each byte is read and written as an atomic byte, relaxed: a plain load and store of it, which
++/// the compiler neither drops nor merges.
+ fn count_until(
+     bytes: &Bytes,
+     counted: &[u64],
+     stop: &AtomicBool,
+     started: &Barrier,
+-) -> Result<Vec<u8>, (u64, u8, u8)> {
++    tolerant: bool,
++) -> Result<(Vec<u8>, u64), (u64, u8, u8)> {
+     // SAFETY: the window's bytes, mapped (`Bytes`'s contract) and aligned for a byte; no other
+     // thread of the process writes these but as atomic bytes (the writer passes them over).
+     let at = |offset: u64| unsafe { AtomicU8::from_ptr(bytes.byte(offset)) };
+     let mut last: Vec<u8> = (counted.iter())
+         .map(|&offset| at(offset).load(Ordering::Relaxed))
+         .collect();
++    let mut tolerated = 0;
+     started.wait();
+     if counted.is_empty() {
+-        return Ok(last);
++        return Ok((last, tolerated));
+     }
+     while !stop.load(Ordering::Acquire) {
+         for (place, &offset) in counted.iter().enumerate() {
+             let byte = at(offset);
+             let now = byte.load(Ordering::Relaxed);
+             if now != last[place] {
+-                return Err((offset, last[place], now));
++                if !tolerant {
++                    return Err((offset, last[place], now));
++                }
++                tolerated += 1;
+             }
+             let next = now.wrapping_add(1);
+             byte.store(next, Ordering::Relaxed);
+             last[place] = next;
+         }
+     }
+-    Ok(last)
++    Ok((last, tolerated))
+ }
+ 
+ /// The first byte outside the texels that reads other than the CPU left it, where the writer
+ /// wrote the first `written` and the counting thread left `counted` holding `last`: its offset,
+-/// what was due and what was read; `None` where every one reads right. Each such byte is set back
+-/// to the pattern as it is read, then every texel, and then every byte must read the pattern.
++/// what was due and what was read; else how many bytes beside rows' ends ([`Place::RowEnd`])
++/// read otherwise and were passed over, where `tolerant` (0 where not). Each written byte is set
++/// back to the pattern as it is read, then every texel (and, where `tolerant`, every byte beside a
++/// row's end the writer had not reached, counted where it had changed), and then every byte must
++/// read the pattern.
+ fn compare(
+     bytes: &Bytes,
+     pattern: &Pattern,
+@@ -561,11 +607,14 @@
+     shape: Shape,
+     counted: &[u64],
+     last: &[u8],
+-) -> Option<(u64, u8, u8)> {
++    tolerant: bool,
++) -> Result<u64, (u64, u8, u8)> {
+     // SAFETY: the window's bytes, mapped; the writers were joined and the device is done.
+     let read = |offset: u64| unsafe { bytes.byte(offset).read_volatile() };
+     // SAFETY: as above.
+     let reset = |offset: u64| unsafe { bytes.byte(offset).write_volatile(pattern.at(offset)) };
++    let passed = |offset: u64| tolerant && Place::of(shape, offset) == Place::RowEnd;
++    let mut tolerated = 0;
+     let stride = bytes.stride();
+     for n in 0..written {
+         let offset = bytes.nth(n, stride);
+@@ -575,25 +624,42 @@
+         let due = !pattern.at(offset);
+         let now = read(offset);
+         if now != due {
+-            return Some((offset, due, now));
++            if !passed(offset) {
++                return Err((offset, due, now));
++            }
++            tolerated += 1;
+         }
+         reset(offset);
+     }
+     for (&offset, &due) in counted.iter().zip(last) {
+         let now = read(offset);
+         if now != due {
+-            return Some((offset, due, now));
++            if !passed(offset) {
++                return Err((offset, due, now));
++            }
++            tolerated += 1;
+         }
+         reset(offset);
+     }
+     let texels = shape.width * shape.texel;
++    let line_end = texels.next_multiple_of(LINE).min(shape.bytes_per_row);
+     for row in 0..shape.height {
+         let first = row * shape.bytes_per_row;
+         for offset in first..first + texels {
+             reset(offset);
+         }
++        // Where tolerant, a byte beside the row's end the writer had not reached may have changed.
++        for offset in (first + texels..first + line_end).filter(|_| tolerant) {
++            if read(offset) != pattern.at(offset) {
++                tolerated += 1;
++                reset(offset);
++            }
++        }
+     }
+-    bytes.compare(pattern, 0)
++    match bytes.compare(pattern, 0) {
++        None => Ok(tolerated),
++        Some(at) => Err(at),
++    }
+ }
+ 
+ /// A render pass of one colour attachment of `format`, loaded by `load` and stored, in
+@@ -1123,18 +1189,19 @@
+     }
+ 
+     /// Run the counting thread over `shape`'s window while `device` writes it, for at most
+-    /// `limit`: what the thread answered.
++    /// `limit`, changes beside rows' ends passed over where `tolerant`: what the thread answered.
+     fn counted_against(
+         shape: Shape,
+         device: impl Fn(&Bytes, &AtomicBool) + Sync,
+         limit: Duration,
+-    ) -> Result<Vec<u8>, (u64, u8, u8)> {
++        tolerant: bool,
++    ) -> Result<(Vec<u8>, u64), (u64, u8, u8)> {
+         let (_memory, bytes, _pattern) = window(shape, 1);
+         let counted = counted(shape);
+         let stop = AtomicBool::new(false);
+         let started = Barrier::new(2);
+         std::thread::scope(|scope| {
+-            let counter = scope.spawn(|| count_until(&bytes, &counted, &stop, &started));
++            let counter = scope.spawn(|| count_until(&bytes, &counted, &stop, &started, tolerant));
+             started.wait();
+             let begun = Instant::now();
+             while begun.elapsed() < limit && !counter.is_finished() {
+@@ -1194,7 +1261,8 @@
+     #[test]
+     fn a_line_written_back_whole_is_seen_while_the_device_runs() {
+         for shape in [SURFACE, SHAPES[2], R8, SHAPES[6]] {
+-            let answered = counted_against(shape, whole_lines(shape), Duration::from_secs(20));
++            let answered =
++                counted_against(shape, whole_lines(shape), Duration::from_secs(20), false);
+             let Err((offset, due, read)) = answered else {
+                 panic!("{shape:?}: a line written back whole went unseen");
+             };
+@@ -1209,9 +1277,17 @@
+     #[test]
+     fn texels_written_alone_are_not_a_change() {
+         for shape in [SURFACE, SHAPES[2], R8] {
+-            let answered = counted_against(shape, texels_alone(shape), Duration::from_millis(300));
+-            let last = answered.unwrap_or_else(|at| panic!("{shape:?}: {at:?}"));
+-            assert_eq!(last.len(), counted(shape).len());
++            for tolerant in [false, true] {
++                let answered = counted_against(
++                    shape,
++                    texels_alone(shape),
++                    Duration::from_millis(300),
++                    tolerant,
++                );
++                let (last, tolerated) = answered.unwrap_or_else(|at| panic!("{shape:?}: {at:?}"));
++                assert_eq!(last.len(), counted(shape).len());
++                assert_eq!(tolerated, 0);
++            }
+         }
+     }
+ 
+@@ -1247,8 +1323,8 @@
+         for shape in [SHAPES[2], R8, PACKED, SHAPES[3]] {
+             let (_memory, bytes, pattern, written, counted, last) = finished(shape);
+             assert_eq!(
+-                compare(&bytes, &pattern, written, shape, &counted, &last),
+-                None
++                compare(&bytes, &pattern, written, shape, &counted, &last, false),
++                Ok(0)
+             );
+             // Set back to the pattern, every byte.
+             assert_eq!(bytes.compare(&pattern, 0), None);
+@@ -1262,11 +1338,86 @@
+                 let (_memory, bytes, pattern, written, counted, last) = finished(shape);
+                 let now = byte(&bytes, place).load(Ordering::Relaxed);
+                 byte(&bytes, place).store(!now, Ordering::Relaxed);
+-                let found = compare(&bytes, &pattern, written, shape, &counted, &last);
+-                assert_eq!(found.map(|at| at.0), Some(place), "{shape:?} byte {place}");
++                let found = compare(&bytes, &pattern, written, shape, &counted, &last, false);
++                assert_eq!(
++                    found.err().map(|at| at.0),
++                    Some(place),
++                    "{shape:?} byte {place}"
++                );
+             }
+         }
+     }
++
++    #[test]
++    fn a_line_written_back_whole_is_passed_over_where_tolerated() {
++        for shape in [R8, SHAPES[2]] {
++            let answered = counted_against(shape, whole_lines(shape), Duration::from_secs(1), true);
++            let (last, tolerated) = answered.unwrap_or_else(|at| panic!("{shape:?}: {at:?}"));
++            assert_eq!(last.len(), counted(shape).len());
++            assert!(tolerated > 0, "{shape:?}: no change seen in a second");
++        }
++    }
++
++    #[test]
++    fn the_tolerant_compare_passes_over_row_ends_alone() {
++        // 61 one-byte texels in rows 256 bytes apart: bytes 61 to 63 of a row lie beside its end
++        // (61 and 63 counted), 64 to 255 between rows.
++        let shape = R8;
++        {
++            let (_memory, bytes, pattern, written, counted, last) = finished(shape);
++            assert_eq!(
++                compare(&bytes, &pattern, written, shape, &counted, &last, true),
++                Ok(0)
++            );
++            assert_eq!(bytes.compare(&pattern, 0), None);
++        }
++        let end = shape.window(4096) - 1;
++        let places = [
++            (24 * 256 + 61, true),
++            (62, true),
++            (63, true),
++            (5 * 256 + 62, true),
++            (64, false),
++            (255, false),
++            (36 * 256 + 200, false),
++            (37 * 256, false),
++            (end, false),
++        ];
++        for (place, beside) in places {
++            for tolerant in [false, true] {
++                // Before the writer reached it: the pattern due.
++                let (_memory, bytes, pattern) = window(shape, 7);
++                let counts = counted(shape);
++                let last: Vec<u8> = counts.iter().map(|&offset| pattern.at(offset)).collect();
++                let now = byte(&bytes, place).load(Ordering::Relaxed);
++                byte(&bytes, place).store(!now, Ordering::Relaxed);
++                let found = compare(&bytes, &pattern, 0, shape, &counts, &last, tolerant);
++                if tolerant && beside {
++                    assert_eq!(found, Ok(1), "byte {place}, not written");
++                    assert_eq!(bytes.compare(&pattern, 0), None, "byte {place} set back");
++                } else {
++                    let at = found.err().map(|at| at.0);
++                    assert_eq!(
++                        at,
++                        Some(place),
++                        "byte {place} not written, tolerant {tolerant}"
++                    );
++                }
++                // After the writer wrote it: its complement due.
++                let (_memory, bytes, pattern, written, counted, last) = finished(shape);
++                let now = byte(&bytes, place).load(Ordering::Relaxed);
++                byte(&bytes, place).store(!now, Ordering::Relaxed);
++                let found = compare(&bytes, &pattern, written, shape, &counted, &last, tolerant);
++                if tolerant && beside {
++                    assert_eq!(found, Ok(1), "byte {place}");
++                    assert_eq!(bytes.compare(&pattern, 0), None, "byte {place} set back");
++                } else {
++                    let at = found.err().map(|at| at.0);
++                    assert_eq!(at, Some(place), "byte {place}, tolerant {tolerant}");
++                }
++            }
++        }
++    }
+ }
+ 
+ /// kebab hj-0016: the notes, places, summary and verdict of the operations checked one at a time.
+@@ -1390,6 +1541,46 @@
+         let mut one = none;
+         one[2].1 = OpResult::Kept;
+         assert_eq!(verdict_of(&one, false), Verdict::Passed);
++    }
++
++    #[test]
++    fn only_blends_over_pointer_pages_may_change_row_ends() {
++        assert!(tolerates(PagesClass::Pointer, Op::Blend));
++        assert!(tolerates(PagesClass::Pointer, Op::BlendEdge));
++        assert!(!tolerates(PagesClass::Fresh, Op::Blend));
++        assert!(!tolerates(PagesClass::DmaBuf, Op::BlendEdge));
++        assert!(!tolerates(PagesClass::Pointer, Op::Draw));
++        assert!(!tolerates(PagesClass::Pointer, Op::Clear));
++        let pairs = (PagesClass::ALL.iter())
++            .flat_map(|&class| Op::ALL.map(|op| (class, op)))
++            .filter(|&(class, op)| tolerates(class, op))
++            .count();
++        assert_eq!(pairs, 2);
++    }
++
++    #[test]
++    fn accepted_changes_show_as_a_tilde_and_pass() {
++        let both = results(&[
++            (Op::Blend, OpResult::Tolerated),
++            (Op::BlendEdge, OpResult::Tolerated),
++        ]);
++        assert_eq!(summary(&both), "n+c+d+e+b~f~a+i+y+");
++        assert_eq!(verdict_of(&both, false), Verdict::Passed);
++        assert_eq!(verdict_of(&both, true), Verdict::Failed);
++        let mut only = Op::ALL.map(|op| (op, OpResult::NotMade));
++        only[4].1 = OpResult::Tolerated;
++        assert_eq!(verdict_of(&only, false), Verdict::Passed);
++        let changed = results(&[
++            (Op::Blend, OpResult::Tolerated),
++            (
++                Op::Clear,
++                OpResult::Changed {
++                    place: 'r',
++                    shape: 0,
++                },
++            ),
++        ]);
++        assert_eq!(verdict_of(&changed, false), Verdict::Failed);
+     }
+ 
+     #[test]
+diff -ruN -x target a/crates/metal2vulkan-runtime/src/tests/in_place.rs b/crates/metal2vulkan-runtime/src/tests/in_place.rs
+--- a/crates/metal2vulkan-runtime/src/tests/in_place.rs	2026-12-14 10:08:46
++++ b/crates/metal2vulkan-runtime/src/tests/in_place.rs	2026-12-14 10:56:26
+@@ -404,6 +404,9 @@
+         u32::from_le_bytes(render[8..12].try_into().unwrap()),
+         RENDER_CHECK_VERSION
+     );
++    // kebab hj-0017: the check that accepts blends' changes beside rows' ends is version 3, so a
++    // verdict of hj-0016's version 2 (run 155's failures) is checked again, not recalled.
++    assert_eq!(RENDER_CHECK_VERSION, 3);
+     // Another version of the render check, its checksum made to hold.
+     let mut version = render.clone();
+     version[8..12].copy_from_slice(&(RENDER_CHECK_VERSION + 1).to_le_bytes());
