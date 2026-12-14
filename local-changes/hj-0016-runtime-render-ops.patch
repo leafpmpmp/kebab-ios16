@@ -1,0 +1,780 @@
+diff -ruN a/crates/metal2vulkan-runtime/src/in_place.rs b/crates/metal2vulkan-runtime/src/in_place.rs
+--- a/crates/metal2vulkan-runtime/src/in_place.rs	2026-12-14 10:08:42
++++ b/crates/metal2vulkan-runtime/src/in_place.rs	2026-12-14 10:32:11
+@@ -447,8 +447,9 @@
+ const CHECK_KIND: &[u8] = b"first move\0";
+ 
+ /// The version of the check of rendering into an image over host pages (`in_place_check.rs`'s
+-/// render rounds), as [`CHECK_VERSION`] is the first move's.
+-pub(crate) const RENDER_CHECK_VERSION: u32 = 1;
++/// render rounds), as [`CHECK_VERSION`] is the first move's. kebab hj-0016: 2, its operations
++/// checked one at a time (a verdict of version 1 is not recalled).
++pub(crate) const RENDER_CHECK_VERSION: u32 = 2;
+ 
+ /// The check of rendering, in a record's name: its record lies beside the first move's.
+ const RENDER_KIND: &[u8] = b"render into\0";
+diff -ruN a/crates/metal2vulkan-runtime/src/in_place_check/render.rs b/crates/metal2vulkan-runtime/src/in_place_check/render.rs
+--- a/crates/metal2vulkan-runtime/src/in_place_check/render.rs	2026-12-14 10:10:57
++++ b/crates/metal2vulkan-runtime/src/in_place_check/render.rs	2026-12-14 10:36:17
+@@ -1,18 +1,15 @@
+ //! The device's check of rendering into an image in place over host pages (`in_place.rs`'s render
+ //! targets), per class whose first move passed, on the check's thread (`in_place_check.rs`).
+ //!
+-//! - **What it does.** For each shape of [`SHAPES`] it makes a render target over the class's
+-//!   buffer as the product makes one there (`Buffer::new_texture`, usage `RenderTarget` and
+-//!   `ShaderRead`), the window filled with a round's pattern, and records on its image, after its
+-//!   first move and in the same internal submission, which the round waits for, [`REPEATS`] times:
+-//!   a pass that clears and stores, drawing a blended triangle over the image's last columns and
+-//!   over all of it, then clearing its last column and a band of rows (`vkCmdClearAttachments`);
+-//!   a pass that loads and stores a rectangle reaching the right and bottom edges, drawing and
+-//!   clearing there; and, where the image takes transfers, a clear of the whole image and a copy
+-//!   of its first column into its last outside a pass. Each follows a global barrier, at which the
+-//!   driver writes its caches back. These are the writes a pass, a clear and a copy into a
+-//!   render target make (Turnip in sysmem: the 2D engine's clears and copies, and draws through
+-//!   the render backend's colour cache).
++//! - **What it does.** For each operation of [`Op::ALL`] in turn (kebab hj-0016: one at a time,
++//!   so that a failure names the operation), and each shape of [`SHAPES`], it makes a render
++//!   target over the class's buffer as the product makes one there (`Buffer::new_texture`, usage
++//!   `RenderTarget` and `ShaderRead`), the window filled with a round's pattern, and records on
++//!   its image, after its first move and in the same internal submission, which the round waits
++//!   for, the operation [`REPEATS`] times, each after a global barrier, at which the driver writes
++//!   its caches back. The operations are the writes a pass, a clear and a copy into a render
++//!   target make (Turnip in sysmem: the 2D engine's clears and copies, and draws through the
++//!   render backend's colour cache), and an empty pass as the control.
+ //! - **The CPU's writes meanwhile.** One thread writes every byte of the window once, the
+ //!   pattern's complement, as the first move's rounds do: the bytes between rows, those after the
+ //!   image, and the texels, which the device writes too. Another keeps changing the bytes beside
+@@ -22,10 +19,13 @@
+ //!   change made in between, which this thread, or the compare after, sees.
+ //! - **The verdict.** A round keeps every byte where each byte outside the texels reads what the
+ //!   CPU last wrote there (the texels, which both write, are not compared, and are set back to the
+-//!   pattern before the window is). The class passes where every round of every shape the device
+-//!   made did, fails at the first round that did not (or where the device was made to fail its
+-//!   check, `DeviceOptions::fail_in_place_check`), and is unchecked where it made none: no such
+-//!   image in place, or no render pass, view or framebuffer of it.
++//!   pattern before the window is). An operation's rounds stop at the first that did not; the
++//!   other operations still run. The class passes where every round the device made of every
++//!   operation did ([`verdict_of`]), fails where one did not (or where the device was made to
++//!   fail its check, `DeviceOptions::fail_in_place_check`), and is unchecked where it made none:
++//!   no such image in place, or no render pass, view or framebuffer of it.
++//! - **What it notes.** A line of every operation's outcome ([`summary`]: `<class> render ops:
++//!   n+c-r0…`), then a line for each round that changed a byte ([`note`]).
+ //! - **Its objects.** The render passes and pipelines of each format are made as a shape first
+ //!   needs them and destroyed when the class's check ends; a round's view and framebuffer after
+ //!   its submission completed. None is the product's: its commands are recorded on the device's
+@@ -113,49 +113,221 @@
+     0x00000003, 0x000200f8, 0x00000005, 0x0003003e, 0x00000009, 0x0000000d, 0x000100fd, 0x00010038,
+ ];
+ 
+-/// The verdict of rendering into images over `class`'s pages on `device`: every shape's rounds,
+-/// until one fails. `None` where the process is exiting.
++/// kebab hj-0016: the operations a round records, one kind a round, each [`REPEATS`] times after
++/// a global barrier, on an image in `GENERAL`, over its whole area.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum Op {
++    /// A pass that loads and stores, and nothing in it: the control. Turnip emits nothing for it
++    /// in sysmem, so only the image's first move and the barriers run.
++    Nothing,
++    /// A pass that clears and stores, nothing drawn (Turnip in sysmem: a 2D-engine clear of the
++    /// render area).
++    Clear,
++    /// A pass that loads, draws an opaque triangle over the whole image, and stores.
++    Draw,
++    /// As [`Draw`](Self::Draw), its scissor on the image's last 3 columns.
++    DrawEdge,
++    /// A pass that loads, draws a blended triangle over the whole image, reading what is there,
++    /// and stores.
++    Blend,
++    /// As [`Blend`](Self::Blend), its scissor on the image's last 3 columns.
++    BlendEdge,
++    /// A pass that loads, clears its last column and a band of rows in it
++    /// (`vkCmdClearAttachments`: a 3D draw on the A650), and stores.
++    ClearAttachments,
++    /// The whole image cleared outside a pass (`vkCmdClearColorImage`).
++    ClearImage,
++    /// The image's first column copied into its last outside a pass (`vkCmdCopyImage`).
++    Copy,
++}
++
++impl Op {
++    /// Every operation, in the order the check runs them, the control first.
++    pub(super) const ALL: [Op; 9] = [
++        Op::Nothing,
++        Op::Clear,
++        Op::Draw,
++        Op::DrawEdge,
++        Op::Blend,
++        Op::BlendEdge,
++        Op::ClearAttachments,
++        Op::ClearImage,
++        Op::Copy,
++    ];
++
++    /// Its letter in the summary and the notes.
++    pub(super) fn letter(self) -> char {
++        match self {
++            Op::Nothing => 'n',
++            Op::Clear => 'c',
++            Op::Draw => 'd',
++            Op::DrawEdge => 'e',
++            Op::Blend => 'b',
++            Op::BlendEdge => 'f',
++            Op::ClearAttachments => 'a',
++            Op::ClearImage => 'i',
++            Op::Copy => 'y',
++        }
++    }
++
++    /// Whether a round of it can be recorded on an image of `width` columns with `kit`, where the
++    /// image takes transfers or not.
++    fn made_with(self, kit: &Kit, transfers: bool, width: u32) -> bool {
++        match self {
++            Op::Draw | Op::DrawEdge => kit.opaque != vk::Pipeline::null(),
++            Op::Blend | Op::BlendEdge => kit.blended != vk::Pipeline::null(),
++            Op::ClearImage => transfers,
++            Op::Copy => transfers && width > 1,
++            Op::Nothing | Op::Clear | Op::ClearAttachments => true,
++        }
++    }
++}
++
++/// What the check found of one operation over a class's pages.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum OpResult {
++    /// No round of it was made.
++    NotMade,
++    /// Every round of it the device made kept every byte.
++    Kept,
++    /// A round changed a byte: where ([`Place::letter`]), in which of [`SHAPES`].
++    Changed { place: char, shape: usize },
++}
++
++/// Where a changed byte lies in a shape's window.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum Place {
++    /// After a row's texels, in the 64-byte line that holds its last ones.
++    RowEnd,
++    /// Between rows, in a line that holds no texel.
++    Gap,
++    /// After the image.
++    After,
++    /// One of the texels (never compared: a sign of a fault in the check).
++    Texel,
++}
++
++impl Place {
++    /// Where `offset` lies in `shape`'s window.
++    pub(super) fn of(shape: Shape, offset: u64) -> Place {
++        let texels = shape.width * shape.texel;
++        let (row, column) = (offset / shape.bytes_per_row, offset % shape.bytes_per_row);
++        match column {
++            _ if row >= shape.height => Place::After,
++            column if column >= texels && column < texels.next_multiple_of(LINE) => Place::RowEnd,
++            column if column >= texels => Place::Gap,
++            _ => Place::Texel,
++        }
++    }
++
++    /// Its words in a note.
++    fn words(self) -> &'static str {
++        match self {
++            Place::RowEnd => "beside a row's end",
++            Place::Gap => "between rows",
++            Place::After => "after the image",
++            Place::Texel => "a texel",
++        }
++    }
++
++    /// Its letter in the summary: lower case where the counting thread saw the change while the
++    /// device ran, upper case where the compare after the round found it.
++    pub(super) fn letter(self, during: bool) -> char {
++        let letter = match self {
++            Place::RowEnd => 'r',
++            Place::Gap => 'g',
++            Place::After => 'a',
++            Place::Texel => 't',
++        };
++        match during {
++            true => letter,
++            false => letter.to_ascii_uppercase(),
++        }
++    }
++}
++
++/// The summary of a class's operations, as the kebab plug-in shows it: each operation's letter,
++/// then `+` where every round it made kept every byte, `?` where it made none, or `-`, the
++/// changed byte's place letter and the shape's index in [`SHAPES`] (`n+c-r0d+…`).
++pub(super) fn summary(results: &[(Op, OpResult)]) -> String {
++    let mut line = String::with_capacity(results.len() * 4);
++    for &(op, result) in results {
++        line.push(op.letter());
++        match result {
++            OpResult::Kept => line.push('+'),
++            OpResult::NotMade => line.push('?'),
++            OpResult::Changed { place, shape } => {
++                line.push('-');
++                line.push(place);
++                line.push_str(&shape.to_string());
++            }
++        }
++    }
++    line
++}
++
++/// A class's verdict from its operations' outcomes: failed where one changed a byte, or where
++/// the device was made to fail its checks (`forced`) and one was made; unchecked where none was
++/// made; passed otherwise.
++pub(super) fn verdict_of(results: &[(Op, OpResult)], forced: bool) -> Verdict {
++    let changed = (results.iter()).any(|(_, result)| matches!(result, OpResult::Changed { .. }));
++    let made = (results.iter()).any(|(_, result)| *result != OpResult::NotMade);
++    match (changed, made, forced) {
++        (true, _, _) => Verdict::Failed,
++        (false, false, _) => Verdict::Unchecked,
++        (false, true, true) => Verdict::Failed,
++        (false, true, false) => Verdict::Passed,
++    }
++}
++
++/// The verdict of rendering into images over `class`'s pages on `device`: each operation's
++/// rounds over every shape, until one fails. `None` where the process is exiting.
+ pub(super) fn check_class(device: &Device, class: PagesClass) -> Option<Verdict> {
+     let page = host_page();
+     let Some(pages) = ClassPages::make(device, class, BUFFER_BYTES) else {
+         return Some(Verdict::Unchecked);
+     };
+     let mut kits = Kits::new(device);
+-    let mut made = 0;
+-    let mut failed = None;
+-    'shapes: for shape in SHAPES {
+-        if shape.window(page) > BUFFER_BYTES {
+-            continue;
+-        }
+-        for round in 0..ROUNDS {
+-            let outcome = {
+-                let _busy = exit_guard::enter()?;
+-                render_round(device, &pages, shape, round, page, &mut kits)
+-            };
+-            match outcome {
+-                Outcome::Kept => made += 1,
+-                Outcome::NotMade => break,
+-                Outcome::Changed { at, during } => {
+-                    failed = Some(note(class, shape, round, at, during));
+-                    break 'shapes;
++    let mut results = Vec::with_capacity(Op::ALL.len());
++    let mut notes = Vec::new();
++    for op in Op::ALL {
++        let mut result = OpResult::NotMade;
++        'shapes: for (index, shape) in SHAPES.into_iter().enumerate() {
++            if shape.window(page) > BUFFER_BYTES {
++                continue;
++            }
++            for round in 0..ROUNDS {
++                let outcome = {
++                    let _busy = exit_guard::enter()?;
++                    render_round(device, &pages, shape, round, page, op, &mut kits)
++                };
++                match outcome {
++                    Outcome::Kept => result = OpResult::Kept,
++                    Outcome::NotMade => break,
++                    Outcome::Changed { at, during } => {
++                        notes.push(note(class, op, shape, round, at, during));
++                        let place = Place::of(shape, at.0).letter(during);
++                        result = OpResult::Changed {
++                            place,
++                            shape: index,
++                        };
++                        break 'shapes;
++                    }
+                 }
+             }
+         }
++        results.push((op, result));
+     }
+     {
+         let _busy = exit_guard::enter()?;
+         kits.destroy();
+     }
+     let checks = &device.shared().in_place_render;
+-    if let Some(line) = failed {
++    checks.note(format!("{class:?} render ops: {}", summary(&results)));
++    for line in notes {
+         checks.note(line);
+-        return Some(Verdict::Failed);
+     }
+-    Some(match (made, checks.forced_failure()) {
+-        (0, _) => Verdict::Unchecked,
+-        (_, true) => Verdict::Failed,
+-        (_, false) => Verdict::Passed,
+-    })
++    Some(verdict_of(&results, checks.forced_failure()))
+ }
+ 
+ /// What one round found.
+@@ -169,53 +341,57 @@
+     Changed { at: (u64, u8, u8), during: bool },
+ }
+ 
+-/// The line that notes a round over `class`'s pages that changed a byte, what it found first
+-/// (the kebab plug-in shows its first 86 characters):
++/// The line that notes a round of `op` over `class`'s pages that changed a byte, what it found
++/// first:
+ ///
+ /// ```text
+-/// Pointer render: beside a row's end byte 4543 of row 17 read 0x11 not 0x12 during; BGRA8Unorm
+-/// 1125x2436 rows 4544 apart, round 0
++/// Pointer render c: beside a row's end byte 4543 of row 17 read 0x11 not 0x12 during;
++/// BGRA8Unorm 1125x2436 rows 4544 apart, round 0
+ /// ```
+-fn note(class: PagesClass, shape: Shape, round: usize, at: (u64, u8, u8), during: bool) -> String {
++fn note(
++    class: PagesClass,
++    op: Op,
++    shape: Shape,
++    round: usize,
++    at: (u64, u8, u8),
++    during: bool,
++) -> String {
+     let (offset, due, read) = at;
+-    let texels = shape.width * shape.texel;
+     let (row, column) = (offset / shape.bytes_per_row, offset % shape.bytes_per_row);
+-    let place = match column {
+-        _ if row >= shape.height => "after the image",
+-        column if column >= texels && column < texels.next_multiple_of(LINE) => {
+-            "beside a row's end"
+-        }
+-        column if column >= texels => "between rows",
+-        _ => "a texel",
+-    };
++    let place = Place::of(shape, offset).words();
+     let when = match during {
+         true => "during",
+         false => "after",
+     };
+     format!(
+-        "{class:?} render: {place} byte {column} of row {row} read {read:#04x} not {due:#04x} \
++        "{class:?} render {}: {place} byte {column} of row {row} read {read:#04x} not {due:#04x} \
+          {when}; {:?} {}x{} rows {} apart, round {round}",
+-        shape.format, shape.width, shape.height, shape.bytes_per_row
++        op.letter(),
++        shape.format,
++        shape.width,
++        shape.height,
++        shape.bytes_per_row
+     )
+ }
+ 
+-/// One round of `shape` over `pages`, inside the caller's section: the pattern, the render
+-/// target, the CPU's writes beside its image's first move and the commands after it, and the
+-/// bytes compared.
++/// One round of `op` on `shape` over `pages`, inside the caller's section: the pattern, the
++/// render target, the CPU's writes beside its image's first move and the commands after it, and
++/// the bytes compared.
+ fn render_round(
+     device: &Device,
+     pages: &ClassPages,
+     shape: Shape,
+     round: usize,
+     page: u64,
++    op: Op,
+     kits: &mut Kits,
+ ) -> Outcome {
+     let bytes = Bytes {
+         start: pages.start,
+         length: shape.window(page),
+     };
+-    // A salt of its own, apart from the first move's rounds'.
+-    let pattern = Pattern::new(0x5245_4e44_0000 + round as u64);
++    // A salt of its own, apart from the first move's rounds' and the other operations'.
++    let pattern = Pattern::new(0x5245_4e44_0000 + ((op as u64) << 8) + round as u64);
+     bytes.fill(&pattern);
+     let mut descriptor =
+         TextureDescriptor::texture_2d(shape.format, shape.width, shape.height, false);
+@@ -236,20 +412,24 @@
+         return Outcome::NotMade;
+     };
+     let (width, height) = (shape.width as u32, shape.height as u32);
++    let transfers = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
++    let transfers = usage.contains(transfers);
++    if !op.made_with(&kit, transfers, width) {
++        return Outcome::NotMade;
++    }
+     let raw: &ash::Device = device.shared().vk();
+     // SAFETY: the image is live while the texture is, which outlives the view.
+     let Some(attached) = (unsafe { Attached::make(raw, image, format, kit.clear, width, height) })
+     else {
+         return Outcome::NotMade;
+     };
+-    let transfers = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+     let target = Target {
+         image,
+         framebuffer: attached.framebuffer,
+         kit,
+         width,
+         height,
+-        transfers: usage.contains(transfers),
++        op,
+     };
+     let counted = counted(shape);
+     let skipped = |offset: u64| counted.binary_search(&offset).is_ok();
+@@ -450,13 +630,15 @@
+     unsafe { raw.create_render_pass(&info, None) }.ok()
+ }
+ 
+-/// What a round renders with in one format: its passes, and the pipeline its draws take (null
+-/// where the device made none: the round then clears and copies alone).
++/// What a round renders with in one format: its passes, and the pipelines its draws take,
++/// opaque and blended (null where the device made none, or the format does not blend: those
++/// operations are then not made).
+ #[derive(Clone, Copy)]
+ struct Kit {
+     clear: vk::RenderPass,
+     load: vk::RenderPass,
+-    pipeline: vk::Pipeline,
++    opaque: vk::Pipeline,
++    blended: vk::Pipeline,
+ }
+ 
+ /// The kits of the formats a class's rounds rendered in, and what their pipelines share.
+@@ -519,11 +701,17 @@
+         let blends = (features.linear_tiling_features)
+             .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND);
+         // SAFETY: the caller's contract; `clear` is live.
+-        let pipeline = unsafe { self.pipeline(clear, blends) };
++        let opaque = unsafe { self.pipeline(clear, false) };
++        let blended = match blends {
++            // SAFETY: as above.
++            true => unsafe { self.pipeline(clear, true) },
++            false => vk::Pipeline::null(),
++        };
+         Some(Kit {
+             clear,
+             load,
+-            pipeline,
++            opaque,
++            blended,
+         })
+     }
+ 
+@@ -616,7 +804,8 @@
+         unsafe {
+             for (_, kit) in self.of.drain(..) {
+                 if let Some(kit) = kit {
+-                    raw.destroy_pipeline(kit.pipeline, None);
++                    raw.destroy_pipeline(kit.opaque, None);
++                    raw.destroy_pipeline(kit.blended, None);
+                     raw.destroy_render_pass(kit.clear, None);
+                     raw.destroy_render_pass(kit.load, None);
+                 }
+@@ -706,8 +895,8 @@
+     kit: Kit,
+     width: u32,
+     height: u32,
+-    /// The image takes transfers: its clears and copies outside a pass are recorded too.
+-    transfers: bool,
++    /// The operation recorded (one the kit and the image can make).
++    op: Op,
+ }
+ 
+ /// A rectangle.
+@@ -754,21 +943,20 @@
+     };
+ }
+ 
+-/// Record a round's commands on `target` (the module docs), on the device's functions bare.
++/// Record a round's commands on `target`: its operation [`REPEATS`] times, each after a global
++/// barrier, then everything written made available to the host; on the device's functions bare.
+ ///
+ /// # Safety
+ ///
+ /// `command_buffer` is recording, outside a render pass, after the image's first move; the
+-/// target's objects are live until it completed.
++/// target's objects are live until it completed, and its operation is one its kit and image make
++/// ([`Op::made_with`]).
+ unsafe fn record(functions: &Vk, command_buffer: vk::CommandBuffer, target: &Target) {
+     let raw: &ash::Device = functions;
+     let cb = command_buffer;
+     let (width, height) = (target.width, target.height);
+     let kit = target.kit;
+     let full = rect(0, 0, width, height);
+-    // The loading pass's area: from the middle column and the second row to the edges.
+-    let (x0, y0) = (width / 2, u32::from(height > 1));
+-    let area = rect(x0, y0, width - x0, height - y0);
+     let strip = rect(width.saturating_sub(3), 0, width.min(3), height);
+     let band = rect(0, height / 3, width, (height / 3).max(1));
+     let viewport = vk::Viewport {
+@@ -797,67 +985,21 @@
+         base_array_layer: 0,
+         layer_count: 1,
+     };
+-    let draws = kit.pipeline != vk::Pipeline::null();
++    let general = vk::ImageLayout::GENERAL;
+     // SAFETY: the caller's contract: every command is recorded where Vulkan takes it, on live
+     // objects, each rectangle inside its pass's render area and the image.
+     unsafe {
+         for repeat in 0..REPEATS {
+             let s = (repeat + 1) as f32 / (REPEATS + 1) as f32;
+-            let clears = [vk::ClearAttachment {
+-                aspect_mask: vk::ImageAspectFlags::COLOR,
+-                color_attachment: 0,
+-                clear_value: shade(1.0 - s),
+-            }];
+-            // A pass that clears and stores: blended draws over the last columns and over the
+-            // whole image, then the last column and a band of rows cleared in it.
+             barrier(raw, cb);
+-            let values = [shade(s)];
+-            let begin = vk::RenderPassBeginInfo::default()
+-                .render_pass(kit.clear)
+-                .framebuffer(target.framebuffer)
+-                .render_area(full)
+-                .clear_values(&values);
+-            raw.cmd_begin_render_pass(cb, &begin, vk::SubpassContents::INLINE);
+-            raw.cmd_set_viewport(cb, 0, &[viewport]);
+-            if draws {
+-                raw.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, kit.pipeline);
+-                raw.cmd_set_scissor(cb, 0, &[strip]);
+-                raw.cmd_draw(cb, 3, 1, 0, 0);
+-                raw.cmd_set_scissor(cb, 0, &[full]);
+-                raw.cmd_draw(cb, 3, 1, 0, 0);
+-            }
+-            raw.cmd_clear_attachments(
+-                cb,
+-                &clears,
+-                &[layer(rect(width - 1, 0, 1, height)), layer(band)],
+-            );
+-            raw.cmd_end_render_pass(cb);
+-            // A pass that loads and stores a rectangle reaching the right and bottom edges.
+-            barrier(raw, cb);
+-            let begin = vk::RenderPassBeginInfo::default()
+-                .render_pass(kit.load)
+-                .framebuffer(target.framebuffer)
+-                .render_area(area);
+-            raw.cmd_begin_render_pass(cb, &begin, vk::SubpassContents::INLINE);
+-            raw.cmd_set_viewport(cb, 0, &[viewport]);
+-            if draws {
+-                raw.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, kit.pipeline);
+-                raw.cmd_set_scissor(cb, 0, &[area]);
+-                raw.cmd_draw(cb, 3, 1, 0, 0);
+-            }
+-            raw.cmd_clear_attachments(cb, &clears, &[layer(rect(width - 1, y0, 1, height - y0))]);
+-            raw.cmd_end_render_pass(cb);
+-            if target.transfers {
+-                // The whole image cleared, and its first column copied into its last.
+-                barrier(raw, cb);
+-                let color = vk::ClearColorValue {
+-                    float32: [s, s, s, s],
+-                };
+-                let image = target.image;
+-                let general = vk::ImageLayout::GENERAL;
+-                raw.cmd_clear_color_image(cb, image, general, &color, &[range]);
+-                if width > 1 {
+-                    barrier(raw, cb);
++            match target.op {
++                Op::ClearImage => {
++                    let color = vk::ClearColorValue {
++                        float32: [s, s, s, s],
++                    };
++                    raw.cmd_clear_color_image(cb, target.image, general, &color, &[range]);
++                }
++                Op::Copy => {
+                     let region = vk::ImageCopy {
+                         src_subresource: layers,
+                         src_offset: vk::Offset3D::default(),
+@@ -873,8 +1015,45 @@
+                             depth: 1,
+                         },
+                     };
++                    let image = target.image;
+                     raw.cmd_copy_image(cb, image, general, image, general, &[region]);
+                 }
++                op => {
++                    let values = [shade(s)];
++                    let (pass, values): (_, &[vk::ClearValue]) = match op {
++                        Op::Clear => (kit.clear, &values),
++                        _ => (kit.load, &[]),
++                    };
++                    let begin = vk::RenderPassBeginInfo::default()
++                        .render_pass(pass)
++                        .framebuffer(target.framebuffer)
++                        .render_area(full)
++                        .clear_values(values);
++                    raw.cmd_begin_render_pass(cb, &begin, vk::SubpassContents::INLINE);
++                    raw.cmd_set_viewport(cb, 0, &[viewport]);
++                    let drawn = match op {
++                        Op::Draw => Some((kit.opaque, full)),
++                        Op::DrawEdge => Some((kit.opaque, strip)),
++                        Op::Blend => Some((kit.blended, full)),
++                        Op::BlendEdge => Some((kit.blended, strip)),
++                        _ => None,
++                    };
++                    if let Some((pipeline, scissor)) = drawn {
++                        raw.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipeline);
++                        raw.cmd_set_scissor(cb, 0, &[scissor]);
++                        raw.cmd_draw(cb, 3, 1, 0, 0);
++                    }
++                    if op == Op::ClearAttachments {
++                        let clears = [vk::ClearAttachment {
++                            aspect_mask: vk::ImageAspectFlags::COLOR,
++                            color_attachment: 0,
++                            clear_value: shade(1.0 - s),
++                        }];
++                        let rects = [layer(rect(width - 1, 0, 1, height)), layer(band)];
++                        raw.cmd_clear_attachments(cb, &clears, &rects);
++                    }
++                    raw.cmd_end_render_pass(cb);
++                }
+             }
+         }
+         // Everything written, made available to the host.
+@@ -1090,32 +1269,145 @@
+     }
+ }
+ 
++/// kebab hj-0016: the notes, places, summary and verdict of the operations checked one at a time.
+ #[cfg(test)]
+ mod note_tests {
+     use super::*;
+ 
+     #[test]
+-    fn a_note_says_where_first() {
++    fn a_note_says_which_operation_and_where_first() {
+         let line = note(
+             PagesClass::Pointer,
++            Op::Clear,
+             SHAPES[7],
+             0,
+             (17 * 4544 + 4543, 0x12, 0x11),
+             true,
+         );
+         assert_eq!(
+-            &line[..86],
+-            "Pointer render: beside a row's end byte 4543 of row 17 read 0x11 not 0x12 during; BGRA"
++            line,
++            "Pointer render c: beside a row's end byte 4543 of row 17 read 0x11 not 0x12 during; \
++             BGRA8Unorm 1125x2436 rows 4544 apart, round 0"
+         );
+-        let after = note(PagesClass::Fresh, SHAPES[2], 2, (50 * 512 + 3, 1, 2), false);
++        let after = note(
++            PagesClass::Fresh,
++            Op::Copy,
++            SHAPES[2],
++            2,
++            (50 * 512 + 3, 1, 2),
++            false,
++        );
+         assert!(
+-            after.starts_with("Fresh render: after the image byte 3 of row 50"),
++            after.starts_with("Fresh render y: after the image byte 3 of row 50"),
+             "{after}"
+         );
+-        let between = note(PagesClass::Pointer, SHAPES[2], 1, (512 + 500, 1, 2), false);
++        let between = note(
++            PagesClass::Pointer,
++            Op::Blend,
++            SHAPES[2],
++            1,
++            (512 + 500, 1, 2),
++            false,
++        );
+         assert!(
+-            between.contains("between rows byte 500 of row 1"),
++            between.contains("render b: between rows byte 500 of row 1"),
+             "{between}"
+         );
++    }
++
++    #[test]
++    fn a_place_is_where_the_byte_lies_and_its_letter_says_when() {
++        // 61 one-byte texels, rows 256 bytes apart, 37 rows.
++        let r8 = SHAPES[0];
++        assert_eq!(Place::of(r8, 24 * 256 + 61), Place::RowEnd);
++        assert_eq!(Place::of(r8, 63), Place::RowEnd);
++        assert_eq!(Place::of(r8, 64), Place::Gap);
++        assert_eq!(Place::of(r8, 255), Place::Gap);
++        assert_eq!(Place::of(r8, 60), Place::Texel);
++        assert_eq!(Place::of(r8, 37 * 256), Place::After);
++        // Rows ending on a line: nothing beside their end.
++        let packed = SHAPES[5];
++        assert_eq!(Place::of(packed, 16 * 256), Place::After);
++        let r32 = shape(PixelFormat::RGBA32Float, 16, 20, 9, 512);
++        assert_eq!(Place::of(r32, 320), Place::Gap);
++        assert_eq!(Place::RowEnd.letter(true), 'r');
++        assert_eq!(Place::RowEnd.letter(false), 'R');
++        assert_eq!(Place::Gap.letter(true), 'g');
++        assert_eq!(Place::After.letter(false), 'A');
++        assert_eq!(Place::Texel.letter(true), 't');
++    }
++
++    /// Every operation kept, but those listed.
++    fn results(but: &[(Op, OpResult)]) -> Vec<(Op, OpResult)> {
++        (Op::ALL.into_iter())
++            .map(|op| match but.iter().find(|(other, _)| *other == op) {
++                Some(&found) => found,
++                None => (op, OpResult::Kept),
++            })
++            .collect()
++    }
++
++    #[test]
++    fn the_summary_names_every_operation_and_how_it_ended() {
++        let changed = |place, shape| OpResult::Changed { place, shape };
++        let line = summary(&results(&[
++            (Op::Clear, changed('r', 0)),
++            (Op::Blend, changed('R', 7)),
++            (Op::Copy, OpResult::NotMade),
++        ]));
++        assert_eq!(line, "n+c-r0d+e+b-R7f+a+i+y?");
++        // Two classes of them fit the plug-in's 86 characters at their longest, each after its
++        // first letter.
++        let longest = summary(&results(
++            &Op::ALL.map(|op| (op, changed('G', SHAPES.len() - 1))),
++        ));
++        assert_eq!(longest.len(), 4 * Op::ALL.len());
++        assert!(format!("P:{longest} F:{longest}").len() <= 86);
++        let letters: Vec<char> = Op::ALL.iter().map(|op| op.letter()).collect();
++        let mut unique = letters.clone();
++        unique.sort();
++        unique.dedup();
++        assert_eq!(unique.len(), letters.len(), "{letters:?}");
++    }
++
++    #[test]
++    fn a_class_fails_on_any_operation_and_is_unchecked_on_none_made() {
++        let changed = OpResult::Changed {
++            place: 'r',
++            shape: 0,
++        };
++        assert_eq!(verdict_of(&results(&[]), false), Verdict::Passed);
++        assert_eq!(verdict_of(&results(&[]), true), Verdict::Failed);
++        for op in Op::ALL {
++            assert_eq!(
++                verdict_of(&results(&[(op, changed)]), false),
++                Verdict::Failed
++            );
++        }
++        let none = Op::ALL.map(|op| (op, OpResult::NotMade));
++        assert_eq!(verdict_of(&none, false), Verdict::Unchecked);
++        assert_eq!(verdict_of(&none, true), Verdict::Unchecked);
++        let mut one = none;
++        one[2].1 = OpResult::Kept;
++        assert_eq!(verdict_of(&one, false), Verdict::Passed);
++    }
++
++    #[test]
++    fn the_control_runs_first_and_draws_need_their_pipelines() {
++        assert_eq!(Op::ALL[0], Op::Nothing);
++        let kit = |opaque: u64, blended: u64| Kit {
++            clear: vk::RenderPass::null(),
++            load: vk::RenderPass::null(),
++            opaque: vk::Handle::from_raw(opaque),
++            blended: vk::Handle::from_raw(blended),
++        };
++        assert!(!Op::Blend.made_with(&kit(1, 0), true, 8));
++        assert!(Op::Draw.made_with(&kit(1, 0), true, 8));
++        assert!(!Op::Draw.made_with(&kit(0, 1), true, 8));
++        assert!(Op::BlendEdge.made_with(&kit(0, 1), false, 8));
++        assert!(!Op::ClearImage.made_with(&kit(1, 1), false, 8));
++        assert!(!Op::Copy.made_with(&kit(1, 1), true, 1));
++        assert!(Op::Copy.made_with(&kit(1, 1), true, 2));
++        assert!(Op::Nothing.made_with(&kit(0, 0), false, 1));
+     }
+ }

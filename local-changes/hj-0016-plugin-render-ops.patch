@@ -1,0 +1,69 @@
+diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-14 10:38:48
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-14 10:38:48
+@@ -2177,7 +2177,8 @@
+    row("ERR%u last %.80s",i,r.last);
+    row("ERR%u last+ %.86s",i,strlen(r.last)>80?r.last+80:"");
+   }
+-  // kebab hj-0015: a failed check of rendering in place, before the last problem: where it found a byte changed.
++  // kebab hj-0015, hj-0016: what the check of rendering in place found in this process, before the last problem: each class's
++  // operations (NativeMetalObjects.h).
+   {char note[200]={};if(gDevice&&nmb_device_render_check_note(gDevice,note,sizeof note))row("P0 %.86s",note);else row("P0 %.86s",gLastProblems[0]);}
+  }
+  // kebab hj-0004: the hj rows after the problem rows, so that a render problem's rows are never cut for them; the warning kinds
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-14 10:38:48
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-14 10:38:48
+@@ -79,8 +79,10 @@
+ // kebab hj-0015: render targets in place, and the checks of rendering (run, passed, failed, unchecked, recalled).
+ enum { NMB_TEXTURE_PATHS = 38 };
+ bool nmb_device_texture_paths(const NmbDevice *, uint64_t out[NMB_TEXTURE_PATHS]);
+-// kebab hj-0015: the runtime's note of the first round of its check of rendering that found a byte changed, NUL-ended in `size`
+-// bytes: its length, 0 where no class failed.
++// kebab hj-0015, hj-0016: what the runtime's check of rendering found, NUL-ended in `size` bytes: each class's operations
++// (`P:n+c-r0... F:...`: the class's first letter, then per operation + kept, ? not made, or - and where a byte changed: r g a
++// beside a row's texels, between rows, after the image, upper case where only the compare after found it; then the shape); its
++// length, 0 where the check did not run.
+ size_t nmb_device_render_check_note(const NmbDevice *, char *out, size_t size);
+ // kebab hj-0004: the kinds kept (32 at most); nmb_warning_kind's index now counts from the most counted kind.
+ size_t nmb_warning_kinds_kept(void);
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-14 10:38:48
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-14 10:38:48
+@@ -698,18 +698,31 @@
+ /// kebab hj-0015: the words nmb_device_texture_paths writes (NMB_TEXTURE_PATHS in the header).
+ const NMB_TEXTURE_PATHS: usize = 38;
+ 
+-/// kebab hj-0015: the runtime's note of the first round of its check of rendering that found a byte changed (`<class> render:
+-/// <where> byte <column> of row <row> read <value> not <value> <during|after>; ...`), into the caller's `size` bytes, NUL-ended:
+-/// its length, 0 where no class failed.
++/// kebab hj-0015, hj-0016: what the runtime's check of rendering found, as the `P0` row shows it, into the caller's `size` bytes,
++/// NUL-ended: its length, 0 where the check did not run in this process (its verdicts recalled, or none asked yet).
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_device_render_check_note(device: *const NmbDevice, out: *mut c_char, size: usize) -> usize {
+     guard(0, || {
+         let report = get(device)?.0.in_place_check_report();
+-        Ok(match report.iter().find(|line| line.contains(" render: ")) {
+-            Some(line) => copy_out(line, out, size),
++        Ok(match render_check_note(&report) {
++            Some(line) => copy_out(&line, out, size),
+             None => 0,
+         })
+     })
++}
++
++/// kebab hj-0016: from the runtime's report of its checks, each class's line of operations (`Pointer render ops: n+c-r0...`), as
++/// `P:n+c-r0... F:...` (the class's first letter: Pointer, Fresh, DmaBuf), in the order the check ran them, so that two classes'
++/// fit the row at their longest; else the first note of a round that changed a byte.
++fn render_check_note(report: &[String]) -> Option<String> {
++    let ops: Vec<String> = (report.iter())
++        .filter_map(|line| line.split_once(" render ops: "))
++        .map(|(class, ops)| format!("{}:{ops}", class.chars().next().unwrap_or('?')))
++        .collect();
++    if !ops.is_empty() {
++        return Some(ops.join(" "));
++    }
++    report.iter().find(|line| line.contains(" render: ")).cloned()
+ }
+ 
+ /// kebab hj-0010: the words nmb_device_copy_counts writes (NMB_COPY_COUNTS in the header).
