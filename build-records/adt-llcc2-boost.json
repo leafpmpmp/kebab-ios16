@@ -1,0 +1,17 @@
+{
+  "input_sha256": "6f800d78f02a79875c3873441b1eca13cbebc8fecea6ff77b34f918597cfc5c1",
+  "output": "work/payload/kernel.macho-gpu-overlay18-metal2-level6-ddr1-llcc2-boost.adt",
+  "bytes": 4058332,
+  "sha256": "0de1c6c478556b1d8b4eb45c327eff4ed8d5a9f2467cb32a22602ed2b3dfa8dd",
+  "added": {
+    "hios-touch-boost": {
+      "bytes": 4,
+      "sha256": "67abdd721024f0ff4e0b3f4c2fc13bc5bad42d0b7851d456d88d203d15aaa450"
+    },
+    "hios-sched-a77": {
+      "bytes": 4,
+      "sha256": "67abdd721024f0ff4e0b3f4c2fc13bc5bad42d0b7851d456d88d203d15aaa450"
+    }
+  },
+  "replaced": {}
+}
