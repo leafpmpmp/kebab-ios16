@@ -1,0 +1,252 @@
+diff -ruN a/bsd/dev/kebab_usb.c b/bsd/dev/kebab_usb.c
+--- a/bsd/dev/kebab_usb.c	2026-12-14 20:26:24.025753691 +0800
++++ b/bsd/dev/kebab_usb.c	2026-12-14 20:26:24.026495112 +0800
+@@ -468,6 +468,8 @@
+ extern void kebab_gpu_perf(void);                /* kebab 0094 */
+ #define UD_LLCC_REPORT 132u        /* kebab 0097 */
+ extern void kebab_llcc_report(void);             /* kebab 0097 */
++#define UD_FB_COLOUR 133u          /* kebab 0100 */
++extern void kebab_framebuffer_colour(void);      /* kebab 0100 */
+ extern void kebab_framebuffer_check(int repaint);   /* kebab 0023 */
+ extern void kebab_framebuffer_records(void);   /* kebab 0025 */
+ extern void kebab_battery_empty_test(void);   /* kebab 0027 */
+@@ -2025,6 +2027,9 @@
+ 		if (ud_command_seen(buf, received, "FBCHECK\n", sizeof("FBCHECK\n") - 1)) {
+ 			return UD_FB_CHECK;           /* kebab 0023 */
+ 		}
++		if (ud_command_seen(buf, received, "FBCOLOR?\n", sizeof("FBCOLOR?\n") - 1)) {
++			return UD_FB_COLOUR;          /* kebab 0100 */
++		}
+ 		if (ud_command_seen(buf, received, "FBREPAINT\n", sizeof("FBREPAINT\n") - 1)) {
+ 			return UD_FB_REPAINT;         /* kebab 0023 */
+ 		}
+@@ -2635,6 +2640,9 @@
+ 	} else if (command == UD_FB_CHECK || command == UD_FB_REPAINT) {      /* kebab 0023 */
+ 		kebab_framebuffer_check(command == UD_FB_REPAINT);
+ 		kebab_usb_log_flush();
++	} else if (command == UD_FB_COLOUR) {      /* kebab 0100: read-only */
++		kebab_framebuffer_colour();
++		kebab_usb_log_flush();
+ 	} else if (command == UD_FB_RECORDS) {      /* kebab 0025 */
+ 		kebab_framebuffer_records();
+ 	} else if (command == UD_BATTERY_EMPTY_TEST) {      /* kebab 0027 */
+diff -ruN a/iokit/Kernel/arm/KebabFramebufferColour.h b/iokit/Kernel/arm/KebabFramebufferColour.h
+--- a/iokit/Kernel/arm/KebabFramebufferColour.h	1970-01-01 08:00:00.000000000 +0800
++++ b/iokit/Kernel/arm/KebabFramebufferColour.h	2026-12-14 20:26:24.026474971 +0800
+@@ -0,0 +1,115 @@
++/*
++ * kebab 0100: FBCOLOR?'s measure of the panel's pixels, the colours the panel is sent.
++ *
++ * Each 32-bit panel word holds blue in bits 0-7, green in 8-15 and red in 16-23: present() copies a BGRA
++ * surface's bytes as they are, and kpf_gop_pixel() makes the same layout from w40a. Every KFC_STEP-th pixel
++ * of every KFC_STEP-th row is taken.
++ *
++ * A pixel is grey-ish when its largest and smallest channels are at most KFC_SPREAD apart. Those are sorted
++ * by brightness, (r + g + b) / 3 in eighths of the range, with how many are exactly grey (r == g == b) and the
++ * sums of r - g and of b - g: a neutral grey gives sums near zero, a magenta one gives both above zero.
++ *
++ * The panel is also split into KFC_COLS x KFC_ROWS cells, each with the sum of each channel and its count.
++ *
++ * Plain C on 64-bit integers: no locks, no allocation, no floating point. The kernel and the host test
++ * (tools/host-tests/fb-colour) compile this same file.
++ */
++#ifndef _KEBAB_FRAMEBUFFER_COLOUR_H
++#define _KEBAB_FRAMEBUFFER_COLOUR_H
++
++#define KFC_BINS   8u
++#define KFC_COLS   6u
++#define KFC_ROWS   12u
++#define KFC_SPREAD 48u
++#define KFC_STEP   2u
++
++struct kfc_stats {
++	uint64_t pixels;                       /* taken */
++	uint64_t white;                        /* exactly 255, 255, 255 */
++	uint64_t black;                        /* exactly 0, 0, 0 */
++	uint64_t grey[KFC_BINS];               /* grey-ish, by brightness */
++	uint64_t exact[KFC_BINS];              /* of them, r == g == b */
++	int64_t rg[KFC_BINS];                  /* of them, the sum of r - g */
++	int64_t bg[KFC_BINS];                  /* and the sum of b - g */
++	uint64_t cell[KFC_ROWS][KFC_COLS][4];  /* the sums of r, g and b, and the count */
++};
++
++/* Panel row y, `width` words at `row`, of a panel `height` rows high. A row off the step adds nothing. */
++static inline void
++kfc_row(struct kfc_stats *st, const volatile uint32_t *row, uint32_t y, uint32_t width, uint32_t height)
++{
++	if (y % KFC_STEP != 0 || width == 0 || y >= height) {
++		return;
++	}
++	uint32_t cy = (uint32_t)((uint64_t)y * KFC_ROWS / height);
++	for (uint32_t x = 0; x < width; x += KFC_STEP) {
++		uint32_t w = row[x];
++		uint32_t b = w & 0xffu, g = (w >> 8) & 0xffu, r = (w >> 16) & 0xffu;
++		uint32_t hi = r > g ? r : g, lo = r < g ? r : g;
++		uint64_t *c = st->cell[cy][(uint32_t)((uint64_t)x * KFC_COLS / width)];
++
++		hi = b > hi ? b : hi;
++		lo = b < lo ? b : lo;
++		st->pixels++;
++		st->white += (r & g & b) == 0xffu;
++		st->black += (r | g | b) == 0;
++		c[0] += r;
++		c[1] += g;
++		c[2] += b;
++		c[3]++;
++		if (hi - lo <= KFC_SPREAD) {
++			uint32_t bin = (r + g + b) / 3u >> 5;
++
++			st->grey[bin]++;
++			st->exact[bin] += hi == lo;
++			st->rg[bin] += (int64_t)r - (int64_t)g;
++			st->bg[bin] += (int64_t)b - (int64_t)g;
++		}
++	}
++}
++
++/* sum / n in hundredths, rounded half away from zero; 0 where n is 0 */
++static inline int64_t
++kfc_mean100(int64_t sum, uint64_t n)
++{
++	if (n == 0) {
++		return 0;
++	}
++	int64_t s = sum * 100, d = (int64_t)n;
++	return s >= 0 ? (s + d / 2) / d : -((-s + d / 2) / d);
++}
++
++/* a cell's mean of one channel (0 red, 1 green, 2 blue), rounded; 0 where it took no pixel */
++static inline uint32_t
++kfc_cell_mean(const uint64_t *c, uint32_t channel)
++{
++	return c[3] == 0 ? 0 : (uint32_t)((c[channel] + c[3] / 2) / c[3]);
++}
++
++/* "grey 96-127: <n> pixels, <n> exactly grey, r-g +0.00, b-g +0.00" for bin `bin` */
++static inline void
++kfc_bin_text(char *out, unsigned long size, const struct kfc_stats *st, uint32_t bin)
++{
++	int64_t rg = kfc_mean100(st->rg[bin], st->grey[bin]), bg = kfc_mean100(st->bg[bin], st->grey[bin]);
++	unsigned long long arg = (unsigned long long)(rg < 0 ? -rg : rg), abg = (unsigned long long)(bg < 0 ? -bg : bg);
++
++	snprintf(out, size, "grey %u-%u: %llu pixels, %llu exactly grey, r-g %c%llu.%02llu, b-g %c%llu.%02llu",
++	    bin * 32u, bin * 32u + 31u, (unsigned long long)st->grey[bin], (unsigned long long)st->exact[bin],
++	    rg < 0 ? '-' : '+', arg / 100, arg % 100, bg < 0 ? '-' : '+', abg / 100, abg % 100);
++}
++
++/* "row 03: rrggbb rrggbb ..." for cell row `r`, each cell's mean colour */
++static inline void
++kfc_row_text(char *out, unsigned long size, const struct kfc_stats *st, uint32_t r)
++{
++	unsigned long used = (unsigned long)snprintf(out, size, "row %02u:", r);
++
++	for (uint32_t c = 0; c < KFC_COLS && used < size; c++) {
++		const uint64_t *cell = st->cell[r][c];
++
++		used += (unsigned long)snprintf(out + used, size - used, " %02x%02x%02x", kfc_cell_mean(cell, 0),
++		    kfc_cell_mean(cell, 1), kfc_cell_mean(cell, 2));
++	}
++}
++
++#endif /* _KEBAB_FRAMEBUFFER_COLOUR_H */
+diff -ruN a/iokit/Kernel/arm/KebabFramebuffer.cpp b/iokit/Kernel/arm/KebabFramebuffer.cpp
+--- a/iokit/Kernel/arm/KebabFramebuffer.cpp	2026-12-14 20:26:24.025696600 +0800
++++ b/iokit/Kernel/arm/KebabFramebuffer.cpp	2026-12-14 20:26:24.026427944 +0800
+@@ -65,6 +65,7 @@
+  */
+ #include "KebabSurface.h"
+ #include "KebabPixelFormat.h"
++#include "KebabFramebufferColour.h"   /* kebab 0100 */
+ #include <kern/kebab_capture.h>
+ 
+ static void kebab_publish_canvas(IOService *provider, uint32_t width, uint32_t height);
+@@ -2136,6 +2137,89 @@
+ 	OSSafeReleaseNULL(iterator);
+ }
+ 
++/*
++ * kebab 0100: FBCOLOR?. The colours the panel is sent: the last copied swap's layers and their formats, then
++ * every second pixel of every second panel row (aligned 32-bit loads, as FBCHECK reads): grey-ish pixels by
++ * brightness, how many are exactly grey, their mean r-g and b-g, and a grid of mean colours
++ * (KebabFramebufferColour.h). Reads only. Run it on a still screen: a copy meanwhile mixes two frames.
++ */
++extern "C" void kebab_framebuffer_colour(void);
++extern "C" void
++kebab_framebuffer_colour(void)
++{
++	OSDictionary *matching = IOService::serviceMatching("AppleCLCD");
++	OSIterator *iterator = matching ? IOService::getMatchingServices(matching) : NULL;
++	OSSafeReleaseNULL(matching);
++	IOService *service = iterator ? OSDynamicCast(IOService, iterator->getNextObject()) : NULL;
++	AppleCLCD *fb = OSDynamicCast(AppleCLCD, service);
++	if (fb == NULL || fb->fLock == NULL || fb->fPixels == 0 || fb->fWidth == 0 || fb->fWidth > 16384 ||
++	    fb->fHeight == 0 || fb->fHeight > 16384 || fb->fRowBytes < fb->fWidth * 4) {
++		IOLog("KEBAB FB COLOR: no framebuffer\n");
++		OSSafeReleaseNULL(iterator);
++		return;
++	}
++	uint8_t rec[KEBAB_FB_SWAP_REC_SIZE];
++	uint32_t id;
++	bool have, off;
++	uint64_t presented_at, ns = 0;
++
++	IOLockLock(fb->fLock);
++	have = fb->fHaveLast;
++	memcpy(rec, fb->fLastRec, sizeof(rec));
++	id = fb->fLastID;
++	off = fb->fPowerOff;
++	presented_at = fb->fLastPresentTime;
++	IOLockUnlock(fb->fLock);
++	absolutetime_to_nanoseconds(mach_absolute_time() - presented_at, &ns);
++	IOLog("KEBAB FB COLOR: panel %ux%u, last copied swap %u (%llu ms ago), panel off %u\n", fb->fWidth, fb->fHeight,
++	    have ? id : 0, have ? ns / 1000000 : 0, off);
++	uint32_t mask = have ? get32(rec, 0x104) : 0;
++	for (uint32_t layer = 0; layer < KEBAB_FB_LAYERS; layer++) {
++		uint32_t sid = get32(rec, 0x54 + 4 * layer);
++		if (!(mask & (1u << layer)) || sid == 0) {
++			continue;
++		}
++		KebabSurface *s = kebab_surface_copy(sid);
++		if (s == NULL) {
++			IOLog("KEBAB FB COLOR: layer %u surface %u: gone\n", layer, sid);
++			continue;
++		}
++		IOLog("KEBAB FB COLOR: layer %u surface %u: format 0x%x, %u bytes an element, %ux%u%s\n", layer, sid,
++		    s->pixelFormat, s->bytesPerElement, s->width, s->height, s == fb->fSurface ? ", the panel itself" : "");
++		s->release();
++	}
++	struct kfc_stats *st = (struct kfc_stats *)IOMallocZero(sizeof(struct kfc_stats));
++	if (st == NULL) {
++		IOLog("KEBAB FB COLOR: no memory\n");
++		OSSafeReleaseNULL(iterator);
++		return;
++	}
++	uint64_t t0 = mach_absolute_time(), read_ns = 0;
++	for (uint32_t y = 0; y < fb->fHeight; y++) {
++		if (panic_active()) {
++			IOFree(st, sizeof(struct kfc_stats));
++			OSSafeReleaseNULL(iterator);
++			return;
++		}
++		kfc_row(st, (const volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes), y, fb->fWidth,
++		    fb->fHeight);
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &read_ns);
++	IOLog("KEBAB FB COLOR: %llu pixels taken (every %u of every %u rows) in %llu ms, %llu pure white, %llu pure black\n",
++	    st->pixels, KFC_STEP, KFC_STEP, read_ns / 1000000, st->white, st->black);
++	char text[128];
++	for (uint32_t bin = 0; bin < KFC_BINS; bin++) {
++		kfc_bin_text(text, sizeof(text), st, bin);
++		IOLog("KEBAB FB COLOR: %s\n", text);
++	}
++	for (uint32_t r = 0; r < KFC_ROWS; r++) {
++		kfc_row_text(text, sizeof(text), st, r);
++		IOLog("KEBAB FB COLOR: %s\n", text);
++	}
++	IOFree(st, sizeof(struct kfc_stats));
++	OSSafeReleaseNULL(iterator);
++}
++
+ /* kebab 0025: FBREC. The last 8 queued swap records, non-zero 32-bit words as offset:value. */
+ extern "C" void kebab_framebuffer_records(void);
+ extern "C" void
