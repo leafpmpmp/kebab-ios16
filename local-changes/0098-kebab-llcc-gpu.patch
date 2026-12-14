@@ -1,0 +1,593 @@
+diff -ruN a/bsd/dev/KebabA650CpOwner.inc b/bsd/dev/KebabA650CpOwner.inc
+--- a/bsd/dev/KebabA650CpOwner.inc	2026-12-14 15:34:04.924290019 +0800
++++ b/bsd/dev/KebabA650CpOwner.inc	2026-12-14 15:34:04.924791572 +0800
+@@ -9,6 +9,7 @@
+ #include "KebabA650CpBinding.h"
+ #include "kebab_gpu_fast.h"                 /* kebab 0056 */
+ #endif
++extern uint32_t kebab_llcc_gpu_level;   /* kebab 0098: kebab_llcc_boot()'s, before the chain */
+ static KebabA650CpOwnerToken *kebab_gpu_cp_identity;
+ static uint64_t kebab_gpu_cp_generation;
+ static uint32_t kebab_gpu_cp_called;
+@@ -48,7 +49,9 @@
+  kebab_gpu_cp_identity=t;kebab_gpu_cp_record=out;kebab_gpu_cp_called=1;++kebab_gmu_root_children;pinned=1;
+  begin=io->core.now_us(io->core.cookie);
+  e=io->snapshot_vm(io->core.cookie,0);
+- if(!e){KebabA650CpContext context={&io->core,&kebab_gpu_cp_book,out,0,0,0};e=KebabA650CpFirstExecution(&context,1,oob->vm->epoch);}
++ if(!e){KebabA650CpContext context={&io->core,&kebab_gpu_cp_book,out,0,0,0,
++  __atomic_load_n(&kebab_llcc_gpu_level,__ATOMIC_ACQUIRE)?1u:0u};   /* kebab 0098 */
++e=KebabA650CpFirstExecution(&context,1,oob->vm->epoch);}
+  {int observed=io->snapshot_vm(io->core.cookie,1);if(!e&&observed)e=observed;if(!e)out->namespace_unchanged=1;}
+  if(!e)e=kebab_rpmh_gpu_cp_check_locked(t);
+  end=io->core.now_us(io->core.cookie);out->elapsed_us=end>=begin?end-begin:UINT64_MAX;
+diff -ruN a/iokit/Kernel/arm/KebabA650GpuVmCore.h b/iokit/Kernel/arm/KebabA650GpuVmCore.h
+--- a/iokit/Kernel/arm/KebabA650GpuVmCore.h	2026-12-14 15:34:04.911715006 +0800
++++ b/iokit/Kernel/arm/KebabA650GpuVmCore.h	2026-12-14 15:34:04.912253038 +0800
+@@ -152,15 +152,20 @@
+  * write-back read/write-allocate too, for coherent imports) unless /chosen/hios-gpu-coherent is 0
+  * (KebabNativeA650GpuVm.h) */
+ static uint32_t kvg_mair0=0x44;
++/* kebab 0098: with the system cache on (kebab_llcc_gpu_level), MAIR0's index 0 is 0xe4 (outer write-back, no
++ * write-allocate; inner non-cacheable) and TCR 0x00800c20 (walks non-shareable, outer write-back), as Android's
++ * LLC_NWA on this MMU-500; otherwise 0x44 and 0x00802020 as before. Both or neither. */
++static uint32_t kvg_tcr=0x00802020;
+ static int KVGProgram(KVGEngine*a)
+ {
+- if(kvg_mair0!=0x44 && kvg_mair0!=0xff44)return KG_INVALID;   /* kebab 0092 */
++ if(kvg_mair0!=0x44 && kvg_mair0!=0xff44 && kvg_mair0!=0xe4 && kvg_mair0!=0xffe4)return KG_INVALID;   /* kebab 0092, 0098 */
++ if((kvg_tcr!=0x00802020 && kvg_tcr!=0x00800c20) || ((kvg_tcr==0x00800c20)!=((kvg_mair0&0xffu)==0xe4)))return KG_INVALID;
+  /* Publish first; every failure from here keeps BOs, namespace and parent
+   * pins. No guessed drain, reset, restore or speculative unpublish exists. */
+  a->publish_attempted=1;KVG_TRY(a->ops.backing_publish(a->ops.cookie));a->published=1;
+  KVG_TRY(KVGPut(a,0xc08,0x20000,0x030300ffu));KVG_TRY(KVGPut(a,0x808,0x84010000,0xffff7fffu));
+  KVG_TRY(KVGPut(a,0x9000,0,0x0fdf11f7u));KVG_TRY(KVGPut(a,0x1804,1,3));KVG_TRY(KVGPut(a,0x1004,0x1f300,0x3ffff));KVG_TRY(KVGPut(a,0x9004,0x32b,0x32b));
+- KVG_TRY(KVGTlb(a));KVG_TRY(KVGPut(a,0x9010,0x38011,0x38017));KVG_TRY(KVGPut(a,0x9030,0x00802020,0x00c0ffbf));
++ KVG_TRY(KVGTlb(a));KVG_TRY(KVGPut(a,0x9010,0x38011,0x38017));KVG_TRY(KVGPut(a,0x9030,kvg_tcr,0x00c0ffbf));   /* kebab 0098 */
+  uint64_t ttbr=a->backing.root_physical|(2ULL<<48),v;
+  KVG_TRY(KVGW(a,0x9020,ttbr,1));KVG_TRY(KVGW(a,0x9028,2ULL<<48,1));a->ops.barrier(a->ops.cookie);
+  KVG_TRY(KVGR64(a,0x9020,&v));if((v^ttbr)&(KG_PTE_PA|0xffff000000000000ULL))return KG_IO;
+diff -ruN a/iokit/Kernel/arm/KebabGpuBoot.h b/iokit/Kernel/arm/KebabGpuBoot.h
+--- a/iokit/Kernel/arm/KebabGpuBoot.h	2026-12-14 15:34:04.909315668 +0800
++++ b/iokit/Kernel/arm/KebabGpuBoot.h	2026-12-14 15:34:04.909816836 +0800
+@@ -361,6 +361,8 @@
+     uint32_t ddr;                       /* kebab 0096: /chosen/hios-ddr-boot as read */
+     int32_t ddr_result;                 /* kebab_rpmh_ddr_command()'s, where a vote was sent */
+     uint64_t ddr_us;
++    uint32_t llcc;                      /* kebab 0098: /chosen/hios-llcc as read */
++    int32_t llcc_result;                /* kebab_llcc_boot()'s, where it ran */
+ } kgb_serve;
+ 
+ static uint32_t KGBChosen(const char *property);
+@@ -369,6 +371,8 @@
+ static int KGBServeResult(void) { return kebab_a650_gpu_serve_prepare(&kebab_a650_gpu_cycle_gmu); }
+ extern "C" void kebab_gpu_coherent_probe(void);    /* kebab 0092 */
+ extern "C" int kebab_rpmh_ddr_command(uint32_t which);  /* kebab 0035: 0 MC0MAX, 1 MC0BASE */
++extern "C" int kebab_llcc_boot(uint32_t level);         /* kebab 0098 */
++extern "C" uint32_t kebab_llcc_gpu_level;               /* kebab 0098: set by kebab_llcc_boot() */
+ static void
+ KGBServeHold(void)
+ {
+@@ -421,6 +425,21 @@
+         kgb_serve.ddr, kgb_serve.ddr_result, (unsigned long long)kgb_serve.ddr_us);
+ }
+ 
++/*
++ * kebab 0098: the system cache for the GPU. /chosen/hios-llcc 1 or 2: kebab_llcc_boot() programs and activates
++ * the slices (it prints its lines) and, if that passed, sets kebab_llcc_gpu_level, which GPUVM (the page-table
++ * attributes) and GPUCP (the slice IDs) read. On this thread before the chain, so before both. 0 or absent:
++ * nothing written. Its result never stops the chain.
++ */
++static void
++KGBLlccBoot(void)
++{
++    kgb_serve.llcc = KGBChosen("hios-llcc");
++    if (kgb_serve.llcc) {
++        kgb_serve.llcc_result = kebab_llcc_boot(kgb_serve.llcc);
++    }
++}
++
+ static void
+ KGBServe(int chain)
+ {
+@@ -460,9 +479,10 @@
+ KGBServeLine(void)
+ {
+     printf("KEBAB GPUSERVE: boot; metal=%u agx=%u phase=%u passed=%u failed_step=%u result=%d wifi=%u ms=%llu "
+-        "ddr=%u/%d\n", kgb_serve.metal, kgb_serve.agx, kgb_serve.phase, kgb_serve.passed, kgb_serve.failed_step,
+-        kgb_serve.result, kgb_serve.wifi, (unsigned long long)(kgb_serve.elapsed_us / 1000), kgb_serve.ddr,
+-        kgb_serve.ddr_result);              /* kebab 0096: ddr=hios-ddr-boot/the vote's result */
++        "ddr=%u/%d llcc=%u/%u\n", kgb_serve.metal, kgb_serve.agx, kgb_serve.phase, kgb_serve.passed,
++        kgb_serve.failed_step, kgb_serve.result, kgb_serve.wifi, (unsigned long long)(kgb_serve.elapsed_us / 1000),
++        kgb_serve.ddr, kgb_serve.ddr_result,  /* kebab 0096: ddr=hios-ddr-boot/the vote's result */
++        kgb_serve.llcc, __atomic_load_n(&kebab_llcc_gpu_level, __ATOMIC_ACQUIRE));  /* kebab 0098 */
+ }
+ 
+ static void
+@@ -482,6 +502,7 @@
+ KGBThread(void *, wait_result_t)
+ {
+     kebab_gpu_boot_record *r = &kgb_record;
++    KGBLlccBoot();                      /* kebab 0098: before GPUVM and GPUCP */
+     const int chain = KGBRun(r, kgb_steps, KEBAB_GPU_BOOT_STEPS);
+     r->elapsed_us = KGBNowUs() - r->thread_start_us;
+     KGBServe(chain);                    /* kebab 0069 */
+diff -ruN a/iokit/Kernel/arm/KebabNativeA650Cp.h b/iokit/Kernel/arm/KebabNativeA650Cp.h
+--- a/iokit/Kernel/arm/KebabNativeA650Cp.h	2026-12-14 15:34:04.926665573 +0800
++++ b/iokit/Kernel/arm/KebabNativeA650Cp.h	2026-12-14 15:34:04.927182532 +0800
+@@ -18,7 +18,9 @@
+  KebabA650CpOwnerToken owner;IOMemoryDescriptor *memory;IOMemoryMap *mapping;uintptr_t base;
+  KebabA650CpObservation *observation;uint8_t *firmware;
+  uint32_t firmware_verified,cpu_ready,write_index,copy_index,publish_index;
++ uint32_t scache;   /* kebab 0098: GBIF_SCACHE_CNTL1 joins the sequence */
+ };
++extern "C" uint32_t kebab_llcc_gpu_level;   /* kebab 0098 */
+ static KCPAccess kcp_native;
+ static uint32_t kcp_native_once;
+ static int kcp_native_result=EAGAIN;
+@@ -57,7 +59,8 @@
+    KCP_CP_SQE_CNTL,KCP_CP_RB_RPTR,KCP_CP_RB_WPTR,KCP_CP_HW_FAULT,KCP_CP_INTERRUPT_STATUS,KCP_CP_PROTECT_STATUS,
+    KCP_CP_SQE_INSTR_BASE,KCP_CP_SQE_INSTR_BASE+1,KCP_CP_APRIV_CNTL,KCP_CP_RB_CNTL,KCP_CP_RB_BASE,KCP_CP_RB_BASE+1,
+    KCP_CP_RB_RPTR_ADDR,KCP_CP_RB_RPTR_ADDR+1,KCP_GBIF_HALT,KCP_RBBM_GBIF_HALT,KCP_RBBM_SECVID_TSB_CNTL,
+-   KCP_RBBM_SECVID_TSB_TRUSTED_SIZE,KCP_RBBM_SECVID_TSB_TRUSTED_BASE,KCP_RBBM_SECVID_TSB_TRUSTED_BASE+1};
++   KCP_RBBM_SECVID_TSB_TRUSTED_SIZE,KCP_RBBM_SECVID_TSB_TRUSTED_BASE,KCP_RBBM_SECVID_TSB_TRUSTED_BASE+1,
++   KCP_GBIF_SCACHE_CNTL1};   /* kebab 0098 */
+   for(unsigned i=0;i<sizeof words/sizeof words[0];i++)if(off==words[i]*4)base=n->base;
+  }
+  if(!base)return 22;*out=KGWRead32(base==kho_native.base?KGW_GMU:KGW_GPU,base,off);return 0;
+@@ -83,6 +86,7 @@
+  if(!i){*space=1;*off=0x200;*value=n->observation->receipt.SPT_control_before|1u;return 0;}--i;
+  if(!i){*off=KCP_RBBM_CLOCK_CNTL*4;*value=0x8aa8aa82;return 0;}--i;
+  if(i<74){*off=KCPHwPostClock[i].word*4;*value=KCPHwPostClock[i].value;return 0;}i-=74;
++ if(n->scache){if(!i){*off=KCP_GBIF_SCACHE_CNTL1*4;*value=KCPScache(n->observation->receipt.scache_before);return 0;}--i;}   /* kebab 0098 */
+  static const KCPReg tail[]={
+   {KCP_CP_SQE_INSTR_BASE,KCP_SQE_IOVA},{KCP_CP_SQE_INSTR_BASE+1,0},
+   {KCP_CP_RB_BASE,KCP_RING_IOVA},{KCP_CP_RB_BASE+1,0},{KCP_CP_RB_CNTL,0x209},
+@@ -96,7 +100,7 @@
+  if(n!=&kcp_native || !KCPNativeBound() || !n->base || !n->cpu_ready || !n->observation)return 95;
+  int e=KCPNativeGate(n);if(e)return e;unsigned s=0;uint32_t o=0,v=0;
+  e=KCPNativeExpectedWrite(n,&s,&o,&v);if(e || s!=space || o!=off || v!=value)return 95;
+- if(n->write_index==147 && (n->copy_index!=3 || n->publish_index!=2 || !n->observation->receipt.CP_ME_INIT_completed))return 95;
++ if(n->write_index==147+n->scache && (n->copy_index!=3 || n->publish_index!=2 || !n->observation->receipt.CP_ME_INIT_completed))return 95;
+  uintptr_t address=(space?kho_native.base:n->base)+off;++n->write_index;
+ #if defined(__aarch64__)
+  __asm__ volatile("str %w0, [%1]":"+r"(value):"r"(address):"memory");
+@@ -190,6 +194,7 @@
+  auto*n=&kcp_native;n->observation=(KebabA650CpObservation*)IOMalloc(sizeof *n->observation);
+  if(!n->observation){e=ENOMEM;goto done;}memset(n->observation,0,sizeof *n->observation);KebabA650CpInit(&n->observation->receipt);
+  if(!KCPNativeBound()){e=95;goto done;}
++ n->scache=__atomic_load_n(&kebab_llcc_gpu_level,__ATOMIC_ACQUIRE)?1u:0u;   /* kebab 0098 */
+  e=kebab_a650_gpu_cp_context_ready_locked(&kho_native.owner);if(e)goto done;
+  e=KCPNativeFirmware(n);if(e)goto done;
+  n->memory=IOMemoryDescriptor::withPhysicalAddress(0x03d00000,0x40000,kIODirectionInOut);if(!n->memory){e=ENOMEM;goto done;}
+@@ -202,6 +207,8 @@
+  if(!n->owner.pinned){n->base=0;if(n->mapping){n->mapping->release();n->mapping=NULL;}if(n->memory){n->memory->release();n->memory=NULL;}
+   if(n->firmware){IOFree(n->firmware,31964);n->firmware=NULL;}}
+  if(n->observation){auto*r=&n->observation->receipt;r->result=(uint32_t)e;if(e&&!r->phase)r->phase=KCP_FAILED;}
++ if(n->scache&&n->observation)printf("KEBAB GPUCP: system cache; GBIF_SCACHE_CNTL1 0x%08x before, slice IDs 0x%08x; result=%d\n",
++  n->observation->receipt.scache_before,KCPScache(n->observation->receipt.scache_before),e);   /* kebab 0098 */
+  kcp_native_result=e;__atomic_store_n(&kcp_native_once,2,__ATOMIC_RELEASE);return e;
+ }
+ extern "C" int kebab_a650_gpu_cp_snapshot(KebabA650CpObservation*out)
+diff -ruN a/iokit/Kernel/arm/KebabNativeA650GpuVm.h b/iokit/Kernel/arm/KebabNativeA650GpuVm.h
+--- a/iokit/Kernel/arm/KebabNativeA650GpuVm.h	2026-12-14 15:34:04.914115819 +0800
++++ b/iokit/Kernel/arm/KebabNativeA650GpuVm.h	2026-12-14 15:34:04.914621027 +0800
+@@ -147,6 +147,7 @@
+ /* kebab 0092: /chosen's hios-gpu-coherent: 0 keeps bank 1's MAIR0 at 0x44, as before 0092 (no import is coherent);
+  * absent, short or anything else, 0xff44 */
+ #include <pexpert/device_tree.h>
++extern "C" uint32_t kebab_llcc_gpu_level;   /* kebab 0098: kebab_llcc_boot()'s, before the chain */
+ static uint32_t KVGCoherentAsked(void)
+ {
+  DTEntry entry;const void*data=nullptr;unsigned int size=0;uint32_t value=1;
+@@ -162,7 +163,8 @@
+  KFPolicy p=KebabGpuFirstNativePolicy;p.ready=KebabA650GpuVmNativeQualified;p.cb=1;p.kernel_smr=2;p.user_smr=3;memcpy(p.source_contract_sha256,KebabA650GpuVmSourceContract,32);
+  KVGops o={&kvg_native,KFNativeWorker,KVGNativeHold,KVGNativeCheck,KVGNativeEnd,KVGNativeBackingAcquire,KVGNativeBackingCheck,KVGNativeBackingPublish,KVGNativeBackingEnd,
+  KVGNativeMap,KVGNativeUnmap,KVGNativeRead32,KVGNativeRead64,KVGNativeWrite32,KVGNativeWrite64,KVGNativeBarrier,KVGNativeDelay,KVGNativeNow,KVGNativeReserve};
+- kvg_mair0=KVGCoherentAsked()?0xff44u:0x44u;   /* kebab 0092 */
++ {const uint32_t llcc=__atomic_load_n(&kebab_llcc_gpu_level,__ATOMIC_ACQUIRE);   /* kebab 0092, 0098 */
++  kvg_mair0=(KVGCoherentAsked()?0xff00u:0u)|(llcc?0xe4u:0x44u);kvg_tcr=llcc?0x00800c20u:0x00802020u;}
+  return KVGAttach(&kvg_engine,&kf_namespace,&kf_attachment,&p,&o);
+ }
+ extern "C" int kebab_a650_gpu_vm_snapshot(KVGRecord*r,KGDiscovery*before,KGDiscovery*after)
+diff -ruN a/iokit/Kernel/arm/KebabNativeA650Serve.h b/iokit/Kernel/arm/KebabNativeA650Serve.h
+--- a/iokit/Kernel/arm/KebabNativeA650Serve.h	2026-12-14 15:34:04.916676923 +0800
++++ b/iokit/Kernel/arm/KebabNativeA650Serve.h	2026-12-14 15:34:04.917624691 +0800
+@@ -705,7 +705,7 @@
+     KUCCoherentRecord p = {};
+     const uint64_t begin = mach_absolute_time();
+     p.mair0 = kvg_engine.after.cb[1].mair0;
+-    p.asked = kvg_mair0 == 0xff44u ? 1 : 0;
++    p.asked = (kvg_mair0 & 0xff00u) == 0xff00u ? 1 : 0;   /* kebab 0098: index 0 may be 0xe4 */
+     KGDConnection conn;
+     bool opened = false;
+     uint64_t ib = 0, data = 0, co_submit = 0, co_wait = 0;
+@@ -717,7 +717,7 @@
+     while (0)
+     /* 1-3: asked, GPUVM's MAIR0, serving */
+     KSV_CO(p.asked, ENOTSUP, 0);
+-    KSV_CO(p.mair0 == 0xff44u, ENOTSUP, p.mair0);
++    KSV_CO(p.mair0 == kvg_mair0 && (p.mair0 & 0xff00u) == 0xff00u, ENOTSUP, p.mair0);   /* kebab 0098 */
+     KSV_CO(__atomic_load_n(&kuc_serving, __ATOMIC_ACQUIRE), ENODEV, 0);
+     /* 4: the memory, zero, none of it in the caches */
+     if (!failed) {
+diff -ruN a/osfmk/conf/files b/osfmk/conf/files
+--- a/osfmk/conf/files	2026-12-14 15:34:04.906658608 +0800
++++ b/osfmk/conf/files	2026-12-14 15:34:04.907158241 +0800
+@@ -366,4 +366,5 @@
+ osfmk/kern/kebab_cpufreq.c			standard
+ osfmk/kern/kebab_ddr.c			standard
+ osfmk/kern/kebab_llcc.c			standard
++osfmk/kern/kebab_llcc_boot.c			standard
+ osfmk/kern/kebab_low_dma.c			standard
+diff -ruN a/osfmk/kern/KebabA650CpCore.h b/osfmk/kern/KebabA650CpCore.h
+--- a/osfmk/kern/KebabA650CpCore.h	2026-12-14 15:34:04.921963603 +0800
++++ b/osfmk/kern/KebabA650CpCore.h	2026-12-14 15:34:04.922499115 +0800
+@@ -20,7 +20,7 @@
+  uint32_t SQE_start_requested,CP_ME_INIT_completed,IB_marker_observed,GPU_DMA_observed,init_fence,final_fence,init_rptr,final_rptr;
+  uint32_t initial_marker,final_marker,initial_sqe,irq_mask_before,irq_mask_after,SPT_control_before,SPT_control_after,clock_control_after;
+  uint32_t raw_before[22],raw_after[22];
+- uint32_t ring_init[16],ib[4],ring_second[11],padding;
++ uint32_t ring_init[16],ib[4],ring_second[11],scache_before;   /* kebab 0098: was padding */
+  uint64_t epoch,elapsed_us;
+ } KebabA650CpRecord;
+ #ifdef __cplusplus
+@@ -43,7 +43,10 @@
+ typedef struct {
+  const KebabA650CpIo *io;KebabA650CpBook *book;KebabA650CpRecord *r;
+  uint64_t begin,wait_begin;uint32_t waiting;
++ uint32_t scache;   /* kebab 0098: 1 writes the GPU's system-cache slice IDs after the hardware table */
+ } KebabA650CpContext;
++static inline uint32_t KCPScache(uint32_t before)   /* kebab 0098 */
++{return (before&~KCP_SCACHE_MASK)|KCP_GPU_SCIDS;}
+ static inline void KebabA650CpInit(KebabA650CpRecord*r)
+ {memset(r,0,sizeof *r);r->magic=0x3150434bu;r->schema=2;r->bytes=sizeof *r;}
+ static inline uint32_t KCPOdd(uint32_t x)
+@@ -175,6 +178,12 @@
+  if((r->SPT_control_after^r->SPT_control_before)&~1u){r->failed_region=1;r->failed_offset=0x200;e=5;goto failed;}
+  KCP_TRY(KCPRead(c,1,0x14340,&v));if(v&0xc0u){e=11;goto failed;}
+  KCP_TRY(KCPProgram(c,KCPHwPostClock,sizeof KCPHwPostClock/sizeof KCPHwPostClock[0]));
++ if(c->scache){   /* kebab 0098: as Android after a6xx_start, before the ring: the slice IDs, read back */
++  KCP_TRY(KCPGpuRead(c,KCP_GBIF_SCACHE_CNTL1,&r->scache_before));
++  KCP_TRY(KCPGpuWrite(c,KCP_GBIF_SCACHE_CNTL1,KCPScache(r->scache_before)));
++  KCP_TRY(KCPGpuRead(c,KCP_GBIF_SCACHE_CNTL1,&v));
++  if((v&KCP_SCACHE_MASK)!=KCP_GPU_SCIDS){r->failed_offset=KCP_GBIF_SCACHE_CNTL1*4;e=5;goto failed;}
++ }
+  KCP_TRY(KCPGpuWrite(c,KCP_CP_SQE_INSTR_BASE,KCP_SQE_IOVA));KCP_TRY(KCPGpuWrite(c,KCP_CP_SQE_INSTR_BASE+1,0));
+  KCP_TRY(KCPGpuRead(c,KCP_CP_SQE_INSTR_BASE,&v));KCP_TRY(KCPGpuRead(c,KCP_CP_SQE_INSTR_BASE+1,&high));
+  if(v!=KCP_SQE_IOVA || high){e=5;goto failed;}
+diff -ruN a/osfmk/kern/KebabA650CpRegisters.h b/osfmk/kern/KebabA650CpRegisters.h
+--- a/osfmk/kern/KebabA650CpRegisters.h	2026-12-14 15:34:04.919597847 +0800
++++ b/osfmk/kern/KebabA650CpRegisters.h	2026-12-14 15:34:04.920118400 +0800
+@@ -24,6 +24,9 @@
+ #define KCP_CP_APRIV_CNTL 0x0844u
+ #define KCP_RBBM_CLOCK_CNTL 0x00aeu
+ #define KCP_GBIF_HALT 0x3c45u
++#define KCP_GBIF_SCACHE_CNTL1 0x3c02u   /* kebab 0098: five 5-bit slice IDs in bits 24:0 */
++#define KCP_SCACHE_MASK 0x01ffffffu
++#define KCP_GPU_SCIDS 0x00c6318cu      /* slice 12 in each field */
+ #define KCP_RBBM_GBIF_HALT 0x0016u
+ #define KCP_RBBM_SECVID_TSB_CNTL 0xf803u
+ #define KCP_RBBM_SECVID_TSB_TRUSTED_BASE 0xf800u
+diff -ruN a/osfmk/kern/kebab_llcc_boot.c b/osfmk/kern/kebab_llcc_boot.c
+--- a/osfmk/kern/kebab_llcc_boot.c	1970-01-01 08:00:00.000000000 +0800
++++ b/osfmk/kern/kebab_llcc_boot.c	2026-12-14 15:34:04.928144943 +0800
+@@ -0,0 +1,319 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * kebab 0098: the system cache (LLCC) for the GPU, at boot, behind /chosen/hios-llcc.
++ *
++ * Run 159 found all 16 of SM8250's system-cache slices deactivated with empty slice-table entries: nothing on
++ * the phone uses the cache. Android's kernel for this phone (LineageOS android_kernel_oneplus_sm8250,
++ * llcc-slice.c, llcc-kona.c; the same values as upstream Linux's sm8250_data) programs a slice's table entry,
++ * the cache's global per-slice bits, then activates it. This does the same, once, on the gpu-boot thread before
++ * the GPU chain (so before GPUVM's page tables and GPUCP's start), for:
++ *   level 1: the GPU's slices, 11 (its page-table walks, 1 MiB, fixed size) and 12 (its data, 1 MiB, write SCID);
++ *   level 2: those, plus the three Android switches on at boot: 1 (the CPUs, 3 MiB), 13 (MMU walks), 31 (write
++ *            cache).
++ * 0 or absent writes nothing; any other value is refused, nothing written.
++ *
++ * Each slice's entry (Android's row: reserved ways 0, bonus ways 0xfff, cache mode 0, probe 0, capacity
++ * allocation not disabled): ATTR1 = the capacity in 64-byte lines a bank (KiB x 1024 / 4 banks / 64) << 16 |
++ * priority << 4 | fixed size << 3; ATTR0 = 0xfff << 16. The global words are read-modify-written for these
++ * slices' bits only: SCID_DIS_CAP_ALLOC cleared, PCB_ACT (retain on power collapse) and WRSC_EN (slice 12 only)
++ * as Android's rows say. Then each slice: ACT_CTRL 3 (activate, trigger), 2 (trigger off), STATUS polled until
++ * bit 1 (deactivated) clears, at most 100 polls 1 us apart (Linux: 100 us).
++ *
++ * Before any write it checks that this is the cache run 159 read (version 0x02000000, 4 banks) and that each
++ * slice is as the boot left it (status 0x2, both table words 0); otherwise nothing is written. Every word
++ * written is read back. Every write goes through kb_write_ok(): the level's table words with their exact
++ * values, the level's ACT_CTRL with 3 or 2, and the three global words. The GPU's own part (GPUVM's page-table
++ * attributes, GPUCP's slice IDs) is switched on only if all of this passed: kebab_llcc_gpu_level.
++ * Nothing here outlives a reboot.
++ */
++#ifndef KEBAB_LLCC_BOOT_HOST
++#include <kern/misc_protos.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <mach/mach_time.h>
++#include <string.h>
++#endif
++
++enum { KB_BANK0 = 0, KB_BCAST = 1, KB_REGIONS = 2 };
++
++#define KB_BANK0_PA     0x09230000ULL   /* bank 0's 16 KiB page holding COMMON_STATUS0 (0x3000c) */
++#define KB_BCAST_PA     0x09600000ULL
++static const uint32_t kb_size[KB_REGIONS] = { 0x4000u, 0x34000u };
++
++#define KB_STATUS0      0x000cu         /* in the page at KB_BANK0_PA */
++#define KB_HW_INFO      0x30000u
++#define KB_ACT_CTRLn(n) ((n) * 0x1000u)
++#define KB_STATUSn(n)   (4u + (n) * 0x1000u)
++#define KB_ATTR0n(n)    (0x21000u + 8u * (n))
++#define KB_ATTR1n(n)    (0x21004u + 8u * (n))
++#define KB_DIS_CAP      0x21f00u
++#define KB_PCB_ACT      0x21f04u
++#define KB_WRSC_EN      0x21f20u
++#define KB_VERSION      0x02000000u
++#define KB_BANKS        4u
++#define KB_POLLS        100u
++#define KB_ACTIVATE     3u              /* opcode ACTIVATE (1 << 1) and the trigger */
++#define KB_TRIGGER_OFF  2u
++
++struct kb_slice {
++	uint32_t id;
++	const char *name;
++	uint32_t kib, priority, fixed, wrsc, retain, level;
++};
++static const struct kb_slice kb_slices[] = {
++	{ 11, "GPUHTW", 1024, 1, 1, 0, 1, 1 },
++	{ 12, "GPU", 1024, 1, 0, 1, 1, 1 },
++	{ 1, "CPUSS", 3072, 1, 1, 0, 1, 2 },
++	{ 13, "MMUHWT", 1024, 1, 1, 0, 0, 2 },
++	{ 31, "WRCACHE", 256, 1, 1, 0, 0, 2 },
++};
++#define KB_SLICES (sizeof(kb_slices) / sizeof(kb_slices[0]))
++
++enum { KB_OK = 0, KB_NOT_THIS = 1, KB_NOT_FRESH = 2, KB_TABLE = 3, KB_GLOBAL = 4, KB_UNFINISHED = 5, KB_NO_LEVEL = 6 };
++
++struct kb_ops {
++	uint32_t (*rd)(int region, uint32_t offset);
++	void (*wr)(int region, uint32_t offset, uint32_t value);
++	void (*delay_us)(uint32_t us);
++};
++struct kb_slice_state {
++	uint32_t status_before, attr0_before, attr1_before, status_after, attr0, attr1, polls;
++};
++struct kb_state {
++	uint32_t level, hw_info, status0, banks, dis0, pcb0, wrsc0, dis1, pcb1, wrsc1, touched, slices_read;
++	struct kb_slice_state s[KB_SLICES];
++};
++
++static inline int
++kb_in_level(const struct kb_slice *s, uint32_t level)
++{
++	return s->level <= level;
++}
++
++static inline uint32_t
++kb_attr1(const struct kb_slice *s)
++{
++	return ((s->kib * 1024u / KB_BANKS / 64u) << 16) | (s->priority << 4) | (s->fixed << 3);
++}
++
++static inline uint32_t
++kb_attr0(const struct kb_slice *s)
++{
++	(void)s;
++	return 0xfffu << 16;
++}
++
++static uint32_t
++kb_mask(uint32_t level, int what)       /* 0 the slices, 1 their retain bits, 2 their write-SCID bits */
++{
++	uint32_t m = 0;
++	for (uint32_t i = 0; i < KB_SLICES; i++) {
++		const struct kb_slice *s = &kb_slices[i];
++		if (kb_in_level(s, level) && (what == 0 || (what == 1 && s->retain) || (what == 2 && s->wrsc))) {
++			m |= 1u << s->id;
++		}
++	}
++	return m;
++}
++
++/* An aligned offset whose 4 bytes lie inside its region's mapping */
++static inline int
++kb_offset_ok(int region, uint32_t offset)
++{
++	return region >= 0 && region < KB_REGIONS && (offset & 3u) == 0 && offset <= kb_size[region] - 4u;
++}
++
++/* The only stores: the level's table words with their values, its ACT_CTRL with 3 or 2, the three global words */
++static int
++kb_write_ok(int region, uint32_t offset, uint32_t value, uint32_t level)
++{
++	if (region != KB_BCAST || !kb_offset_ok(region, offset) || (level != 1 && level != 2)) {
++		return 0;
++	}
++	if (offset == KB_DIS_CAP || offset == KB_PCB_ACT || offset == KB_WRSC_EN) {
++		return 1;
++	}
++	for (uint32_t i = 0; i < KB_SLICES; i++) {
++		const struct kb_slice *s = &kb_slices[i];
++		if (!kb_in_level(s, level)) {
++			continue;
++		}
++		if ((offset == KB_ATTR1n(s->id) && value == kb_attr1(s)) || (offset == KB_ATTR0n(s->id) && value == kb_attr0(s)) ||
++		    (offset == KB_ACT_CTRLn(s->id) && (value == KB_ACTIVATE || value == KB_TRIGGER_OFF))) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++static int
++kb_put(const struct kb_ops *o, uint32_t offset, uint32_t value)
++{
++	o->wr(KB_BCAST, offset, value);
++	return o->rd(KB_BCAST, offset) == value;
++}
++
++static int
++kb_setup(const struct kb_ops *o, uint32_t level, struct kb_state *st)
++{
++	memset(st, 0, sizeof(*st));
++	st->level = level;
++	if (level != 1 && level != 2) {
++		return KB_NO_LEVEL;
++	}
++	st->hw_info = o->rd(KB_BCAST, KB_HW_INFO);
++	st->status0 = o->rd(KB_BANK0, KB_STATUS0);
++	st->banks = (st->status0 >> 28) & 0xfu;
++	if (st->hw_info != KB_VERSION || st->banks != KB_BANKS) {
++		return KB_NOT_THIS;
++	}
++	st->dis0 = o->rd(KB_BCAST, KB_DIS_CAP);
++	st->pcb0 = o->rd(KB_BCAST, KB_PCB_ACT);
++	st->wrsc0 = o->rd(KB_BCAST, KB_WRSC_EN);
++	int fresh = 1;
++	for (uint32_t i = 0; i < KB_SLICES; i++) {
++		const struct kb_slice *s = &kb_slices[i];
++		if (!kb_in_level(s, level)) {
++			continue;
++		}
++		struct kb_slice_state *x = &st->s[i];
++		x->status_before = o->rd(KB_BCAST, KB_STATUSn(s->id));
++		x->attr0_before = o->rd(KB_BCAST, KB_ATTR0n(s->id));
++		x->attr1_before = o->rd(KB_BCAST, KB_ATTR1n(s->id));
++		st->slices_read |= 1u << i;
++		if (x->status_before != 2u || x->attr0_before || x->attr1_before) {
++			fresh = 0;
++		}
++	}
++	if (!fresh) {
++		return KB_NOT_FRESH;
++	}
++	st->touched = 1;
++	for (uint32_t i = 0; i < KB_SLICES; i++) {
++		const struct kb_slice *s = &kb_slices[i];
++		if (!kb_in_level(s, level)) {
++			continue;
++		}
++		if (!kb_put(o, KB_ATTR1n(s->id), kb_attr1(s)) || !kb_put(o, KB_ATTR0n(s->id), kb_attr0(s))) {
++			return KB_TABLE;
++		}
++		st->s[i].attr1 = kb_attr1(s);
++		st->s[i].attr0 = kb_attr0(s);
++	}
++	const uint32_t mine = kb_mask(level, 0);
++	const int globals = kb_put(o, KB_DIS_CAP, st->dis0 & ~mine) &&
++	    kb_put(o, KB_PCB_ACT, (st->pcb0 & ~mine) | kb_mask(level, 1)) &&
++	    kb_put(o, KB_WRSC_EN, (st->wrsc0 & ~mine) | kb_mask(level, 2));
++	st->dis1 = o->rd(KB_BCAST, KB_DIS_CAP);
++	st->pcb1 = o->rd(KB_BCAST, KB_PCB_ACT);
++	st->wrsc1 = o->rd(KB_BCAST, KB_WRSC_EN);
++	if (!globals) {
++		return KB_GLOBAL;
++	}
++	for (uint32_t i = 0; i < KB_SLICES; i++) {
++		const struct kb_slice *s = &kb_slices[i];
++		if (!kb_in_level(s, level)) {
++			continue;
++		}
++		struct kb_slice_state *x = &st->s[i];
++		o->wr(KB_BCAST, KB_ACT_CTRLn(s->id), KB_ACTIVATE);
++		o->wr(KB_BCAST, KB_ACT_CTRLn(s->id), KB_TRIGGER_OFF);
++		uint32_t v = o->rd(KB_BCAST, KB_STATUSn(s->id));
++		while ((v & 2u) && x->polls < KB_POLLS) {
++			o->delay_us(1);
++			x->polls++;
++			v = o->rd(KB_BCAST, KB_STATUSn(s->id));
++		}
++		x->status_after = v;
++		if (v & 2u) {
++			return KB_UNFINISHED;
++		}
++	}
++	return KB_OK;
++}
++
++static void
++kb_print(const struct kb_state *st, int result, uint32_t gpu_level, uint32_t refused, unsigned long long us)
++{
++	printf("KEBAB LLCC BOOT: level %u; hw_info 0x%08x, %u banks; before: dis_cap 0x%08x pcb 0x%08x wrsc 0x%08x\n",
++	    st->level, st->hw_info, st->banks, st->dis0, st->pcb0, st->wrsc0);
++	for (uint32_t i = 0; i < KB_SLICES; i++) {
++		if (!(st->slices_read & (1u << i))) {
++			continue;
++		}
++		const struct kb_slice_state *x = &st->s[i];
++		printf("KEBAB LLCC BOOT: slice %2u %-7s status 0x%08x -> 0x%08x after %u polls; attr1 0x%08x attr0 0x%08x "
++		    "(were 0x%08x 0x%08x)\n", kb_slices[i].id, kb_slices[i].name, x->status_before, x->status_after, x->polls,
++		    x->attr1, x->attr0, x->attr1_before, x->attr0_before);
++	}
++	printf("KEBAB LLCC BOOT: end; result %d (0 on, 1 not this cache, 2 not as the boot left it, 3 a table word, "
++	    "4 a global word, 5 an activation unfinished, 6 no such level); after: dis_cap 0x%08x pcb 0x%08x wrsc 0x%08x; "
++	    "gpu level %u; touched %u; refused %u; us %llu\n", result, st->dis1, st->pcb1, st->wrsc1, gpu_level,
++	    st->touched, refused, us);
++}
++
++#ifndef KEBAB_LLCC_BOOT_HOST
++uint32_t kebab_llcc_gpu_level;          /* read by GPUVM and GPUCP (kebab 0098) */
++static const unsigned long long kb_pa[KB_REGIONS] = { KB_BANK0_PA, KB_BCAST_PA };
++static vm_offset_t kb_base[KB_REGIONS];
++static uint32_t kb_refused, kb_level_now;
++
++static uint32_t
++kb_rd(int region, uint32_t offset)
++{
++	if (!kb_offset_ok(region, offset) || kb_base[region] == 0) {
++		++kb_refused;
++		return 0;
++	}
++	uint32_t value;
++	__asm__ volatile ("ldr %w0, [%1]" : "=r"(value) : "r"(kb_base[region] + offset) : "memory");
++	return value;
++}
++
++static void
++kb_wr(int region, uint32_t offset, uint32_t value)
++{
++	if (!kb_write_ok(region, offset, value, kb_level_now) || kb_base[region] == 0) {
++		++kb_refused;
++		return;
++	}
++	__asm__ volatile ("str %w0, [%1]\n\tdsb sy" : : "r"(value), "r"(kb_base[region] + offset) : "memory");
++}
++
++static void
++kb_delay(uint32_t us)
++{
++	delay((int)us);
++}
++
++int kebab_llcc_boot(uint32_t level);
++int
++kebab_llcc_boot(uint32_t level)
++{
++	static uint32_t once;
++	static struct kb_state st;
++	if (__atomic_exchange_n(&once, 1, __ATOMIC_ACQ_REL)) {
++		printf("KEBAB LLCC BOOT: once a boot; refused\n");
++		return KB_NO_LEVEL;
++	}
++	const uint64_t begin = mach_absolute_time();
++	for (int r = 0; r < KB_REGIONS; r++) {
++		kb_base[r] = ml_io_map(kb_pa[r], kb_size[r]);
++	}
++	if (!kb_base[KB_BANK0] || !kb_base[KB_BCAST]) {
++		printf("KEBAB LLCC BOOT: level %u; no mapping; nothing read\n", level);
++		return KB_NOT_THIS;
++	}
++	const struct kb_ops ops = { kb_rd, kb_wr, kb_delay };
++	kb_level_now = level;
++	kb_refused = 0;
++	const int result = kb_setup(&ops, level, &st);
++	kb_level_now = 0;
++	const uint32_t gpu = result == KB_OK && kb_refused == 0 ? level : 0;
++	__atomic_store_n(&kebab_llcc_gpu_level, gpu, __ATOMIC_RELEASE);
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - begin, &ns);
++	kb_print(&st, result, gpu, kb_refused, (unsigned long long)(ns / 1000));
++	return result;
++}
++#endif
