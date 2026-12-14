@@ -1,0 +1,139 @@
+diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-14 10:14:42
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-14 10:14:42
+@@ -2177,7 +2177,8 @@
+    row("ERR%u last %.80s",i,r.last);
+    row("ERR%u last+ %.86s",i,strlen(r.last)>80?r.last+80:"");
+   }
+-  row("P0 %.86s",gLastProblems[0]);
++  // kebab hj-0015: a failed check of rendering in place, before the last problem: where it found a byte changed.
++  {char note[200]={};if(gDevice&&nmb_device_render_check_note(gDevice,note,sizeof note))row("P0 %.86s",note);else row("P0 %.86s",gLastProblems[0]);}
+  }
+  // kebab hj-0004: the hj rows after the problem rows, so that a render problem's rows are never cut for them; the warning kinds
+  // most counted first (the W rows gave the last warning alone), then how textures were made, what draws and copies were skipped.
+@@ -2186,16 +2187,20 @@
+   for(size_t i=0;i<2;i++){uint64_t count=0;char kind[200];if(!nmb_warning_kind(i,&count,kind,sizeof kind))break;row("WK%zu n%llu %.80s",i,(unsigned long long)count,kind);}
+   uint64_t tp[NMB_TEXTURE_PATHS]={};
+   if(nmb_device_texture_paths(gDevice,tp)){
+-   row("TP ip%llu ipd%llu ipf%llu pit%llu sh%llu shz%llu shf%llu dbi%llu dbf%llu wk%zu+%llu",(unsigned long long)tp[0],(unsigned long long)tp[1],
++   // kebab hj-0015: rti, the render targets in place.
++   row("TP ip%llu ipd%llu ipf%llu pit%llu sh%llu shz%llu shf%llu dbi%llu dbf%llu wk%zu+%llu rti%llu",(unsigned long long)tp[0],(unsigned long long)tp[1],
+     (unsigned long long)tp[2],(unsigned long long)tp[3],(unsigned long long)tp[4],(unsigned long long)tp[5],(unsigned long long)tp[6],
+-    (unsigned long long)tp[7],(unsigned long long)tp[8],nmb_warning_kinds_kept(),(unsigned long long)nmb_warning_kinds_other());
++    (unsigned long long)tp[7],(unsigned long long)tp[8],nmb_warning_kinds_kept(),(unsigned long long)nmb_warning_kinds_other(),
++    (unsigned long long)tp[32]);
+    row("TS ex%llu rt%llu sw%llu pe%llu cf%llu un%llu ro%llu de%llu im%llu pi%llu pl%llu so%llu db%llu",(unsigned long long)tp[9],
+     (unsigned long long)tp[10],(unsigned long long)tp[11],(unsigned long long)tp[12],(unsigned long long)tp[13],(unsigned long long)tp[14],
+     (unsigned long long)tp[15],(unsigned long long)tp[16],(unsigned long long)tp[17],(unsigned long long)tp[18],(unsigned long long)tp[19],
+     (unsigned long long)tp[20],(unsigned long long)tp[21]);
+-   row("TC chk%llu/%llu/%llu/%llu/%llu cp%llu in%llu back%llu hin%llu hre%llu",(unsigned long long)tp[22],(unsigned long long)tp[23],
+-    (unsigned long long)tp[24],(unsigned long long)tp[25],(unsigned long long)tp[26],(unsigned long long)tp[27],(unsigned long long)tp[28],
+-    (unsigned long long)tp[29],(unsigned long long)tp[30],(unsigned long long)tp[31]);
++   // kebab hj-0015: rc, the checks of rendering (run/passed/failed/unchecked/recalled), as chk is the first move's.
++   row("TC chk%llu/%llu/%llu/%llu/%llu cp%llu in%llu back%llu hin%llu hre%llu rc%llu/%llu/%llu/%llu/%llu",(unsigned long long)tp[22],
++    (unsigned long long)tp[23],(unsigned long long)tp[24],(unsigned long long)tp[25],(unsigned long long)tp[26],(unsigned long long)tp[27],
++    (unsigned long long)tp[28],(unsigned long long)tp[29],(unsigned long long)tp[30],(unsigned long long)tp[31],(unsigned long long)tp[33],
++    (unsigned long long)tp[34],(unsigned long long)tp[35],(unsigned long long)tp[36],(unsigned long long)tp[37]);
+   }
+   uint64_t dp[NMB_DRAW_PATHS]={};
+   if(nmb_device_draw_paths(gDevice,dp)){
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-14 10:14:42
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-14 10:14:42
+@@ -75,9 +75,13 @@
+ // kebab hj-0003: texture paths from the runtime's work counts, 32 words: in place (host, dma-buf, fresh pages, pitched); shadows
+ // (all, zeroed, over fresh pages); dma-buf images and fallbacks; host-page shadows by cause (exact, render target, shader write,
+ // check pending, check failed, unchecked, refused rows, detached, image, pitch, placement, source, dma-buf); in-place checks (run,
+-// passed, failed, unchecked, recalled); shadow copies, texels copied in, back, first in from host pages, again from host pages.
+-enum { NMB_TEXTURE_PATHS = 32 };
++// passed, failed, unchecked, recalled); shadow copies, texels copied in, back, first in from host pages, again from host pages;
++// kebab hj-0015: render targets in place, and the checks of rendering (run, passed, failed, unchecked, recalled).
++enum { NMB_TEXTURE_PATHS = 38 };
+ bool nmb_device_texture_paths(const NmbDevice *, uint64_t out[NMB_TEXTURE_PATHS]);
++// kebab hj-0015: the runtime's note of the first round of its check of rendering that found a byte changed, NUL-ended in `size`
++// bytes: its length, 0 where no class failed.
++size_t nmb_device_render_check_note(const NmbDevice *, char *out, size_t size);
+ // kebab hj-0004: the kinds kept (32 at most); nmb_warning_kind's index now counts from the most counted kind.
+ size_t nmb_warning_kinds_kept(void);
+ // kebab hj-0004: from the runtime's work counts, 24 words: draws dropped (pipeline unmade, still making at the bound), dispatches
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-14 10:14:42
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-14 10:14:42
+@@ -175,10 +175,22 @@
+         options.loader = Some(PathBuf::from(loader.to_string_lossy().into_owned()));
+         options.shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
+         options.messages = Some(MessageSink::new(observe_message));
++        // kebab hj-0015: render targets over host pages in place, where the runtime's check of rendering passes, only while
++        // Turnip renders every pass straight to memory.
++        options.in_place_render_targets = turnip_renders_to_memory(std::env::var("TU_DEBUG").ok().as_deref());
+         Ok(boxed(NmbDevice(Device::system_default_with(&options).map_err(e("device"))?, std::sync::OnceLock::new(), std::sync::Mutex::new(NoCopyPages::default()))))
+     })
+ }
+ 
++/// kebab hj-0015: whether Turnip renders every pass straight to memory: its `TU_DEBUG` flags, which NativeTurnipPolicy.h sets
++/// before the device opens, hold `sysmem` (or `all`, which sets it too), as Mesa's `parse_debug_string` reads them (names split at
++/// commas, spaces and newlines), and `use_sysmem_rendering` then answers sysmem before anything else. A pass Turnip renders in GMEM
++/// stores whole tiles past a linear image's texels, into bytes Metal keeps for the CPU (`tu_clear_blit.cc`, "it will write into
++/// padding space"), so a render target over host pages may be in place only then.
++fn turnip_renders_to_memory(flags: Option<&str>) -> bool {
++    flags.is_some_and(|flags| flags.split([',', ' ', '\n']).any(|flag| flag == "sysmem" || flag == "all"))
++}
++
+ // What the runtime says through the device's sink, kept as numbers for the plugin's telemetry: each render VkPipeline making the
+ // creation log (METAL2VULKAN_LOG_PIPELINES) reports ("... made in <ms> ms[ after waiting <ms> ms for its turn]"), and the other
+ // messages by severity with the last warning's text.
+@@ -626,16 +638,17 @@
+     })
+ }
+ 
+-/// kebab hj-0003: how the device made textures over buffers and host pages, from its work counts, into the caller's 32 words
+-/// (NMB_TEXTURE_PATHS in the header gives the order). `Device::work_counts` first lowers what open render encoders logged.
++/// kebab hj-0003: how the device made textures over buffers and host pages, from its work counts, into the caller's
++/// NMB_TEXTURE_PATHS words (the header gives the order; hj-0015 adds the last six). `Device::work_counts` first lowers what open
++/// render encoders logged.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_device_texture_paths(device: *const NmbDevice, out: *mut u64) -> bool {
+     guard(false, || {
+         if out.is_null() {
+             return Err("null paths".into());
+         }
+-        // SAFETY: the header's 32 words.
+-        let out = unsafe { std::slice::from_raw_parts_mut(out, 32) };
++        // SAFETY: the header's NMB_TEXTURE_PATHS words.
++        let out = unsafe { std::slice::from_raw_parts_mut(out, NMB_TEXTURE_PATHS) };
+         let w = get(device)?.0.work_counts();
+         let values = [
+             w.host_textures_in_place,
+@@ -670,9 +683,32 @@
+             w.shadow_texels_copied_back,
+             w.shadow_texels_first_copied_in_host_pages,
+             w.shadow_texels_recopied_in_host_pages,
++            w.host_render_targets_in_place,
++            w.render_checks_run,
++            w.render_checks_passed,
++            w.render_checks_failed,
++            w.render_checks_unchecked,
++            w.render_checks_recalled,
+         ];
+         out.copy_from_slice(&values);
+         Ok(true)
++    })
++}
++
++/// kebab hj-0015: the words nmb_device_texture_paths writes (NMB_TEXTURE_PATHS in the header).
++const NMB_TEXTURE_PATHS: usize = 38;
++
++/// kebab hj-0015: the runtime's note of the first round of its check of rendering that found a byte changed (`<class> render:
++/// <where> byte <column> of row <row> read <value> not <value> <during|after>; ...`), into the caller's `size` bytes, NUL-ended:
++/// its length, 0 where no class failed.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_device_render_check_note(device: *const NmbDevice, out: *mut c_char, size: usize) -> usize {
++    guard(0, || {
++        let report = get(device)?.0.in_place_check_report();
++        Ok(match report.iter().find(|line| line.contains(" render: ")) {
++            Some(line) => copy_out(line, out, size),
++            None => 0,
++        })
+     })
+ }
+ 

@@ -1,0 +1,2139 @@
+diff -ruN a/crates/metal2vulkan-runtime/src/device/adopt.rs b/crates/metal2vulkan-runtime/src/device/adopt.rs
+--- a/crates/metal2vulkan-runtime/src/device/adopt.rs	2026-12-13 15:10:41
++++ b/crates/metal2vulkan-runtime/src/device/adopt.rs	2026-12-14 10:08:44
+@@ -331,6 +331,7 @@
+             record_executions: false,
+             pipeline_records: raw.pipeline_records,
+             fail_in_place_check: false,
++            in_place_render_targets: false,
+             announce_each: raw.announce_each,
+             lowering_refuses: raw.lowering_refuses,
+             view_reinterpretation,
+diff -ruN a/crates/metal2vulkan-runtime/src/device/create.rs b/crates/metal2vulkan-runtime/src/device/create.rs
+--- a/crates/metal2vulkan-runtime/src/device/create.rs	2026-12-13 15:10:41
++++ b/crates/metal2vulkan-runtime/src/device/create.rs	2026-12-14 10:08:44
+@@ -184,6 +184,15 @@
+     /// lanes that hold the shadow to a failed check. No Metal counterpart.
+     #[doc(hidden)]
+     pub fail_in_place_check: bool,
++    /// Let each device render into a texture over host pages in place, as it samples one there
++    /// (`in_place.rs`), where its check of rendering into such an image passed for the pages'
++    /// class (`in_place_check.rs`): for a driver that renders every pass straight to memory
++    /// (Turnip under `TU_DEBUG=sysmem`), whose consumer says so. Off by default: such a texture
++    /// is a shadow, and no such check runs. A driver that renders a pass in tile memory and
++    /// stores whole tiles writes the bytes between rows and after the image, which Metal keeps
++    /// for the CPU, so a consumer that cannot say leaves it off. No Metal counterpart.
++    #[doc(hidden)]
++    pub in_place_render_targets: bool,
+     /// Where each device hands its pipeline records: one [`PipelineRecord`](crate::PipelineRecord)
+     /// per pipeline state creation that made its state (compute, render, mesh render and tile
+     /// render, and the additional-binary-functions forms; and the one-sample or factor-scaling
+@@ -222,6 +231,7 @@
+             lowering_refuses,
+             record_executions,
+             fail_in_place_check,
++            in_place_render_targets,
+             pipeline_records,
+         } = self;
+         f.debug_struct("DeviceOptions")
+@@ -248,6 +258,7 @@
+             .field("lowering_refuses", lowering_refuses)
+             .field("record_executions", record_executions)
+             .field("fail_in_place_check", fail_in_place_check)
++            .field("in_place_render_targets", in_place_render_targets)
+             .field(
+                 "pipeline_records",
+                 &pipeline_records.as_ref().map(|_| "hook"),
+@@ -1545,6 +1556,7 @@
+         record_executions: options.record_executions,
+         pipeline_records: options.pipeline_records.clone(),
+         fail_in_place_check: options.fail_in_place_check,
++        in_place_render_targets: options.in_place_render_targets,
+         view_reinterpretation,
+         generated_commands,
+         host_image_copy,
+@@ -1684,6 +1696,7 @@
+         lowering_refuses,
+         record_executions,
+         fail_in_place_check,
++        in_place_render_targets,
+         pipeline_records: _,
+     } = a;
+     *policy == b.policy
+@@ -1705,6 +1718,7 @@
+         && *lowering_refuses == b.lowering_refuses
+         && *record_executions == b.record_executions
+         && *fail_in_place_check == b.fail_in_place_check
++        && *in_place_render_targets == b.in_place_render_targets
+ }
+ 
+ /// The group of `made` for `options`: the live one, or a new one on a new instance. Its index.
+diff -ruN a/crates/metal2vulkan-runtime/src/device/mod.rs b/crates/metal2vulkan-runtime/src/device/mod.rs
+--- a/crates/metal2vulkan-runtime/src/device/mod.rs	2026-12-13 15:10:41
++++ b/crates/metal2vulkan-runtime/src/device/mod.rs	2026-12-14 10:08:45
+@@ -312,6 +312,12 @@
+     /// Its check of the first move of an image over host pages, per class of pages, and its
+     /// verdicts (`in_place.rs`).
+     pub(crate) in_place: crate::in_place::InPlaceChecks,
++    /// Its check's verdicts of rendering into an image over host pages, per class
++    /// (`in_place_check.rs`): asked only where it renders in place.
++    pub(crate) in_place_render: crate::in_place::InPlaceChecks,
++    /// It renders into textures over host pages in place where that check passed
++    /// (`DeviceOptions::in_place_render_targets`).
++    pub(crate) renders_in_place: bool,
+     /// How no-copy buffers import host memory, or why they are refused.
+     pub(super) host_import: Result<Importer, metal2vulkan::error::Unsupported>,
+     /// Whether the device imports a pointer to shared memory, once asked
+@@ -1186,6 +1192,9 @@
+     /// Its check of the first move over host pages fails whatever the moves did
+     /// (`DeviceOptions::fail_in_place_check`).
+     pub(super) fail_in_place_check: bool,
++    /// It renders into textures over host pages in place where its check of that passed
++    /// (`DeviceOptions::in_place_render_targets`).
++    pub(super) in_place_render_targets: bool,
+     /// Its views may reinterpret an image's components ([`DeviceShared`]'s field), outside
+     /// `enabled`'s vocabulary.
+     pub(super) view_reinterpretation: bool,
+@@ -1262,6 +1271,7 @@
+             record_executions,
+             pipeline_records,
+             fail_in_place_check,
++            in_place_render_targets,
+             view_reinterpretation,
+             generated_commands,
+             host_image_copy,
+@@ -1846,6 +1856,8 @@
+             textures,
+             shader_cache,
+             in_place: crate::in_place::InPlaceChecks::new(fail_in_place_check),
++            in_place_render: crate::in_place::InPlaceChecks::new(fail_in_place_check),
++            renders_in_place: in_place_render_targets,
+             host_import,
+             shared_pointer_imports: OnceLock::new(),
+             extended_dynamic_state,
+diff -ruN a/crates/metal2vulkan-runtime/src/in_place.rs b/crates/metal2vulkan-runtime/src/in_place.rs
+--- a/crates/metal2vulkan-runtime/src/in_place.rs	2026-12-13 15:10:41
++++ b/crates/metal2vulkan-runtime/src/in_place.rs	2026-12-14 10:08:42
+@@ -1,7 +1,9 @@
+ //! Textures over host pages, in place: a 2D texture (or array) whose declared usage only samples
+ //! or reads it, over a no-copy buffer's host pages or over a buffer the runtime placed in fresh
+ //! host pages, is a linear image aliasing those pages, where the device's own check shows that the
+-//! one operation Vulkan lets touch bytes beside the texels leaves every byte alone.
++//! one operation Vulkan lets touch bytes beside the texels leaves every byte alone. On a device
++//! told it renders every pass straight to memory (`DeviceOptions::in_place_render_targets`), so is
++//! one that renders into it, where the device's check of rendering shows that too (below).
+ //!
+ //! - **What Vulkan says.** An image bound to imported memory starts `UNDEFINED`
+ //!   (`VUID-VkImageCreateInfo-pNext-01443`: "If the pNext chain includes a
+@@ -32,6 +34,23 @@
+ //!   image has neither storage nor attachment usage; the copies of both touch texels alone.
+ //!   Elsewhere the texture is a shadow (`shadow.rs`), its notice naming why ([`ShadowCause`]) and
+ //!   counted by cause (`WorkCounts::host_texture_shadows_*`).
++//! - **Render targets** ([`in_place_rendering`]). A pass's loads, clears, draws and stores, and
++//!   the clears and copies into an image outside a pass, write its texels alone where the driver
++//!   renders straight to memory (Turnip in sysmem writes exact rectangles; one rendering in tile
++//!   memory stores whole tiles into the bytes between rows and after the image). What a driver's
++//!   source cannot show is its colour cache: a 64-byte line that holds a row's last texels and the
++//!   bytes after them, read in and written back whole, would undo a CPU write to those bytes made
++//!   in between. So, where the consumer says the device renders straight to memory
++//!   (`DeviceOptions::in_place_render_targets`), a texture whose usage renders into it and does
++//!   not write it through a shader is tried in place where both checks passed for its class: the
++//!   first move's and the device's check of rendering (`in_place_check.rs`'s render rounds: passes
++//!   that clear, load, draw with blending and store, clears and copies into the image, while one
++//!   CPU thread writes every byte of the window once and another keeps changing the bytes that
++//!   share a line with each row's last texels, checking that each change it made stayed). Its
++//!   verdict is kept beside the first move's, in a record of its own kind. This goes past the
++//!   owner's ruling of 2026-10-26, which covers the first move: the kebab port's owner took it for
++//!   rendering (the port's hj-0015). A check samples the driver, and cannot prove that no
++//!   write-back ever races a CPU write the check missed.
+ //! - **Before the verdict.** A texture made before its class's verdict is known waits for nothing:
+ //!   it is a shadow ([`ShadowCause::CheckPending`], counted apart). The first such texture starts
+ //!   the check on a thread of its own; a device whose record holds the verdict knows it as it is
+@@ -150,6 +169,12 @@
+     Unchecked(PagesClass),
+     /// The device makes no image over its texels as Metal lays them out: why, and the words.
+     Refused(Refusal, String),
++    /// Its usage renders into it, and its class's check of rendering has not answered yet.
++    RenderCheckPending(PagesClass),
++    /// Its usage renders into it, and its class's check of rendering found a byte changed.
++    RenderCheckFailed(PagesClass),
++    /// Its usage renders into it, and its class's check of rendering made no image.
++    RenderUnchecked(PagesClass),
+ }
+ 
+ /// Why the device makes no image in place over a texture's texels.
+@@ -234,6 +259,20 @@
+                 format!("the device's check made no image over {}", class.words())
+             }
+             ShadowCause::Refused(_, why) => why.clone(),
++            ShadowCause::RenderCheckPending(class) => format!(
++                "it renders into it, and the device's check of rendering into an image over {} \
++                 has not answered yet",
++                class.words()
++            ),
++            ShadowCause::RenderCheckFailed(class) => format!(
++                "it renders into it, and the device's check found rendering into an image over {} \
++                 changing a byte the CPU wrote beside its texels",
++                class.words()
++            ),
++            ShadowCause::RenderUnchecked(class) => format!(
++                "it renders into it, and the device's check of rendering made no image over {}",
++                class.words()
++            ),
+         }
+     }
+ }
+@@ -248,20 +287,48 @@
+     class: PagesClass,
+     verdict: impl FnOnce(PagesClass) -> Verdict,
+ ) -> Result<(), ShadowCause> {
++    in_place_rendering(policy, usage, class, false, verdict, |_| Verdict::Pending)
++}
++
++/// [`in_place`], on a device that `renders` into textures over host pages in place
++/// (`DeviceOptions::in_place_render_targets`; the module docs): there a texture whose usage
++/// renders into it and does not write it through a shader is tried in place where its class's
++/// first move passed (`verdict`) and its class's check of rendering did too (`render_verdict`,
++/// asked only of such a texture whose first move passed; a pending one starts the check).
++/// Elsewhere a render target is a shadow, as [`in_place`] has it.
++pub(crate) fn in_place_rendering(
++    policy: HostPageTexturePolicy,
++    usage: TextureUsage,
++    class: PagesClass,
++    renders: bool,
++    verdict: impl FnOnce(PagesClass) -> Verdict,
++    render_verdict: impl FnOnce(PagesClass) -> Verdict,
++) -> Result<(), ShadowCause> {
+     if policy == HostPageTexturePolicy::Shadow {
+         return Err(ShadowCause::Exact);
+     }
+-    if usage.contains(TextureUsage::RENDER_TARGET) {
++    let writes = usage.intersects(TextureUsage::SHADER_WRITE | TextureUsage::SHADER_ATOMIC);
++    let render = usage.contains(TextureUsage::RENDER_TARGET);
++    if render && (writes || !renders) {
+         return Err(ShadowCause::RenderTarget);
+     }
+-    if usage.intersects(TextureUsage::SHADER_WRITE | TextureUsage::SHADER_ATOMIC) {
++    if writes {
+         return Err(ShadowCause::ShaderWrite);
+     }
+     match verdict(class) {
++        Verdict::Passed => {}
++        Verdict::Pending => return Err(ShadowCause::CheckPending(class)),
++        Verdict::Failed => return Err(ShadowCause::CheckFailed(class)),
++        Verdict::Unchecked => return Err(ShadowCause::Unchecked(class)),
++    }
++    if !render {
++        return Ok(());
++    }
++    match render_verdict(class) {
+         Verdict::Passed => Ok(()),
+-        Verdict::Pending => Err(ShadowCause::CheckPending(class)),
+-        Verdict::Failed => Err(ShadowCause::CheckFailed(class)),
+-        Verdict::Unchecked => Err(ShadowCause::Unchecked(class)),
++        Verdict::Pending => Err(ShadowCause::RenderCheckPending(class)),
++        Verdict::Failed => Err(ShadowCause::RenderCheckFailed(class)),
++        Verdict::Unchecked => Err(ShadowCause::RenderUnchecked(class)),
+     }
+ }
+ 
+@@ -379,6 +446,32 @@
+ /// of another operation keeps its own record beside this one's, which it leaves valid.
+ const CHECK_KIND: &[u8] = b"first move\0";
+ 
++/// The version of the check of rendering into an image over host pages (`in_place_check.rs`'s
++/// render rounds), as [`CHECK_VERSION`] is the first move's.
++pub(crate) const RENDER_CHECK_VERSION: u32 = 1;
++
++/// The check of rendering, in a record's name: its record lies beside the first move's.
++const RENDER_KIND: &[u8] = b"render into\0";
++
++/// Which of the device's checks a record keeps the verdicts of.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum CheckKind {
++    /// The first move of an image over host pages.
++    FirstMove,
++    /// Rendering into such an image (`DeviceOptions::in_place_render_targets`).
++    Render,
++}
++
++impl CheckKind {
++    /// Its tag in a record's name, and its version.
++    fn tag(self) -> (&'static [u8], u32) {
++        match self {
++            CheckKind::FirstMove => (CHECK_KIND, CHECK_VERSION),
++            CheckKind::Render => (RENDER_KIND, RENDER_CHECK_VERSION),
++        }
++    }
++}
++
+ /// The driver identity a verdict holds for: `VkPhysicalDeviceProperties`' vendor, device and
+ /// driver version, `VkPhysicalDeviceDriverProperties`' driver ID, name and info, and
+ /// `VkPhysicalDeviceIDProperties`' device UUID.
+@@ -394,13 +487,15 @@
+ }
+ 
+ impl DriverIdentity {
+-    /// The SHA-256 of [`NAME_TAG`], [`CHECK_KIND`], [`CHECK_VERSION`], the runtime's
+-    /// `RUNTIME_VERSION` and every field: what names a record and what the record holds again.
+-    pub(crate) fn digest(&self) -> [u8; 32] {
++    /// The SHA-256 of [`NAME_TAG`], the tag of `kind` ([`CHECK_KIND`] for the first move), its
++    /// version ([`CHECK_VERSION`]), the runtime's `RUNTIME_VERSION` and every field: what names a
++    /// record and what the record holds again.
++    pub(crate) fn digest_of(&self, kind: CheckKind) -> [u8; 32] {
++        let (tag, version) = kind.tag();
+         let mut hash = Sha256::new();
+         hash.update(NAME_TAG);
+-        hash.update(CHECK_KIND);
+-        hash.update(CHECK_VERSION.to_le_bytes());
++        hash.update(tag);
++        hash.update(version.to_le_bytes());
+         hash.update(metal2vulkan::cache::RUNTIME_VERSION.to_le_bytes());
+         hash.update(self.vendor_id.to_le_bytes());
+         hash.update(self.device_id.to_le_bytes());
+@@ -417,27 +512,42 @@
+ 
+ /// The name of the record of `identity`'s verdicts in the shader cache's content directory.
+ pub(crate) fn record_name(identity: &DriverIdentity) -> String {
+-    hex(&identity.digest())
++    record_name_of(identity, CheckKind::FirstMove)
+ }
+ 
++/// [`record_name`], of the record of `kind`.
++pub(crate) fn record_name_of(identity: &DriverIdentity, kind: CheckKind) -> String {
++    hex(&identity.digest_of(kind))
++}
++
+ /// The bytes of a record of `verdicts` for `identity`:
+ ///
+ /// ```text
+ /// magic          8 bytes   "M2VINPL\0"
+ /// version        u32       CHECK_VERSION
+ /// runtime        u32       RUNTIME_VERSION
+-/// identity       32 bytes  DriverIdentity::digest
++/// identity       32 bytes  DriverIdentity::digest_of(kind)
+ /// verdicts       3 bytes   one per class, in PagesClass::ALL's order
+ /// checksum       32 bytes  SHA-256 of every byte before it
+ /// ```
+ ///
+ /// Integers are little-endian.
+ pub(crate) fn encode(identity: &DriverIdentity, verdicts: [Verdict; 3]) -> Vec<u8> {
++    encode_of(identity, CheckKind::FirstMove, verdicts)
++}
++
++/// [`encode`], a record of `kind`: its version and digest in place of the first move's.
++pub(crate) fn encode_of(
++    identity: &DriverIdentity,
++    kind: CheckKind,
++    verdicts: [Verdict; 3],
++) -> Vec<u8> {
++    let (_, version) = kind.tag();
+     let mut bytes = Vec::with_capacity(RECORD_BYTES);
+     bytes.extend_from_slice(&MAGIC);
+-    bytes.extend_from_slice(&CHECK_VERSION.to_le_bytes());
++    bytes.extend_from_slice(&version.to_le_bytes());
+     bytes.extend_from_slice(&metal2vulkan::cache::RUNTIME_VERSION.to_le_bytes());
+-    bytes.extend_from_slice(&identity.digest());
++    bytes.extend_from_slice(&identity.digest_of(kind));
+     bytes.extend(verdicts.map(Verdict::byte));
+     let checksum: [u8; 32] = Sha256::digest(&bytes).into();
+     bytes.extend_from_slice(&checksum);
+@@ -450,7 +560,18 @@
+ /// The verdicts `bytes` record for `identity`: `None` for anything but a whole record of this
+ /// version and runtime, for this identity, whose checksum holds and whose every verdict is an
+ /// answer (a pending one is never written).
++#[cfg(test)]
+ pub(crate) fn decode(identity: &DriverIdentity, bytes: &[u8]) -> Option<[Verdict; 3]> {
++    decode_of(identity, CheckKind::FirstMove, bytes)
++}
++
++/// [`decode`], a record of `kind`: of its version and digest alone.
++pub(crate) fn decode_of(
++    identity: &DriverIdentity,
++    kind: CheckKind,
++    bytes: &[u8],
++) -> Option<[Verdict; 3]> {
++    let (_, kind_version) = kind.tag();
+     if bytes.len() != RECORD_BYTES {
+         return None;
+     }
+@@ -465,9 +586,9 @@
+     let (digest, rest) = rest.split_at(32);
+     let word = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().unwrap_or([0xff; 4]));
+     if magic != MAGIC
+-        || word(version) != CHECK_VERSION
++        || word(version) != kind_version
+         || word(runtime) != metal2vulkan::cache::RUNTIME_VERSION
+-        || digest != identity.digest()
++        || digest != identity.digest_of(kind)
+     {
+         return None;
+     }
+@@ -529,20 +650,48 @@
+             return;
+         }
+         let identity = self.driver_identity();
+-        let name = record_name(&identity);
+-        let looked = shared
+-            .shader_cache
+-            .content_store()
+-            .load_content(&name, |bytes| decode(&identity, &bytes));
+-        if let Lookup::Hit(verdicts) = looked {
+-            for (class, verdict) in PagesClass::ALL.into_iter().zip(verdicts) {
+-                shared.in_place.set(class, verdict);
+-                shared.counts.in_place_check_recalled();
++        let kinds: &[CheckKind] = match shared.renders_in_place {
++            true => &[CheckKind::FirstMove, CheckKind::Render],
++            false => &[CheckKind::FirstMove],
++        };
++        for &kind in kinds {
++            let name = record_name_of(&identity, kind);
++            let looked = shared
++                .shader_cache
++                .content_store()
++                .load_content(&name, |bytes| decode_of(&identity, kind, &bytes));
++            if let Lookup::Hit(verdicts) = looked {
++                let checks = self.in_place_checks_of(kind);
++                for (class, verdict) in PagesClass::ALL.into_iter().zip(verdicts) {
++                    checks.set(class, verdict);
++                    match kind {
++                        CheckKind::FirstMove => shared.counts.in_place_check_recalled(),
++                        CheckKind::Render => shared.counts.render_check_recalled(),
++                    }
++                }
++                checks.settle(None);
+             }
+-            shared.in_place.settle(None);
+         }
+     }
+ 
++    /// The device's verdicts of `kind`.
++    pub(crate) fn in_place_checks_of(&self, kind: CheckKind) -> &InPlaceChecks {
++        match kind {
++            CheckKind::FirstMove => &self.shared().in_place,
++            CheckKind::Render => &self.shared().in_place_render,
++        }
++    }
++
++    /// `class`'s verdict of rendering for a render target asking it now, on a device that
++    /// renders in place: a pending one starts the check, unless it started already. Never waits.
++    pub(crate) fn in_place_render_verdict(&self, class: PagesClass) -> Verdict {
++        let verdict = self.shared().in_place_render.verdict(class);
++        if verdict == Verdict::Pending {
++            self.start_in_place_checks();
++        }
++        verdict
++    }
++
+     /// `class`'s verdict for a texture asking it now: a pending one starts the check, unless it
+     /// started already. Never waits.
+     pub(crate) fn in_place_verdict(&self, class: PagesClass) -> Verdict {
+@@ -585,8 +734,17 @@
+         let verdicts = PagesClass::ALL
+             .into_iter()
+             .map(|class| format!("{class:?}: {:?}", checks.verdict(class)));
+-        verdicts
++        let mut lines: Vec<String> = verdicts
+             .chain(lock(&checks.notes).iter().cloned())
+-            .collect()
++            .collect();
++        if self.shared().renders_in_place {
++            let render = &self.shared().in_place_render;
++            lines.extend(
++                (PagesClass::ALL.into_iter())
++                    .map(|class| format!("{class:?} rendering: {:?}", render.verdict(class))),
++            );
++            lines.extend(lock(&render.notes).iter().cloned());
++        }
++        lines
+     }
+ }
+diff -ruN a/crates/metal2vulkan-runtime/src/in_place_check/render.rs b/crates/metal2vulkan-runtime/src/in_place_check/render.rs
+--- a/crates/metal2vulkan-runtime/src/in_place_check/render.rs	1970-01-01 08:00:00
++++ b/crates/metal2vulkan-runtime/src/in_place_check/render.rs	2026-12-14 10:10:57
+@@ -0,0 +1,1121 @@
++//! The device's check of rendering into an image in place over host pages (`in_place.rs`'s render
++//! targets), per class whose first move passed, on the check's thread (`in_place_check.rs`).
++//!
++//! - **What it does.** For each shape of [`SHAPES`] it makes a render target over the class's
++//!   buffer as the product makes one there (`Buffer::new_texture`, usage `RenderTarget` and
++//!   `ShaderRead`), the window filled with a round's pattern, and records on its image, after its
++//!   first move and in the same internal submission, which the round waits for, [`REPEATS`] times:
++//!   a pass that clears and stores, drawing a blended triangle over the image's last columns and
++//!   over all of it, then clearing its last column and a band of rows (`vkCmdClearAttachments`);
++//!   a pass that loads and stores a rectangle reaching the right and bottom edges, drawing and
++//!   clearing there; and, where the image takes transfers, a clear of the whole image and a copy
++//!   of its first column into its last outside a pass. Each follows a global barrier, at which the
++//!   driver writes its caches back. These are the writes a pass, a clear and a copy into a
++//!   render target make (Turnip in sysmem: the 2D engine's clears and copies, and draws through
++//!   the render backend's colour cache).
++//! - **The CPU's writes meanwhile.** One thread writes every byte of the window once, the
++//!   pattern's complement, as the first move's rounds do: the bytes between rows, those after the
++//!   image, and the texels, which the device writes too. Another keeps changing the bytes beside
++//!   the end of each row's texels in the 64-byte line they share ([`counted`]): it reads each,
++//!   checks that it holds what it last wrote there, and writes the next value, until the
++//!   submission completed. A cache that read such a line in and wrote it back whole would undo a
++//!   change made in between, which this thread, or the compare after, sees.
++//! - **The verdict.** A round keeps every byte where each byte outside the texels reads what the
++//!   CPU last wrote there (the texels, which both write, are not compared, and are set back to the
++//!   pattern before the window is). The class passes where every round of every shape the device
++//!   made did, fails at the first round that did not (or where the device was made to fail its
++//!   check, `DeviceOptions::fail_in_place_check`), and is unchecked where it made none: no such
++//!   image in place, or no render pass, view or framebuffer of it.
++//! - **Its objects.** The render passes and pipelines of each format are made as a shape first
++//!   needs them and destroyed when the class's check ends; a round's view and framebuffer after
++//!   its submission completed. None is the product's: its commands are recorded on the device's
++//!   functions bare, which no work count sees.
++
++use super::{host_page, shape, Bytes, ClassPages, Pattern, Shape, BUFFER_BYTES, ROUNDS};
++use crate::device::functions::Vk;
++use crate::exit_guard;
++use crate::in_place::{PagesClass, Verdict};
++use crate::{Device, TextureDescriptor};
++use ash::vk;
++use metal2vulkan::metal::{PixelFormat, TextureUsage};
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
++use std::sync::Barrier;
++
++/// The shapes each class's rendering is checked with: each texel size a render target over a
++/// buffer has (1, 2, 4, 8 and 16 bytes), their rows ending inside a 64-byte line; one with rows
++/// one after another; and two of the composite surfaces Core Animation renders into on the phone
++/// (1125 texels wide, 4 bytes at a 4544-byte pitch and 8 at 9088), the larger last. A shape the
++/// device makes no image of in place is skipped: the product makes none of it either.
++pub(super) const SHAPES: [Shape; 8] = [
++    shape(PixelFormat::R8Unorm, 1, 61, 37, 256),
++    shape(PixelFormat::RG8Unorm, 2, 45, 29, 256),
++    shape(PixelFormat::BGRA8Unorm, 4, 100, 50, 512),
++    shape(PixelFormat::RGBA16Float, 8, 33, 17, 512),
++    shape(PixelFormat::RGBA32Float, 16, 21, 9, 512),
++    shape(PixelFormat::BGRA8Unorm, 4, 64, 16, 256),
++    shape(PixelFormat::RGBA16Float, 8, 1125, 64, 9088),
++    shape(PixelFormat::BGRA8Unorm, 4, 1125, 2436, 4544),
++];
++
++/// How many times a round records its passes, clears and copies, in its one submission.
++const REPEATS: u32 = 16;
++
++/// The bytes of a line of the colour cache a draw writes through: 64 on the A650, Turnip's
++/// `bufferImageGranularity` ("A cache line"). A write-back that does not track bytes writes such
++/// a line whole.
++const LINE: u64 = 64;
++
++/// A full-screen triangle from the vertex index, with no inputs (`glslc --target-env=vulkan1.0
++/// -O` of `gl_Position = vec4(vec2((i << 1) & 2, i & 2) * 2.0 - 1.0, 0.0, 1.0)`, checked by
++/// `spirv-val`).
++const VERTEX: [u32; 213] = [
++    0x07230203, 0x00010000, 0x000d000b, 0x0000002c, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
++    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
++    0x0007000f, 0x00000000, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000c, 0x0000001d, 0x00040047,
++    0x0000000c, 0x0000000b, 0x0000002a, 0x00030047, 0x0000001b, 0x00000002, 0x00050048, 0x0000001b,
++    0x00000000, 0x0000000b, 0x00000000, 0x00050048, 0x0000001b, 0x00000001, 0x0000000b, 0x00000001,
++    0x00050048, 0x0000001b, 0x00000002, 0x0000000b, 0x00000003, 0x00050048, 0x0000001b, 0x00000003,
++    0x0000000b, 0x00000004, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016,
++    0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000002, 0x00040015, 0x0000000a,
++    0x00000020, 0x00000001, 0x00040020, 0x0000000b, 0x00000001, 0x0000000a, 0x0004003b, 0x0000000b,
++    0x0000000c, 0x00000001, 0x0004002b, 0x0000000a, 0x0000000e, 0x00000001, 0x0004002b, 0x0000000a,
++    0x00000010, 0x00000002, 0x00040017, 0x00000017, 0x00000006, 0x00000004, 0x00040015, 0x00000018,
++    0x00000020, 0x00000000, 0x0004002b, 0x00000018, 0x00000019, 0x00000001, 0x0004001c, 0x0000001a,
++    0x00000006, 0x00000019, 0x0006001e, 0x0000001b, 0x00000017, 0x00000006, 0x0000001a, 0x0000001a,
++    0x00040020, 0x0000001c, 0x00000003, 0x0000001b, 0x0004003b, 0x0000001c, 0x0000001d, 0x00000003,
++    0x0004002b, 0x0000000a, 0x0000001e, 0x00000000, 0x0004002b, 0x00000006, 0x00000020, 0x40000000,
++    0x0004002b, 0x00000006, 0x00000022, 0x3f800000, 0x0004002b, 0x00000006, 0x00000025, 0x00000000,
++    0x00040020, 0x00000029, 0x00000003, 0x00000017, 0x0005002c, 0x00000007, 0x0000002b, 0x00000022,
++    0x00000022, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005,
++    0x0004003d, 0x0000000a, 0x0000000d, 0x0000000c, 0x000500c4, 0x0000000a, 0x0000000f, 0x0000000d,
++    0x0000000e, 0x000500c7, 0x0000000a, 0x00000011, 0x0000000f, 0x00000010, 0x0004006f, 0x00000006,
++    0x00000012, 0x00000011, 0x000500c7, 0x0000000a, 0x00000014, 0x0000000d, 0x00000010, 0x0004006f,
++    0x00000006, 0x00000015, 0x00000014, 0x00050050, 0x00000007, 0x00000016, 0x00000012, 0x00000015,
++    0x0005008e, 0x00000007, 0x00000021, 0x00000016, 0x00000020, 0x00050083, 0x00000007, 0x00000024,
++    0x00000021, 0x0000002b, 0x00050051, 0x00000006, 0x00000026, 0x00000024, 0x00000000, 0x00050051,
++    0x00000006, 0x00000027, 0x00000024, 0x00000001, 0x00070050, 0x00000017, 0x00000028, 0x00000026,
++    0x00000027, 0x00000025, 0x00000022, 0x00050041, 0x00000029, 0x0000002a, 0x0000001d, 0x0000001e,
++    0x0003003e, 0x0000002a, 0x00000028, 0x000100fd, 0x00010038,
++];
++
++/// One colour, half transparent, at location 0 (`glslc --target-env=vulkan1.0 -O` of
++/// `color = vec4(0.25, 0.5, 0.75, 0.5)`, checked by `spirv-val`).
++const FRAGMENT: [u32; 80] = [
++    0x07230203, 0x00010000, 0x000d000b, 0x0000000e, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
++    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
++    0x0006000f, 0x00000004, 0x00000004, 0x6e69616d, 0x00000000, 0x00000009, 0x00030010, 0x00000004,
++    0x00000007, 0x00040047, 0x00000009, 0x0000001e, 0x00000000, 0x00020013, 0x00000002, 0x00030021,
++    0x00000003, 0x00000002, 0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006,
++    0x00000004, 0x00040020, 0x00000008, 0x00000003, 0x00000007, 0x0004003b, 0x00000008, 0x00000009,
++    0x00000003, 0x0004002b, 0x00000006, 0x0000000a, 0x3e800000, 0x0004002b, 0x00000006, 0x0000000b,
++    0x3f000000, 0x0004002b, 0x00000006, 0x0000000c, 0x3f400000, 0x0007002c, 0x00000007, 0x0000000d,
++    0x0000000a, 0x0000000b, 0x0000000c, 0x0000000b, 0x00050036, 0x00000002, 0x00000004, 0x00000000,
++    0x00000003, 0x000200f8, 0x00000005, 0x0003003e, 0x00000009, 0x0000000d, 0x000100fd, 0x00010038,
++];
++
++/// The verdict of rendering into images over `class`'s pages on `device`: every shape's rounds,
++/// until one fails. `None` where the process is exiting.
++pub(super) fn check_class(device: &Device, class: PagesClass) -> Option<Verdict> {
++    let page = host_page();
++    let Some(pages) = ClassPages::make(device, class, BUFFER_BYTES) else {
++        return Some(Verdict::Unchecked);
++    };
++    let mut kits = Kits::new(device);
++    let mut made = 0;
++    let mut failed = None;
++    'shapes: for shape in SHAPES {
++        if shape.window(page) > BUFFER_BYTES {
++            continue;
++        }
++        for round in 0..ROUNDS {
++            let outcome = {
++                let _busy = exit_guard::enter()?;
++                render_round(device, &pages, shape, round, page, &mut kits)
++            };
++            match outcome {
++                Outcome::Kept => made += 1,
++                Outcome::NotMade => break,
++                Outcome::Changed { at, during } => {
++                    failed = Some(note(class, shape, round, at, during));
++                    break 'shapes;
++                }
++            }
++        }
++    }
++    {
++        let _busy = exit_guard::enter()?;
++        kits.destroy();
++    }
++    let checks = &device.shared().in_place_render;
++    if let Some(line) = failed {
++        checks.note(line);
++        return Some(Verdict::Failed);
++    }
++    Some(match (made, checks.forced_failure()) {
++        (0, _) => Verdict::Unchecked,
++        (_, true) => Verdict::Failed,
++        (_, false) => Verdict::Passed,
++    })
++}
++
++/// What one round found.
++enum Outcome {
++    /// Every byte outside the texels read what the CPU last wrote there.
++    Kept,
++    /// No image in place, or no render pass, view or framebuffer of it, was made.
++    NotMade,
++    /// A byte read other than the CPU left it: where, what was due and what was read; `during`
++    /// where the counting thread saw it while the device ran, else the compare after.
++    Changed { at: (u64, u8, u8), during: bool },
++}
++
++/// The line that notes a round over `class`'s pages that changed a byte, what it found first
++/// (the kebab plug-in shows its first 86 characters):
++///
++/// ```text
++/// Pointer render: beside a row's end byte 4543 of row 17 read 0x11 not 0x12 during; BGRA8Unorm
++/// 1125x2436 rows 4544 apart, round 0
++/// ```
++fn note(class: PagesClass, shape: Shape, round: usize, at: (u64, u8, u8), during: bool) -> String {
++    let (offset, due, read) = at;
++    let texels = shape.width * shape.texel;
++    let (row, column) = (offset / shape.bytes_per_row, offset % shape.bytes_per_row);
++    let place = match column {
++        _ if row >= shape.height => "after the image",
++        column if column >= texels && column < texels.next_multiple_of(LINE) => {
++            "beside a row's end"
++        }
++        column if column >= texels => "between rows",
++        _ => "a texel",
++    };
++    let when = match during {
++        true => "during",
++        false => "after",
++    };
++    format!(
++        "{class:?} render: {place} byte {column} of row {row} read {read:#04x} not {due:#04x} \
++         {when}; {:?} {}x{} rows {} apart, round {round}",
++        shape.format, shape.width, shape.height, shape.bytes_per_row
++    )
++}
++
++/// One round of `shape` over `pages`, inside the caller's section: the pattern, the render
++/// target, the CPU's writes beside its image's first move and the commands after it, and the
++/// bytes compared.
++fn render_round(
++    device: &Device,
++    pages: &ClassPages,
++    shape: Shape,
++    round: usize,
++    page: u64,
++    kits: &mut Kits,
++) -> Outcome {
++    let bytes = Bytes {
++        start: pages.start,
++        length: shape.window(page),
++    };
++    // A salt of its own, apart from the first move's rounds'.
++    let pattern = Pattern::new(0x5245_4e44_0000 + round as u64);
++    bytes.fill(&pattern);
++    let mut descriptor =
++        TextureDescriptor::texture_2d(shape.format, shape.width, shape.height, false);
++    descriptor.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
++    let Ok(texture) = pages
++        .buffer
++        .new_texture(&descriptor, 0, shape.bytes_per_row)
++    else {
++        return Outcome::NotMade;
++    };
++    let Some((image, format, usage)) = texture.in_place_raw() else {
++        return Outcome::NotMade;
++    };
++    if !usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
++        return Outcome::NotMade;
++    }
++    let Some(kit) = kits.of(format) else {
++        return Outcome::NotMade;
++    };
++    let (width, height) = (shape.width as u32, shape.height as u32);
++    let raw: &ash::Device = device.shared().vk();
++    // SAFETY: the image is live while the texture is, which outlives the view.
++    let Some(attached) = (unsafe { Attached::make(raw, image, format, kit.clear, width, height) })
++    else {
++        return Outcome::NotMade;
++    };
++    let transfers = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
++    let target = Target {
++        image,
++        framebuffer: attached.framebuffer,
++        kit,
++        width,
++        height,
++        transfers: usage.contains(transfers),
++    };
++    let counted = counted(shape);
++    let skipped = |offset: u64| counted.binary_search(&offset).is_ok();
++    let stop = AtomicBool::new(false);
++    let writing = Barrier::new(2);
++    let counting = Barrier::new(2);
++    let written = AtomicU64::new(0);
++    let ran = std::thread::scope(|scope| {
++        let builder = std::thread::Builder::new().name("m2v-in-place-counts".to_owned());
++        let counter = exit_guard::spawn_scoped(scope, builder, || {
++            count_until(&bytes, &counted, &stop, &counting)
++        });
++        let Ok(counter) = counter else {
++            return None;
++        };
++        let builder = std::thread::Builder::new().name("m2v-in-place-writes".to_owned());
++        let writer = exit_guard::spawn_scoped(scope, builder, || {
++            bytes.write_until(&pattern, &stop, &writing, &written, skipped);
++        });
++        if writer.is_err() {
++            stop.store(true, Ordering::Release);
++            counting.wait();
++            let _ = counter.join();
++            return None;
++        }
++        counting.wait();
++        writing.wait();
++        let submitted = texture.submit_in_place(|functions, command_buffer| {
++            // SAFETY: recording, outside a render pass, after the image's first move in the same
++            // command buffer: the image rests in `GENERAL`, and the target's objects are live
++            // until the submission completed.
++            unsafe { record(functions, command_buffer, &target) }
++        });
++        stop.store(true, Ordering::Release);
++        let counts = counter.join().ok()?;
++        Some((submitted, counts))
++    });
++    // SAFETY: the submission completed (or was never made); nothing else uses them.
++    unsafe { attached.destroy(raw) };
++    let Some((submitted, counts)) = ran else {
++        return Outcome::NotMade;
++    };
++    let Some(Ok(())) = submitted else {
++        return Outcome::NotMade;
++    };
++    drop(texture);
++    let last = match counts {
++        Ok(last) => last,
++        Err(at) => return Outcome::Changed { at, during: true },
++    };
++    let written = written.load(Ordering::Acquire);
++    match compare(&bytes, &pattern, written, shape, &counted, &last) {
++        None => Outcome::Kept,
++        Some(at) => Outcome::Changed { at, during: false },
++    }
++}
++
++/// The bytes the counting thread keeps changing, in ascending order: in each row whose texels end
++/// inside a [`LINE`], the first byte after them and the last of that line before the next row.
++/// None where rows lie one after another, or end on a line.
++fn counted(shape: Shape) -> Vec<u64> {
++    let texels = shape.width * shape.texel;
++    let end = texels % LINE;
++    if end == 0 || texels >= shape.bytes_per_row {
++        return Vec::new();
++    }
++    let line_end = (texels - end + LINE).min(shape.bytes_per_row);
++    let mut counted = Vec::with_capacity(shape.height as usize * 2);
++    for row in 0..shape.height {
++        let first = row * shape.bytes_per_row;
++        counted.push(first + texels);
++        if line_end - 1 > texels {
++            counted.push(first + line_end - 1);
++        }
++    }
++    counted
++}
++
++/// Whether the window's byte at `offset` is one of `shape`'s texels.
++fn texel(shape: Shape, offset: u64) -> bool {
++    offset < shape.bytes_per_row * shape.height
++        && offset % shape.bytes_per_row < shape.width * shape.texel
++}
++
++/// The counting thread: each of `counted` read, checked against what it last wrote there (the
++/// pattern, at first), and written one higher, again and again, until `stop`; `started` once
++/// the first values are read. What each holds last, or the first that read otherwise: its
++/// offset, what was due and what was read. Each byte is read and written as an atomic byte,
++/// relaxed: a plain load and store of it, which the compiler neither drops nor merges.
++fn count_until(
++    bytes: &Bytes,
++    counted: &[u64],
++    stop: &AtomicBool,
++    started: &Barrier,
++) -> Result<Vec<u8>, (u64, u8, u8)> {
++    // SAFETY: the window's bytes, mapped (`Bytes`'s contract) and aligned for a byte; no other
++    // thread of the process writes these but as atomic bytes (the writer passes them over).
++    let at = |offset: u64| unsafe { AtomicU8::from_ptr(bytes.byte(offset)) };
++    let mut last: Vec<u8> = (counted.iter())
++        .map(|&offset| at(offset).load(Ordering::Relaxed))
++        .collect();
++    started.wait();
++    if counted.is_empty() {
++        return Ok(last);
++    }
++    while !stop.load(Ordering::Acquire) {
++        for (place, &offset) in counted.iter().enumerate() {
++            let byte = at(offset);
++            let now = byte.load(Ordering::Relaxed);
++            if now != last[place] {
++                return Err((offset, last[place], now));
++            }
++            let next = now.wrapping_add(1);
++            byte.store(next, Ordering::Relaxed);
++            last[place] = next;
++        }
++    }
++    Ok(last)
++}
++
++/// The first byte outside the texels that reads other than the CPU left it, where the writer
++/// wrote the first `written` and the counting thread left `counted` holding `last`: its offset,
++/// what was due and what was read; `None` where every one reads right. Each such byte is set back
++/// to the pattern as it is read, then every texel, and then every byte must read the pattern.
++fn compare(
++    bytes: &Bytes,
++    pattern: &Pattern,
++    written: u64,
++    shape: Shape,
++    counted: &[u64],
++    last: &[u8],
++) -> Option<(u64, u8, u8)> {
++    // SAFETY: the window's bytes, mapped; the writers were joined and the device is done.
++    let read = |offset: u64| unsafe { bytes.byte(offset).read_volatile() };
++    // SAFETY: as above.
++    let reset = |offset: u64| unsafe { bytes.byte(offset).write_volatile(pattern.at(offset)) };
++    let stride = bytes.stride();
++    for n in 0..written {
++        let offset = bytes.nth(n, stride);
++        if texel(shape, offset) || counted.binary_search(&offset).is_ok() {
++            continue;
++        }
++        let due = !pattern.at(offset);
++        let now = read(offset);
++        if now != due {
++            return Some((offset, due, now));
++        }
++        reset(offset);
++    }
++    for (&offset, &due) in counted.iter().zip(last) {
++        let now = read(offset);
++        if now != due {
++            return Some((offset, due, now));
++        }
++        reset(offset);
++    }
++    let texels = shape.width * shape.texel;
++    for row in 0..shape.height {
++        let first = row * shape.bytes_per_row;
++        for offset in first..first + texels {
++            reset(offset);
++        }
++    }
++    bytes.compare(pattern, 0)
++}
++
++/// A render pass of one colour attachment of `format`, loaded by `load` and stored, in
++/// `GENERAL` throughout, as the runtime's own passes over an image in place keep it.
++///
++/// # Safety
++///
++/// `raw` is live.
++unsafe fn render_pass(
++    raw: &ash::Device,
++    format: vk::Format,
++    load: vk::AttachmentLoadOp,
++) -> Option<vk::RenderPass> {
++    let attachments = [vk::AttachmentDescription::default()
++        .format(format)
++        .samples(vk::SampleCountFlags::TYPE_1)
++        .load_op(load)
++        .store_op(vk::AttachmentStoreOp::STORE)
++        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
++        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
++        .initial_layout(vk::ImageLayout::GENERAL)
++        .final_layout(vk::ImageLayout::GENERAL)];
++    let colors = [vk::AttachmentReference {
++        attachment: 0,
++        layout: vk::ImageLayout::GENERAL,
++    }];
++    let subpasses = [vk::SubpassDescription::default()
++        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
++        .color_attachments(&colors)];
++    let info = vk::RenderPassCreateInfo::default()
++        .attachments(&attachments)
++        .subpasses(&subpasses);
++    // SAFETY: `info` and what it points at outlive the call.
++    unsafe { raw.create_render_pass(&info, None) }.ok()
++}
++
++/// What a round renders with in one format: its passes, and the pipeline its draws take (null
++/// where the device made none: the round then clears and copies alone).
++#[derive(Clone, Copy)]
++struct Kit {
++    clear: vk::RenderPass,
++    load: vk::RenderPass,
++    pipeline: vk::Pipeline,
++}
++
++/// The kits of the formats a class's rounds rendered in, and what their pipelines share.
++struct Kits {
++    raw: ash::Device,
++    instance: ash::Instance,
++    physical: vk::PhysicalDevice,
++    layout: vk::PipelineLayout,
++    vertex: vk::ShaderModule,
++    fragment: vk::ShaderModule,
++    of: Vec<(vk::Format, Option<Kit>)>,
++}
++
++impl Kits {
++    /// None made yet.
++    fn new(device: &Device) -> Kits {
++        let shared = device.shared();
++        let raw: &ash::Device = shared.vk();
++        Kits {
++            raw: raw.clone(),
++            instance: shared.instance.raw.clone(),
++            physical: shared.physical,
++            layout: vk::PipelineLayout::null(),
++            vertex: vk::ShaderModule::null(),
++            fragment: vk::ShaderModule::null(),
++            of: Vec::new(),
++        }
++    }
++
++    /// The kit of `format`, made where none was asked for yet; `None` where its render passes
++    /// were not made.
++    fn of(&mut self, format: vk::Format) -> Option<Kit> {
++        if let Some((_, kit)) = self.of.iter().find(|(made, _)| *made == format) {
++            return *kit;
++        }
++        // SAFETY: the device is live (the caller's section).
++        let kit = unsafe { self.make(format) };
++        self.of.push((format, kit));
++        kit
++    }
++
++    /// Make the kit of `format`.
++    ///
++    /// # Safety
++    ///
++    /// The device is live.
++    unsafe fn make(&mut self, format: vk::Format) -> Option<Kit> {
++        let raw = &self.raw;
++        // SAFETY: the caller's contract.
++        let clear = unsafe { render_pass(raw, format, vk::AttachmentLoadOp::CLEAR) }?;
++        // SAFETY: as above.
++        let Some(load) = (unsafe { render_pass(raw, format, vk::AttachmentLoadOp::LOAD) }) else {
++            // SAFETY: unused.
++            unsafe { raw.destroy_render_pass(clear, None) };
++            return None;
++        };
++        // SAFETY: the instance's physical device, which made the device.
++        let features =
++            unsafe { (self.instance).get_physical_device_format_properties(self.physical, format) };
++        let blends = (features.linear_tiling_features)
++            .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND);
++        // SAFETY: the caller's contract; `clear` is live.
++        let pipeline = unsafe { self.pipeline(clear, blends) };
++        Some(Kit {
++            clear,
++            load,
++            pipeline,
++        })
++    }
++
++    /// The draws' pipeline for passes compatible with `pass`, blending where `blends`; null where
++    /// the device made none (or its shaders or layout).
++    ///
++    /// # Safety
++    ///
++    /// The device and `pass` are live.
++    unsafe fn pipeline(&mut self, pass: vk::RenderPass, blends: bool) -> vk::Pipeline {
++        let raw = &self.raw;
++        if self.layout == vk::PipelineLayout::null() {
++            let info = vk::PipelineLayoutCreateInfo::default();
++            // SAFETY: the caller's contract.
++            match unsafe { raw.create_pipeline_layout(&info, None) } {
++                Ok(layout) => self.layout = layout,
++                Err(_) => return vk::Pipeline::null(),
++            }
++            let module = |code: &[u32]| {
++                let info = vk::ShaderModuleCreateInfo::default().code(code);
++                // SAFETY: the code is valid SPIR-V for Vulkan 1.0 (the constants' docs).
++                unsafe { raw.create_shader_module(&info, None) }.unwrap_or_default()
++            };
++            self.vertex = module(&VERTEX);
++            self.fragment = module(&FRAGMENT);
++        }
++        if self.vertex == vk::ShaderModule::null() || self.fragment == vk::ShaderModule::null() {
++            return vk::Pipeline::null();
++        }
++        let stages = [
++            vk::PipelineShaderStageCreateInfo::default()
++                .stage(vk::ShaderStageFlags::VERTEX)
++                .module(self.vertex)
++                .name(c"main"),
++            vk::PipelineShaderStageCreateInfo::default()
++                .stage(vk::ShaderStageFlags::FRAGMENT)
++                .module(self.fragment)
++                .name(c"main"),
++        ];
++        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
++        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
++            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
++        let viewport = vk::PipelineViewportStateCreateInfo::default()
++            .viewport_count(1)
++            .scissor_count(1);
++        let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
++            .polygon_mode(vk::PolygonMode::FILL)
++            .cull_mode(vk::CullModeFlags::NONE)
++            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
++            .line_width(1.0);
++        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
++            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
++        let attachments = [vk::PipelineColorBlendAttachmentState::default()
++            .blend_enable(blends)
++            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
++            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
++            .color_blend_op(vk::BlendOp::ADD)
++            .src_alpha_blend_factor(vk::BlendFactor::ONE)
++            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
++            .alpha_blend_op(vk::BlendOp::ADD)
++            .color_write_mask(vk::ColorComponentFlags::RGBA)];
++        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
++        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
++        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
++        let info = vk::GraphicsPipelineCreateInfo::default()
++            .stages(&stages)
++            .vertex_input_state(&vertex_input)
++            .input_assembly_state(&input_assembly)
++            .viewport_state(&viewport)
++            .rasterization_state(&rasterization)
++            .multisample_state(&multisample)
++            .color_blend_state(&blend)
++            .dynamic_state(&dynamic)
++            .layout(self.layout)
++            .render_pass(pass)
++            .subpass(0);
++        // SAFETY: every pointer in `info` outlives the call; the caller's contract.
++        let made =
++            unsafe { raw.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) };
++        match made {
++            Ok(pipelines) => pipelines.first().copied().unwrap_or_default(),
++            Err(_) => vk::Pipeline::null(),
++        }
++    }
++
++    /// Destroy every object made; no submission uses them (each round's completed).
++    fn destroy(&mut self) {
++        let raw = &self.raw;
++        // SAFETY: nothing uses them; a null handle is a no-op.
++        unsafe {
++            for (_, kit) in self.of.drain(..) {
++                if let Some(kit) = kit {
++                    raw.destroy_pipeline(kit.pipeline, None);
++                    raw.destroy_render_pass(kit.clear, None);
++                    raw.destroy_render_pass(kit.load, None);
++                }
++            }
++            raw.destroy_shader_module(self.vertex, None);
++            raw.destroy_shader_module(self.fragment, None);
++            raw.destroy_pipeline_layout(self.layout, None);
++        }
++        self.vertex = vk::ShaderModule::null();
++        self.fragment = vk::ShaderModule::null();
++        self.layout = vk::PipelineLayout::null();
++    }
++}
++
++/// A round's view of its image and the framebuffer of it.
++struct Attached {
++    view: vk::ImageView,
++    framebuffer: vk::Framebuffer,
++}
++
++impl Attached {
++    /// The view of `image`'s one level and layer in `format`, and a framebuffer of it for passes
++    /// compatible with `pass`; `None` where either was not made.
++    ///
++    /// # Safety
++    ///
++    /// `raw` is live; `image` and `pass` are live, `image` of `format` and of `width` by `height`
++    /// with colour attachment usage.
++    unsafe fn make(
++        raw: &ash::Device,
++        image: vk::Image,
++        format: vk::Format,
++        pass: vk::RenderPass,
++        width: u32,
++        height: u32,
++    ) -> Option<Attached> {
++        let range = vk::ImageSubresourceRange {
++            aspect_mask: vk::ImageAspectFlags::COLOR,
++            base_mip_level: 0,
++            level_count: 1,
++            base_array_layer: 0,
++            layer_count: 1,
++        };
++        let info = vk::ImageViewCreateInfo::default()
++            .image(image)
++            .view_type(vk::ImageViewType::TYPE_2D)
++            .format(format)
++            .subresource_range(range);
++        // SAFETY: the caller's contract.
++        let view = unsafe { raw.create_image_view(&info, None) }.ok()?;
++        let views = [view];
++        let info = vk::FramebufferCreateInfo::default()
++            .render_pass(pass)
++            .attachments(&views)
++            .width(width)
++            .height(height)
++            .layers(1);
++        // SAFETY: as above; the view is live.
++        match unsafe { raw.create_framebuffer(&info, None) } {
++            Ok(framebuffer) => Some(Attached { view, framebuffer }),
++            Err(_) => {
++                // SAFETY: unused.
++                unsafe { raw.destroy_image_view(view, None) };
++                None
++            }
++        }
++    }
++
++    /// Destroy them.
++    ///
++    /// # Safety
++    ///
++    /// No pending submission uses them.
++    unsafe fn destroy(self, raw: &ash::Device) {
++        // SAFETY: the caller's contract.
++        unsafe {
++            raw.destroy_framebuffer(self.framebuffer, None);
++            raw.destroy_image_view(self.view, None);
++        }
++    }
++}
++
++/// What a round's commands render into.
++struct Target {
++    image: vk::Image,
++    framebuffer: vk::Framebuffer,
++    kit: Kit,
++    width: u32,
++    height: u32,
++    /// The image takes transfers: its clears and copies outside a pass are recorded too.
++    transfers: bool,
++}
++
++/// A rectangle.
++fn rect(x: u32, y: u32, width: u32, height: u32) -> vk::Rect2D {
++    vk::Rect2D {
++        offset: vk::Offset2D {
++            x: x as i32,
++            y: y as i32,
++        },
++        extent: vk::Extent2D { width, height },
++    }
++}
++
++/// A clear value of shade `s`.
++fn shade(s: f32) -> vk::ClearValue {
++    vk::ClearValue {
++        color: vk::ClearColorValue {
++            float32: [s, 1.0 - s, s * 0.5, 1.0],
++        },
++    }
++}
++
++/// A global barrier from every write before it to every read and write after it, at which
++/// Turnip writes its caches back and invalidates them.
++///
++/// # Safety
++///
++/// `command_buffer` is recording, outside a render pass.
++unsafe fn barrier(raw: &ash::Device, command_buffer: vk::CommandBuffer) {
++    let barrier = vk::MemoryBarrier::default()
++        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
++        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
++    // SAFETY: the caller's contract.
++    unsafe {
++        raw.cmd_pipeline_barrier(
++            command_buffer,
++            vk::PipelineStageFlags::ALL_COMMANDS,
++            vk::PipelineStageFlags::ALL_COMMANDS,
++            vk::DependencyFlags::empty(),
++            &[barrier],
++            &[],
++            &[],
++        )
++    };
++}
++
++/// Record a round's commands on `target` (the module docs), on the device's functions bare.
++///
++/// # Safety
++///
++/// `command_buffer` is recording, outside a render pass, after the image's first move; the
++/// target's objects are live until it completed.
++unsafe fn record(functions: &Vk, command_buffer: vk::CommandBuffer, target: &Target) {
++    let raw: &ash::Device = functions;
++    let cb = command_buffer;
++    let (width, height) = (target.width, target.height);
++    let kit = target.kit;
++    let full = rect(0, 0, width, height);
++    // The loading pass's area: from the middle column and the second row to the edges.
++    let (x0, y0) = (width / 2, u32::from(height > 1));
++    let area = rect(x0, y0, width - x0, height - y0);
++    let strip = rect(width.saturating_sub(3), 0, width.min(3), height);
++    let band = rect(0, height / 3, width, (height / 3).max(1));
++    let viewport = vk::Viewport {
++        x: 0.0,
++        y: 0.0,
++        width: width as f32,
++        height: height as f32,
++        min_depth: 0.0,
++        max_depth: 1.0,
++    };
++    let layer = |rect| vk::ClearRect {
++        rect,
++        base_array_layer: 0,
++        layer_count: 1,
++    };
++    let range = vk::ImageSubresourceRange {
++        aspect_mask: vk::ImageAspectFlags::COLOR,
++        base_mip_level: 0,
++        level_count: 1,
++        base_array_layer: 0,
++        layer_count: 1,
++    };
++    let layers = vk::ImageSubresourceLayers {
++        aspect_mask: vk::ImageAspectFlags::COLOR,
++        mip_level: 0,
++        base_array_layer: 0,
++        layer_count: 1,
++    };
++    let draws = kit.pipeline != vk::Pipeline::null();
++    // SAFETY: the caller's contract: every command is recorded where Vulkan takes it, on live
++    // objects, each rectangle inside its pass's render area and the image.
++    unsafe {
++        for repeat in 0..REPEATS {
++            let s = (repeat + 1) as f32 / (REPEATS + 1) as f32;
++            let clears = [vk::ClearAttachment {
++                aspect_mask: vk::ImageAspectFlags::COLOR,
++                color_attachment: 0,
++                clear_value: shade(1.0 - s),
++            }];
++            // A pass that clears and stores: blended draws over the last columns and over the
++            // whole image, then the last column and a band of rows cleared in it.
++            barrier(raw, cb);
++            let values = [shade(s)];
++            let begin = vk::RenderPassBeginInfo::default()
++                .render_pass(kit.clear)
++                .framebuffer(target.framebuffer)
++                .render_area(full)
++                .clear_values(&values);
++            raw.cmd_begin_render_pass(cb, &begin, vk::SubpassContents::INLINE);
++            raw.cmd_set_viewport(cb, 0, &[viewport]);
++            if draws {
++                raw.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, kit.pipeline);
++                raw.cmd_set_scissor(cb, 0, &[strip]);
++                raw.cmd_draw(cb, 3, 1, 0, 0);
++                raw.cmd_set_scissor(cb, 0, &[full]);
++                raw.cmd_draw(cb, 3, 1, 0, 0);
++            }
++            raw.cmd_clear_attachments(
++                cb,
++                &clears,
++                &[layer(rect(width - 1, 0, 1, height)), layer(band)],
++            );
++            raw.cmd_end_render_pass(cb);
++            // A pass that loads and stores a rectangle reaching the right and bottom edges.
++            barrier(raw, cb);
++            let begin = vk::RenderPassBeginInfo::default()
++                .render_pass(kit.load)
++                .framebuffer(target.framebuffer)
++                .render_area(area);
++            raw.cmd_begin_render_pass(cb, &begin, vk::SubpassContents::INLINE);
++            raw.cmd_set_viewport(cb, 0, &[viewport]);
++            if draws {
++                raw.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, kit.pipeline);
++                raw.cmd_set_scissor(cb, 0, &[area]);
++                raw.cmd_draw(cb, 3, 1, 0, 0);
++            }
++            raw.cmd_clear_attachments(cb, &clears, &[layer(rect(width - 1, y0, 1, height - y0))]);
++            raw.cmd_end_render_pass(cb);
++            if target.transfers {
++                // The whole image cleared, and its first column copied into its last.
++                barrier(raw, cb);
++                let color = vk::ClearColorValue {
++                    float32: [s, s, s, s],
++                };
++                let image = target.image;
++                let general = vk::ImageLayout::GENERAL;
++                raw.cmd_clear_color_image(cb, image, general, &color, &[range]);
++                if width > 1 {
++                    barrier(raw, cb);
++                    let region = vk::ImageCopy {
++                        src_subresource: layers,
++                        src_offset: vk::Offset3D::default(),
++                        dst_subresource: layers,
++                        dst_offset: vk::Offset3D {
++                            x: width as i32 - 1,
++                            y: 0,
++                            z: 0,
++                        },
++                        extent: vk::Extent3D {
++                            width: 1,
++                            height,
++                            depth: 1,
++                        },
++                    };
++                    raw.cmd_copy_image(cb, image, general, image, general, &[region]);
++                }
++            }
++        }
++        // Everything written, made available to the host.
++        let host = vk::MemoryBarrier::default()
++            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
++            .dst_access_mask(vk::AccessFlags::HOST_READ);
++        raw.cmd_pipeline_barrier(
++            cb,
++            vk::PipelineStageFlags::ALL_COMMANDS,
++            vk::PipelineStageFlags::HOST,
++            vk::DependencyFlags::empty(),
++            &[host],
++            &[],
++            &[],
++        );
++    }
++}
++
++/// kebab hj-0015: what the render rounds count and compare, over memory of the test's own, against
++/// a stand-in for the device: one that writes a line back whole after reading it in must be seen,
++/// one that writes texels alone must not.
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::ptr::NonNull;
++    use std::time::{Duration, Instant};
++
++    /// The composite surface's shape, and two more of `SHAPES`.
++    const SURFACE: Shape = SHAPES[7];
++    const R8: Shape = SHAPES[0];
++    const PACKED: Shape = SHAPES[5];
++
++    /// A window of `shape`'s, filled with round `salt`'s pattern, in memory the test owns.
++    fn window(shape: Shape, salt: u64) -> (Vec<u8>, Bytes, Pattern) {
++        let length = shape.window(4096);
++        let mut memory = vec![0u8; length as usize];
++        let bytes = Bytes {
++            start: NonNull::new(memory.as_mut_ptr()).unwrap(),
++            length,
++        };
++        let pattern = Pattern::new(salt);
++        bytes.fill(&pattern);
++        (memory, bytes, pattern)
++    }
++
++    #[test]
++    fn the_counted_bytes_are_those_beside_each_row_s_last_texels_in_their_line() {
++        let surface = counted(SURFACE);
++        assert_eq!(surface.len(), 2 * 2436);
++        assert_eq!(&surface[..4], &[4500, 4543, 4544 + 4500, 4544 + 4543]);
++        assert!(surface.windows(2).all(|pair| pair[0] < pair[1]));
++        for &offset in &surface {
++            assert!(!texel(SURFACE, offset));
++            let column = offset % SURFACE.bytes_per_row;
++            assert_eq!(
++                column / LINE,
++                (4500 - 1) / LINE,
++                "the line of the last texels"
++            );
++        }
++        // 61 one-byte texels in rows 256 bytes apart: bytes 61 and 63 of each row.
++        assert_eq!(&counted(R8)[..2], &[61, 63]);
++        // Rows one after another: none.
++        assert!(counted(PACKED).is_empty());
++        // A row's texels ending on a line: none.
++        assert!(counted(shape(PixelFormat::RGBA32Float, 16, 20, 9, 512)).is_empty());
++    }
++
++    /// Run the counting thread over `shape`'s window while `device` writes it, for at most
++    /// `limit`: what the thread answered.
++    fn counted_against(
++        shape: Shape,
++        device: impl Fn(&Bytes, &AtomicBool) + Sync,
++        limit: Duration,
++    ) -> Result<Vec<u8>, (u64, u8, u8)> {
++        let (_memory, bytes, _pattern) = window(shape, 1);
++        let counted = counted(shape);
++        let stop = AtomicBool::new(false);
++        let started = Barrier::new(2);
++        std::thread::scope(|scope| {
++            let counter = scope.spawn(|| count_until(&bytes, &counted, &stop, &started));
++            started.wait();
++            let begun = Instant::now();
++            while begun.elapsed() < limit && !counter.is_finished() {
++                device(&bytes, &stop);
++            }
++            stop.store(true, Ordering::Release);
++            counter.join().unwrap()
++        })
++    }
++
++    /// The atomic byte at `offset` of `bytes`.
++    fn byte(bytes: &Bytes, offset: u64) -> &AtomicU8 {
++        // SAFETY: the test's own memory, alive while `bytes` is used.
++        unsafe { AtomicU8::from_ptr(bytes.byte(offset)) }
++    }
++
++    /// A stand-in for a cache that reads the line of each row's last texels in, writes texels
++    /// into its copy, waits, and writes the whole line back: the write-back the check is for.
++    fn whole_lines(shape: Shape) -> impl Fn(&Bytes, &AtomicBool) + Sync {
++        move |bytes, _| {
++            let texels = shape.width * shape.texel;
++            let line = texels - texels % LINE;
++            for row in 0..shape.height {
++                let first = row * shape.bytes_per_row + line;
++                let mut copy = [0u8; LINE as usize];
++                for (at, value) in copy.iter_mut().enumerate() {
++                    *value = byte(bytes, first + at as u64).load(Ordering::Relaxed);
++                }
++                for value in &mut copy[..(texels - line) as usize] {
++                    *value = value.wrapping_add(0x55);
++                }
++                std::hint::spin_loop();
++                std::thread::sleep(Duration::from_micros(20));
++                for (at, value) in copy.iter().enumerate() {
++                    byte(bytes, first + at as u64).store(*value, Ordering::Relaxed);
++                }
++            }
++        }
++    }
++
++    /// A stand-in for a cache that writes each byte it changed alone: the texels.
++    fn texels_alone(shape: Shape) -> impl Fn(&Bytes, &AtomicBool) + Sync {
++        move |bytes, _| {
++            let texels = shape.width * shape.texel;
++            let line = texels - texels % LINE;
++            for row in 0..shape.height {
++                let first = row * shape.bytes_per_row;
++                for offset in first + line..first + texels {
++                    let value = byte(bytes, offset).load(Ordering::Relaxed);
++                    byte(bytes, offset).store(value.wrapping_add(0x55), Ordering::Relaxed);
++                }
++            }
++            std::thread::sleep(Duration::from_micros(20));
++        }
++    }
++
++    #[test]
++    fn a_line_written_back_whole_is_seen_while_the_device_runs() {
++        for shape in [SURFACE, SHAPES[2], R8, SHAPES[6]] {
++            let answered = counted_against(shape, whole_lines(shape), Duration::from_secs(20));
++            let Err((offset, due, read)) = answered else {
++                panic!("{shape:?}: a line written back whole went unseen");
++            };
++            assert_ne!(due, read);
++            assert!(
++                counted(shape).binary_search(&offset).is_ok(),
++                "{shape:?} {offset}"
++            );
++        }
++    }
++
++    #[test]
++    fn texels_written_alone_are_not_a_change() {
++        for shape in [SURFACE, SHAPES[2], R8] {
++            let answered = counted_against(shape, texels_alone(shape), Duration::from_millis(300));
++            let last = answered.unwrap_or_else(|at| panic!("{shape:?}: {at:?}"));
++            assert_eq!(last.len(), counted(shape).len());
++        }
++    }
++
++    /// The window as a finished round leaves it: every byte the writer reached written, the
++    /// counted bytes at `last`, and the texels changed by the device.
++    fn finished(shape: Shape) -> (Vec<u8>, Bytes, Pattern, u64, Vec<u64>, Vec<u8>) {
++        let (memory, bytes, pattern) = window(shape, 7);
++        let counted = counted(shape);
++        let written = AtomicU64::new(0);
++        let skipped = |offset: u64| counted.binary_search(&offset).is_ok();
++        let never = AtomicBool::new(false);
++        bytes.write_until(&pattern, &never, &Barrier::new(1), &written, skipped);
++        let written = written.load(Ordering::Acquire);
++        assert_eq!(written, bytes.length);
++        let last: Vec<u8> = (counted.iter())
++            .map(|&offset| {
++                let value = pattern.at(offset).wrapping_add(3);
++                byte(&bytes, offset).store(value, Ordering::Relaxed);
++                value
++            })
++            .collect();
++        for row in 0..shape.height {
++            let first = row * shape.bytes_per_row;
++            for offset in first..first + shape.width * shape.texel {
++                byte(&bytes, offset).store(0xa5, Ordering::Relaxed);
++            }
++        }
++        (memory, bytes, pattern, written, counted, last)
++    }
++
++    #[test]
++    fn the_compare_passes_texels_and_finds_any_other_byte_changed() {
++        for shape in [SHAPES[2], R8, PACKED, SHAPES[3]] {
++            let (_memory, bytes, pattern, written, counted, last) = finished(shape);
++            assert_eq!(
++                compare(&bytes, &pattern, written, shape, &counted, &last),
++                None
++            );
++            // Set back to the pattern, every byte.
++            assert_eq!(bytes.compare(&pattern, 0), None);
++            let image = shape.bytes_per_row * shape.height;
++            let mut places = vec![image, image + 1, bytes.length - 1];
++            if shape.width * shape.texel < shape.bytes_per_row {
++                places.push(shape.width * shape.texel + 1);
++                places.push(shape.bytes_per_row - 1);
++            }
++            for place in places {
++                let (_memory, bytes, pattern, written, counted, last) = finished(shape);
++                let now = byte(&bytes, place).load(Ordering::Relaxed);
++                byte(&bytes, place).store(!now, Ordering::Relaxed);
++                let found = compare(&bytes, &pattern, written, shape, &counted, &last);
++                assert_eq!(found.map(|at| at.0), Some(place), "{shape:?} byte {place}");
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod note_tests {
++    use super::*;
++
++    #[test]
++    fn a_note_says_where_first() {
++        let line = note(
++            PagesClass::Pointer,
++            SHAPES[7],
++            0,
++            (17 * 4544 + 4543, 0x12, 0x11),
++            true,
++        );
++        assert_eq!(
++            &line[..86],
++            "Pointer render: beside a row's end byte 4543 of row 17 read 0x11 not 0x12 during; BGRA"
++        );
++        let after = note(PagesClass::Fresh, SHAPES[2], 2, (50 * 512 + 3, 1, 2), false);
++        assert!(
++            after.starts_with("Fresh render: after the image byte 3 of row 50"),
++            "{after}"
++        );
++        let between = note(PagesClass::Pointer, SHAPES[2], 1, (512 + 500, 1, 2), false);
++        assert!(
++            between.contains("between rows byte 500 of row 1"),
++            "{between}"
++        );
++    }
++}
+diff -ruN a/crates/metal2vulkan-runtime/src/in_place_check.rs b/crates/metal2vulkan-runtime/src/in_place_check.rs
+--- a/crates/metal2vulkan-runtime/src/in_place_check.rs	2026-12-13 15:10:41
++++ b/crates/metal2vulkan-runtime/src/in_place_check.rs	2026-12-14 10:08:42
+@@ -37,10 +37,18 @@
+ //!   refuses their pointer (a driver that takes it leaves the class unchecked), and the check's
+ //!   source answers each request over them with that dma-buf. The image and its first move are
+ //!   the product's.
++//! - **Rendering.** On a device that renders textures over host pages in place
++//!   (`DeviceOptions::in_place_render_targets`), the same thread then checks rendering into such
++//!   images, per class whose first move passed (`render.rs`), and keeps those verdicts in a
++//!   record of their own kind beside the first move's.
+ 
++mod render;
++
+ use crate::exit_guard;
+ use crate::host_memory::HostMemory;
+-use crate::in_place::{encode, mark_checking, record_name, PagesClass, Verdict};
++use crate::in_place::{
++    encode, encode_of, mark_checking, record_name, record_name_of, CheckKind, PagesClass, Verdict,
++};
+ use crate::values::ResourceOptions;
+ use crate::{Buffer, BufferContents, BufferDescriptor, Device, TextureDescriptor};
+ use metal2vulkan::device::HostPageTexturePolicy;
+@@ -123,20 +131,26 @@
+         let builder = std::thread::Builder::new().name("m2v-in-place-check".to_owned());
+         let started = exit_guard::spawn(builder, move || run(weak));
+         if started.is_err() {
+-            for class in PagesClass::ALL {
+-                if checks.verdict(class) == Verdict::Pending {
+-                    checks.set(class, Verdict::Unchecked);
++            let render = &self.shared().in_place_render;
++            for checks in [checks, render] {
++                for class in PagesClass::ALL {
++                    if checks.verdict(class) == Verdict::Pending {
++                        checks.set(class, Verdict::Unchecked);
++                    }
+                 }
++                checks.settle(None);
+             }
+-            checks.settle(None);
+         }
+     }
+ }
+ 
+-/// The check's thread: each class in turn, its verdict given as it is known, then the record.
++/// The check's thread: each class in turn, its verdict given as it is known, then the record;
++/// then, on a device that renders in place, the same for rendering (`render.rs`). A kind whose
++/// verdicts all came from its record runs nothing and writes nothing.
+ fn run(weak: crate::device::WeakDevice) {
+     mark_checking();
+     let started = Instant::now();
++    let mut ran = false;
+     for class in PagesClass::ALL {
+         let Some(device) = weak.upgrade() else {
+             return;
+@@ -151,13 +165,14 @@
+         let checks = &device.shared().in_place;
+         checks.set(class, verdict);
+         device.shared().counts.in_place_check_ran(verdict);
++        ran = true;
+     }
+     let Some(device) = weak.upgrade() else {
+         return;
+     };
+     let checks = &device.shared().in_place;
+     let verdicts = checks.verdicts();
+-    if !checks.forced_failure() && !verdicts.contains(&Verdict::Pending) {
++    if ran && !checks.forced_failure() && !verdicts.contains(&Verdict::Pending) {
+         let identity = device.driver_identity();
+         let bytes = encode(&identity, verdicts);
+         // A failed write leaves the verdicts to the device's life alone.
+@@ -167,9 +182,57 @@
+             .content_store()
+             .write_record_soon(&record_name(&identity), bytes);
+     }
+-    checks.settle(Some(started.elapsed()));
++    checks.settle(ran.then(|| started.elapsed()));
++    let renders = device.shared().renders_in_place;
++    drop(device);
++    if renders {
++        run_render(weak);
++    }
+ }
+ 
++/// The check of rendering, on the check's thread after the first move's: each class in turn, a
++/// class whose first move did not pass unchecked (no texture there is in place), then the record
++/// of its kind.
++fn run_render(weak: crate::device::WeakDevice) {
++    let started = Instant::now();
++    let mut ran = false;
++    for class in PagesClass::ALL {
++        let Some(device) = weak.upgrade() else {
++            return;
++        };
++        if device.shared().in_place_render.verdict(class) != Verdict::Pending {
++            continue;
++        }
++        let verdict = match device.shared().in_place.verdict(class) {
++            Verdict::Passed => match render::check_class(&device, class) {
++                Some(verdict) => verdict,
++                // The process is exiting: nothing is kept.
++                None => return,
++            },
++            _ => Verdict::Unchecked,
++        };
++        device.shared().in_place_render.set(class, verdict);
++        device.shared().counts.render_check_ran(verdict);
++        ran = true;
++    }
++    let Some(device) = weak.upgrade() else {
++        return;
++    };
++    let checks = &device.shared().in_place_render;
++    let verdicts = checks.verdicts();
++    if ran && !checks.forced_failure() && !verdicts.contains(&Verdict::Pending) {
++        let identity = device.driver_identity();
++        let bytes = encode_of(&identity, CheckKind::Render, verdicts);
++        // A failed write leaves the verdicts to the device's life alone.
++        let _ = device
++            .shared()
++            .shader_cache
++            .content_store()
++            .write_record_soon(&record_name_of(&identity, CheckKind::Render), bytes);
++    }
++    checks.settle(ran.then(|| started.elapsed()));
++}
++
+ /// The verdict of `class` on `device`: every shape's rounds, until one fails. `None` where the
+ /// process is exiting.
+ fn check_class(device: &Device, class: PagesClass) -> Option<Verdict> {
+@@ -251,7 +314,7 @@
+     let settled = std::thread::scope(|scope| {
+         let builder = std::thread::Builder::new().name("m2v-in-place-writes".to_owned());
+         let writer = exit_guard::spawn_scoped(scope, builder, || {
+-            bytes.write_until(&pattern, &stop, &started, &written);
++            bytes.write_until(&pattern, &stop, &started, &written, |_| false);
+         });
+         if writer.is_err() {
+             return None;
+@@ -502,20 +565,25 @@
+     }
+ 
+     /// Write each byte once, the pattern's complement, at the stride, until `stop` or every byte
+-    /// is written; `started` once the first is. How many were written goes in `written`.
++    /// is written; `started` once the first is. How many were written goes in `written`. A byte
++    /// `skipped` names is passed over, counted as written: another thread writes it
++    /// (`render.rs`'s counted bytes).
+     fn write_until(
+         &self,
+         pattern: &Pattern,
+         stop: &AtomicBool,
+         started: &Barrier,
+         written: &AtomicU64,
++        skipped: impl Fn(u64) -> bool,
+     ) {
+         let stride = self.stride();
+         let mut n = 0;
+         while n < self.length && (n == 0 || !stop.load(Ordering::Acquire)) {
+             let offset = self.nth(n, stride);
+-            // SAFETY: as in `fill`; the round's thread does not touch the bytes meanwhile.
+-            unsafe { self.byte(offset).write_volatile(!pattern.at(offset)) };
++            if !skipped(offset) {
++                // SAFETY: as in `fill`; the round's thread does not touch the bytes meanwhile.
++                unsafe { self.byte(offset).write_volatile(!pattern.at(offset)) };
++            }
+             n += 1;
+             if n == 1 {
+                 started.wait();
+diff -ruN a/crates/metal2vulkan-runtime/src/tests/in_place.rs b/crates/metal2vulkan-runtime/src/tests/in_place.rs
+--- a/crates/metal2vulkan-runtime/src/tests/in_place.rs	2026-12-13 15:10:41
++++ b/crates/metal2vulkan-runtime/src/tests/in_place.rs	2026-12-14 10:08:46
+@@ -14,8 +14,9 @@
+ //! - **Its name** changes with every field of the driver's identity.
+ 
+ use crate::in_place::{
+-    decode, encode, in_place, record_name, DriverIdentity, InPlaceChecks, PagesClass, ShadowCause,
+-    Verdict, CHECK_VERSION,
++    decode, decode_of, encode, encode_of, in_place, in_place_rendering, record_name,
++    record_name_of, CheckKind, DriverIdentity, InPlaceChecks, PagesClass, ShadowCause, Verdict,
++    CHECK_VERSION, RENDER_CHECK_VERSION,
+ };
+ use metal2vulkan::device::HostPageTexturePolicy;
+ use metal2vulkan::metal::TextureUsage;
+@@ -246,4 +247,186 @@
+     });
+     assert_eq!(checks.took(), Some(Duration::from_millis(5)));
+     assert!(InPlaceChecks::new(true).forced_failure());
++}
++
++/// kebab hj-0015: on a device that renders in place, a render target that does not write through
++/// a shader is tried in place exactly where its class's first move and its class's check of
++/// rendering both passed, the check of rendering asked only after the first move passed; a
++/// render target that writes through a shader is a render target's shadow, neither check asked;
++/// every other usage decides as `in_place` does. On a device that does not, `in_place_rendering`
++/// is `in_place`, the check of rendering never asked.
++#[test]
++fn a_render_target_takes_both_checks_where_the_device_renders_in_place() {
++    let mut usages = each_usage();
++    usages.push(TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET);
++    usages.push(TextureUsage::RENDER_TARGET | TextureUsage::PIXEL_FORMAT_VIEW);
++    usages.push(TextureUsage::RENDER_TARGET | TextureUsage::SHADER_WRITE);
++    usages.push(TextureUsage::RENDER_TARGET | TextureUsage::SHADER_ATOMIC);
++    usages.push(TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE);
++    usages.push(
++        TextureUsage::SHADER_READ
++            | TextureUsage::SHADER_WRITE
++            | TextureUsage::RENDER_TARGET
++            | TextureUsage::PIXEL_FORMAT_VIEW
++            | TextureUsage::SHADER_ATOMIC,
++    );
++    usages.push(TextureUsage::empty());
++    for class in PagesClass::ALL {
++        for &usage in &usages {
++            for first in VERDICTS {
++                for render in VERDICTS {
++                    for renders in [false, true] {
++                        let asked = std::cell::Cell::new(false);
++                        let asked_render = std::cell::Cell::new(false);
++                        let decided = in_place_rendering(
++                            HostPageTexturePolicy::InPlace,
++                            usage,
++                            class,
++                            renders,
++                            |of| {
++                                assert_eq!(of, class);
++                                asked.set(true);
++                                first
++                            },
++                            |of| {
++                                assert_eq!(of, class);
++                                asked_render.set(true);
++                                render
++                            },
++                        );
++                        let target = usage.contains(TextureUsage::RENDER_TARGET);
++                        let writes = usage
++                            .intersects(TextureUsage::SHADER_WRITE | TextureUsage::SHADER_ATOMIC);
++                        let plain =
++                            in_place(HostPageTexturePolicy::InPlace, usage, class, |_| first);
++                        let expected = if !target || !renders || writes {
++                            plain.clone()
++                        } else {
++                            match (first, render) {
++                                (Verdict::Passed, Verdict::Passed) => Ok(()),
++                                (Verdict::Passed, Verdict::Pending) => {
++                                    Err(ShadowCause::RenderCheckPending(class))
++                                }
++                                (Verdict::Passed, Verdict::Failed) => {
++                                    Err(ShadowCause::RenderCheckFailed(class))
++                                }
++                                (Verdict::Passed, Verdict::Unchecked) => {
++                                    Err(ShadowCause::RenderUnchecked(class))
++                                }
++                                (Verdict::Pending, _) => Err(ShadowCause::CheckPending(class)),
++                                (Verdict::Failed, _) => Err(ShadowCause::CheckFailed(class)),
++                                (Verdict::Unchecked, _) => Err(ShadowCause::Unchecked(class)),
++                            }
++                        };
++                        let case = format!("{class:?} {usage:?} {first:?} {render:?} {renders}");
++                        assert_eq!(decided, expected, "{case}");
++                        let rendering = target && renders && !writes;
++                        assert_eq!(asked.get(), !writes && (!target || rendering), "{case}");
++                        assert_eq!(
++                            asked_render.get(),
++                            rendering && first == Verdict::Passed,
++                            "{case}"
++                        );
++                    }
++                }
++            }
++        }
++    }
++    // The exact form under the shadow policy, whatever else.
++    let decided = in_place_rendering(
++        HostPageTexturePolicy::Shadow,
++        TextureUsage::RENDER_TARGET,
++        PagesClass::Pointer,
++        true,
++        |_| Verdict::Passed,
++        |_| Verdict::Passed,
++    );
++    assert_eq!(decided, Err(ShadowCause::Exact));
++}
++
++/// kebab hj-0015: the three causes of a render target's shadow on a device that renders in place
++/// name themselves apart from each other and from every other cause.
++#[test]
++fn the_render_check_s_causes_name_themselves() {
++    let causes = [
++        ShadowCause::Exact,
++        ShadowCause::RenderTarget,
++        ShadowCause::CheckPending(PagesClass::Pointer),
++        ShadowCause::CheckFailed(PagesClass::Pointer),
++        ShadowCause::Unchecked(PagesClass::Pointer),
++        ShadowCause::RenderCheckPending(PagesClass::Pointer),
++        ShadowCause::RenderCheckFailed(PagesClass::Pointer),
++        ShadowCause::RenderUnchecked(PagesClass::Pointer),
++    ];
++    let words: Vec<String> = causes.iter().map(ShadowCause::words).collect();
++    for (at, word) in words.iter().enumerate() {
++        assert!(
++            words.iter().skip(at + 1).all(|other| other != word),
++            "{word}"
++        );
++    }
++    for word in &words[5..] {
++        assert!(word.contains("renders into it"), "{word}");
++        assert!(
++            word.contains("host pages imported by their pointer"),
++            "{word}"
++        );
++    }
++}
++
++/// kebab hj-0015: a record of the check of rendering reads back as one of its own kind alone,
++/// under its own name, and the first move's record is byte for byte what it was.
++#[test]
++fn a_render_record_is_a_kind_of_its_own() {
++    let identity = identity();
++    let verdicts = [Verdict::Passed, Verdict::Failed, Verdict::Unchecked];
++    let first = encode(&identity, verdicts);
++    let render = encode_of(&identity, CheckKind::Render, verdicts);
++    assert_eq!(encode_of(&identity, CheckKind::FirstMove, verdicts), first);
++    assert_eq!(
++        record_name_of(&identity, CheckKind::FirstMove),
++        record_name(&identity)
++    );
++    assert_ne!(
++        record_name_of(&identity, CheckKind::Render),
++        record_name(&identity)
++    );
++    assert_eq!(render.len(), first.len());
++    assert_ne!(render, first);
++    assert_eq!(
++        decode_of(&identity, CheckKind::Render, &render),
++        Some(verdicts)
++    );
++    assert_eq!(decode_of(&identity, CheckKind::FirstMove, &render), None);
++    assert_eq!(decode(&identity, &render), None);
++    assert_eq!(decode_of(&identity, CheckKind::Render, &first), None);
++    assert_eq!(
++        u32::from_le_bytes(render[8..12].try_into().unwrap()),
++        RENDER_CHECK_VERSION
++    );
++    // Another version of the render check, its checksum made to hold.
++    let mut version = render.clone();
++    version[8..12].copy_from_slice(&(RENDER_CHECK_VERSION + 1).to_le_bytes());
++    assert_eq!(
++        decode_of(&identity, CheckKind::Render, &rechecked(version)),
++        None
++    );
++    // The first move's record of this identity, written before hj-0015, still reads: its digest
++    // is the tag, version and fields it always hashed.
++    let mut hash = Sha256::new();
++    hash.update(b"metal2vulkan in-place check record\0");
++    hash.update(b"first move\0");
++    hash.update(CHECK_VERSION.to_le_bytes());
++    hash.update(metal2vulkan::cache::RUNTIME_VERSION.to_le_bytes());
++    hash.update(identity.vendor_id.to_le_bytes());
++    hash.update(identity.device_id.to_le_bytes());
++    hash.update(identity.driver_version.to_le_bytes());
++    hash.update(identity.driver_id.to_le_bytes());
++    for text in [&identity.driver_name, &identity.driver_info] {
++        hash.update((text.len() as u64).to_le_bytes());
++        hash.update(text.as_bytes());
++    }
++    hash.update(identity.device_uuid);
++    let digest: [u8; 32] = hash.finalize().into();
++    assert_eq!(identity.digest_of(CheckKind::FirstMove), digest);
+ }
+diff -ruN a/crates/metal2vulkan-runtime/src/texture/in_place_image.rs b/crates/metal2vulkan-runtime/src/texture/in_place_image.rs
+--- a/crates/metal2vulkan-runtime/src/texture/in_place_image.rs	2026-12-13 15:10:41
++++ b/crates/metal2vulkan-runtime/src/texture/in_place_image.rs	2026-12-14 10:08:44
+@@ -36,6 +36,7 @@
+ };
+ use crate::buffer::InPlaceWatch;
+ use crate::buffer_texture::Texels;
++use crate::device::functions::Vk;
+ use crate::device::lock;
+ use crate::error::{vulkan, Error, RuntimeGap};
+ use crate::image_plan::{ImageFacts, ImagePlan};
+@@ -62,6 +63,33 @@
+     pub(crate) fn settle_in_place(&self) -> Option<Result<(), Error>> {
+         match &self.0.storage {
+             Storage::Alias { image, .. } => Some(image.settle()),
++            _ => None,
++        }
++    }
++
++    /// The `VkImage` of the texture's image in place now, its format and its usage: what the
++    /// device's check of rendering (`in_place_check/render.rs`) records its passes on. `None`
++    /// where the texture is no image aliasing its bytes.
++    pub(crate) fn in_place_raw(&self) -> Option<(vk::Image, vk::Format, vk::ImageUsageFlags)> {
++        match &self.0.storage {
++            Storage::Alias { image, .. } => {
++                let plan = image.plan();
++                Some((image.raw.get(), plan.format.into(), plan.usage.into()))
++            }
++            _ => None,
++        }
++    }
++
++    /// Record `record` after the first move of the texture's image in place, in one internal
++    /// submission the call waits for (`Image::submit_copy`): the device's check of rendering's
++    /// round, its commands on the image in `GENERAL`. `None` where the texture is no image
++    /// aliasing its bytes.
++    pub(crate) fn submit_in_place(
++        &self,
++        record: impl FnOnce(&Vk, vk::CommandBuffer),
++    ) -> Option<Result<(), Error>> {
++        match &self.0.storage {
++            Storage::Alias { image, .. } => Some(image.submit_copy(record)),
+             _ => None,
+         }
+     }
+diff -ruN a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+--- a/crates/metal2vulkan-runtime/src/texture.rs	2026-12-13 15:10:41
++++ b/crates/metal2vulkan-runtime/src/texture.rs	2026-12-14 10:08:43
+@@ -2255,16 +2255,34 @@
+                             true => Verdict::Passed,
+                             false => self.in_place_verdict(class),
+                         };
+-                        match in_place::in_place(policy, usage, class, verdict) {
++                        // A render target too, on a device that renders in place where its
++                        // check of rendering passed (`in_place.rs`); the check's own render
++                        // targets whatever the verdict.
++                        let renders = checking || self.shared().renders_in_place;
++                        let render_verdict = |class| match checking {
++                            true => Verdict::Passed,
++                            false => self.in_place_render_verdict(class),
++                        };
++                        let decided = in_place::in_place_rendering(
++                            policy,
++                            usage,
++                            class,
++                            renders,
++                            verdict,
++                            render_verdict,
++                        );
++                        match decided {
+                             Ok(()) => {
+                                 match self
+                                     .in_place_image(&plan, descriptor, &texels, class, &facts)?
+                                 {
+                                     Ok((image, pitched)) => {
+                                         if !checking {
+-                                            self.shared()
+-                                                .counts
+-                                                .host_texture_in_place(class, pitched);
++                                            let counts = &self.shared().counts;
++                                            counts.host_texture_in_place(class, pitched);
++                                            if usage.contains(TextureUsage::RENDER_TARGET) {
++                                                counts.host_render_target_in_place();
++                                            }
+                                         }
+                                         return Ok(Storage::Alias { image, texels });
+                                     }
+diff -ruN a/crates/metal2vulkan-runtime/src/work_counts.rs b/crates/metal2vulkan-runtime/src/work_counts.rs
+--- a/crates/metal2vulkan-runtime/src/work_counts.rs	2026-12-13 15:17:34
++++ b/crates/metal2vulkan-runtime/src/work_counts.rs	2026-12-14 10:08:45
+@@ -335,6 +335,12 @@
+     in_place_checks_failed: AtomicU64,
+     in_place_checks_unchecked: AtomicU64,
+     in_place_checks_recalled: AtomicU64,
++    host_render_targets_in_place: AtomicU64,
++    render_checks_run: AtomicU64,
++    render_checks_passed: AtomicU64,
++    render_checks_failed: AtomicU64,
++    render_checks_unchecked: AtomicU64,
++    render_checks_recalled: AtomicU64,
+     fresh_page_buffers_made: AtomicU64,
+     fresh_page_bytes: AtomicU64,
+     new_buffer_bytes_cleared: AtomicU64,
+@@ -2232,7 +2238,10 @@
+         use crate::in_place::ShadowCause as C;
+         let counter = match cause {
+             C::Exact => &self.host_texture_shadows_exact,
+-            C::RenderTarget => &self.host_texture_shadows_render_target,
++            C::RenderTarget
++            | C::RenderCheckPending(_)
++            | C::RenderCheckFailed(_)
++            | C::RenderUnchecked(_) => &self.host_texture_shadows_render_target,
+             C::ShaderWrite => &self.host_texture_shadows_shader_write,
+             C::CheckPending(_) => &self.host_texture_shadows_check_pending,
+             C::CheckFailed(_) => &self.host_texture_shadows_check_failed,
+@@ -2260,6 +2269,30 @@
+         (self.in_place_checks_recalled).fetch_add(1, Ordering::Relaxed);
+     }
+ 
++    /// Of the textures `host_texture_in_place` counts, one whose usage renders into it
++    /// (`in_place.rs`'s render targets).
++    pub(crate) fn host_render_target_in_place(&self) {
++        (self.host_render_targets_in_place).fetch_add(1, Ordering::Relaxed);
++    }
++
++    /// The device's check of rendering into an image over host pages answered `verdict` for a
++    /// class (`in_place_check.rs`), a class whose first move did not pass among them.
++    pub(crate) fn render_check_ran(&self, verdict: crate::in_place::Verdict) {
++        use crate::in_place::Verdict as V;
++        self.render_checks_run.fetch_add(1, Ordering::Relaxed);
++        let counter = match verdict {
++            V::Passed => &self.render_checks_passed,
++            V::Failed => &self.render_checks_failed,
++            V::Unchecked | V::Pending => &self.render_checks_unchecked,
++        };
++        counter.fetch_add(1, Ordering::Relaxed);
++    }
++
++    /// A class's verdict of rendering was read from the record of an earlier check.
++    pub(crate) fn render_check_recalled(&self) {
++        (self.render_checks_recalled).fetch_add(1, Ordering::Relaxed);
++    }
++
+     /// A buffer was made in `bytes` of fresh pages it imported, which read zero unwritten
+     /// (`fresh_pages.rs`).
+     pub(crate) fn fresh_page_buffer_made(&self, bytes: u64) {
+@@ -4564,7 +4597,9 @@
+     /// (`HostPageTexturePolicy::Shadow`).
+     pub host_texture_shadows_exact: u64,
+     /// Textures over host pages made shadows because their usage renders into them
+-    /// (`RenderTarget`, whatever else it holds; an `Unknown` usage among them).
++    /// (`RenderTarget`, whatever else it holds; an `Unknown` usage among them): on a device that
++    /// renders such textures in place, those that also write through a shader, and those of a
++    /// class whose check of rendering has not answered, failed or made no image.
+     pub host_texture_shadows_render_target: u64,
+     /// Textures over host pages made shadows because their usage writes them through a shader
+     /// (`ShaderWrite` or `ShaderAtomic`) and does not render into them.
+@@ -4616,6 +4651,22 @@
+     /// Classes whose verdict was read from the record of an earlier check of the same driver,
+     /// device and runtime: no check ran for them.
+     pub in_place_checks_recalled: u64,
++    /// Of `host_textures_in_place`, those whose usage renders into them: render targets in place
++    /// on a device that renders so (`DeviceOptions::in_place_render_targets`).
++    pub host_render_targets_in_place: u64,
++    /// Classes of host pages the device's check of rendering into an image over them answered
++    /// for in this process: `render_checks_passed`, `render_checks_failed` and
++    /// `render_checks_unchecked` together (a class whose first move did not pass is unchecked).
++    pub render_checks_run: u64,
++    /// Of `render_checks_run`, those whose every pass, clear and copy left every byte beside the
++    /// texels as the CPU wrote it.
++    pub render_checks_passed: u64,
++    /// Of `render_checks_run`, those that found a byte changed (or were made to fail).
++    pub render_checks_failed: u64,
++    /// Of `render_checks_run`, those that rendered into no image of the class.
++    pub render_checks_unchecked: u64,
++    /// Classes whose verdict of rendering was read from the record of an earlier check.
++    pub render_checks_recalled: u64,
+     /// Buffers of the runtime's own made in fresh anonymous pages imported by their pointer
+     /// (`VK_EXT_external_memory_host`), which read zero with nothing written: host-visible ones
+     /// longer than half a pooled block, not of a heap, where the device takes such pages. A
+@@ -5628,6 +5679,13 @@
+             in_place_checks_failed: counters.in_place_checks_failed.load(Ordering::Relaxed),
+             in_place_checks_unchecked: counters.in_place_checks_unchecked.load(Ordering::Relaxed),
+             in_place_checks_recalled: counters.in_place_checks_recalled.load(Ordering::Relaxed),
++            host_render_targets_in_place: (counters.host_render_targets_in_place)
++                .load(Ordering::Relaxed),
++            render_checks_run: counters.render_checks_run.load(Ordering::Relaxed),
++            render_checks_passed: counters.render_checks_passed.load(Ordering::Relaxed),
++            render_checks_failed: counters.render_checks_failed.load(Ordering::Relaxed),
++            render_checks_unchecked: counters.render_checks_unchecked.load(Ordering::Relaxed),
++            render_checks_recalled: counters.render_checks_recalled.load(Ordering::Relaxed),
+             fresh_page_buffers_made: counters.fresh_page_buffers_made.load(Ordering::Relaxed),
+             fresh_page_bytes: counters.fresh_page_bytes.load(Ordering::Relaxed),
+             new_buffer_bytes_cleared: counters.new_buffer_bytes_cleared.load(Ordering::Relaxed),
