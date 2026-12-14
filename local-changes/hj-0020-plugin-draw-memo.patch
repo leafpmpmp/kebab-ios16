@@ -1,0 +1,84 @@
+diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-14 16:56:02
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-14 17:47:42
+@@ -2268,6 +2268,21 @@
+   if(rest && at>0 && (size_t)at<sizeof text)snprintf(text+at,sizeof text-(size_t)at," +%llu",rest);
+   row("%s",text);
+  }
++ // kebab hj-0020: the runtime's counts of what draws did again and what they found as before, rows 48 and 49 (the kernel's
++ // table holds 64 since kebab 0099), each divided by row 0's draws (D). DM, what a draw settles: bind shapes made (sm), found
++ // among those its pipeline state settled lately (sf), settings and draw state taken from an earlier draw (su), variants and
++ // plans settled (st), VkPipelines looked up by key (gl), stage tables read (tr), of them in part (tp). DN, what it binds, notes
++ // and records: live sampler states taken (as), texture views worked out (bv), no-copy buffers' pages looked at, each under a
++ // lock (nl), argument tables retained (ar), draws noted as before (na), state commands recorded (rs), set 0 writes pushed (pw).
++ if(gDevice) {
++  uint64_t dm[NMB_DRAW_MEMO]={};
++  if(nmb_device_draw_memo(gDevice,dm)) {
++   row("DM sm%llu sf%llu su%llu st%llu gl%llu tr%llu tp%llu",(unsigned long long)dm[0],(unsigned long long)dm[1],
++    (unsigned long long)dm[2],(unsigned long long)dm[3],(unsigned long long)dm[4],(unsigned long long)dm[5],(unsigned long long)dm[6]);
++   row("DN as%llu bv%llu nl%llu ar%llu na%llu rs%llu pw%llu",(unsigned long long)dm[7],(unsigned long long)dm[8],
++    (unsigned long long)dm[9],(unsigned long long)dm[10],(unsigned long long)dm[11],(unsigned long long)dm[12],(unsigned long long)dm[13]);
++  }
++ }
+ #if HOUJI_GPU_CPU_PROFILE
+  // hj-0019: the sampler's progress and folder (rows 48 on; the kernel's table holds 64 since kebab 0099).
+  {
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-14 13:14:31
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-14 17:47:42
+@@ -94,6 +94,12 @@
+ // (kebab hj-0018) color attachments whose DontCare load was kept as a Load and their pixels, those cleared to zero and theirs.
+ enum { NMB_DRAW_PATHS = 28 };
+ bool nmb_device_draw_paths(const NmbDevice *, uint64_t out[NMB_DRAW_PATHS]);
++// kebab hj-0020: what draws settled, bound, noted and recorded again, and what they found as before, from the runtime's work
++// counts, 14 words: bind shapes made, found and reused, draws settled, pipelines looked up, stage tables read and read in part;
++// argument samplers taken, bind views worked out, no-copy lies read, argument tables retained, commands noted as before, draw
++// states recorded, set 0 writes pushed.
++enum { NMB_DRAW_MEMO = 14 };
++bool nmb_device_draw_memo(const NmbDevice *, uint64_t out[NMB_DRAW_MEMO]);
+ // kebab hj-0010: the 2D engine's work from the runtime's work counts, NMB_COPY_COUNTS words: the units its copy sites recorded
+ // (vkCmdCopyBuffer blocks, texels copied, fill words, blit texels; image clears none), calls at places past the sites kept, sites
+ // used; attachments cleared as a pass's first instance began, and their pixels; texels first copied into large surfaces' shadows
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-14 13:14:31
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-14 17:47:42
+@@ -647,6 +647,39 @@
+     })
+ }
+ 
++/// kebab hj-0020: what the device's draws settled, bound, noted and recorded again, and what they found as before, from its
++/// work counts, into the caller's 14 words (NMB_DRAW_MEMO in the header gives the order). `Device::work_counts` first lowers
++/// what open render encoders logged, as for `nmb_device_draw_paths`.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_device_draw_memo(device: *const NmbDevice, out: *mut u64) -> bool {
++    guard(false, || {
++        if out.is_null() {
++            return Err("null draw memo".into());
++        }
++        // SAFETY: the header's 14 words.
++        let out = unsafe { std::slice::from_raw_parts_mut(out, 14) };
++        let w = get(device)?.0.work_counts();
++        let values = [
++            w.draw_shapes_made,
++            w.draw_shapes_found,
++            w.draw_shapes_reused,
++            w.draws_settled,
++            w.graphics_pipelines_looked_up,
++            w.stage_tables_read,
++            w.stage_tables_read_in_part,
++            w.argument_samplers_taken,
++            w.bind_views_worked_out,
++            w.no_copy_lies_read,
++            w.argument_tables_retained,
++            w.commands_noted_as_before,
++            w.draw_states_recorded,
++            w.set_zero_writes_pushed,
++        ];
++        out.copy_from_slice(&values);
++        Ok(true)
++    })
++}
++
+ /// kebab hj-0003: how the device made textures over buffers and host pages, from its work counts, into the caller's
+ /// NMB_TEXTURE_PATHS words (the header gives the order; hj-0015 adds the last six). `Device::work_counts` first lowers what open
+ /// render encoders logged.
