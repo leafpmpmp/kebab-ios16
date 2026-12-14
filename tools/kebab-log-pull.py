@@ -12,7 +12,9 @@ the pieces are merged. The file is written only when the whole stream is there; 
 missing ranges are printed with the request to send for each.
 
 The file goes to OUT/<its path under /private/var/db/diagnostics/ or /private/var/db/uuidtext/>, the
-layout of a .logarchive. Nothing of its contents is printed.
+layout of a .logarchive. The plug-in's CPU sampler file (kebab 0099: a path under /private/var/ ending in
+/m2v/cpu-profile.log or /m2v-houji-backboardd/cpu-profile.log) goes to OUT/cpu-profile.log. Nothing of its
+contents is printed.
 
 usage: kebab-log-pull.py LOG --path PATH --out DIR
 """
@@ -24,6 +26,8 @@ import zlib
 from pathlib import Path
 
 ROOTS = ('/private/var/db/diagnostics/', '/private/var/db/uuidtext/')
+PROFILE_UNDER = '/private/var/'                         # kebab 0099
+PROFILE_ENDS = ('/m2v/cpu-profile.log', '/m2v-houji-backboardd/cpu-profile.log')
 START = re.compile(r'KEBAB LOG: (/\S+): file (\d+) bytes, ')
 END = re.compile(r'KEBAB LOG: end (/\S+): stream (\d+) bytes, sent (\d+)\.\.(\d+), (\d+) lines, crc32 ([0-9a-f]{8});(.*)$')
 DATA = re.compile(r'KEBAB LOG (\d+) ([A-Za-z0-9+/=]+)\s*$')
@@ -37,8 +41,10 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     relative = next((args.path[len(r):] for r in ROOTS if args.path.startswith(r)), None)
-    if not relative or '..' in relative.split('/'):
-        sys.exit(f'{args.path}: not under {" or ".join(ROOTS)}')
+    if relative is None and args.path.startswith(PROFILE_UNDER) and args.path.endswith(PROFILE_ENDS):
+        relative = 'cpu-profile.log'
+    if not relative or '..' in args.path.split('/'):
+        sys.exit(f'{args.path}: not under {" or ".join(ROOTS)}, nor the plug-in\'s cpu-profile.log')
 
     pieces = {}             # stream offset -> bytes, from every request
     refusal = None          # the kernel's last refusal, shown if no request finished

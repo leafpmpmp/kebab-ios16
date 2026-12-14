@@ -1,0 +1,68 @@
+diff -ruN a/bsd/dev/kebab_log_pull.c b/bsd/dev/kebab_log_pull.c
+--- a/bsd/dev/kebab_log_pull.c	2026-12-14 17:00:57.874597935 +0800
++++ b/bsd/dev/kebab_log_pull.c	2026-12-14 17:00:57.875189543 +0800
+@@ -16,6 +16,10 @@
+  * be found, so each compressed chunk set is unpacked, overwritten and sent unpacked ("bv4-"): what is
+  * sent is longer than the file, and offsets count what is sent. A log file that cannot be followed
+  * chunk by chunk is not sent past that point.
++ *
++ * kebab 0099: LOGGET also sends hj-0019's CPU sampler file, cpu-profile.log, from the plug-in's cache folder:
++ * a path under /private/var/ ending in /m2v/cpu-profile.log or /m2v-houji-backboardd/cpu-profile.log, as the
++ * plug-in's PD telemetry rows name it. It is sent as it is, overwritten as any other file.
+  */
+ #include <sys/param.h>
+ #include <sys/types.h>
+@@ -56,6 +60,29 @@
+ 
+ static const char *const roots[] = { "/private/var/db/diagnostics/", "/private/var/db/uuidtext/" };
+ 
++/* kebab 0099: hj-0019's CPU sampler file, in backboardd's plug-in cache folder */
++static const char profile_under[] = "/private/var/";
++static const char *const profile_ends[] = { "/m2v/cpu-profile.log", "/m2v-houji-backboardd/cpu-profile.log" };
++
++static bool
++profile_path(const char *path, size_t length)
++{
++	const size_t under = sizeof(profile_under) - 1;
++
++	if (length <= under || memcmp(path, profile_under, under) != 0) {
++		return false;
++	}
++	for (unsigned e = 0; e < sizeof(profile_ends) / sizeof(profile_ends[0]); e++) {
++		size_t n = strlen(profile_ends[e]);
++
++		/* the end's first '/' may be the last of /private/var/ */
++		if (length >= under - 1 + n && memcmp(path + length - n, profile_ends[e], n) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ /* the request, copied out of the console's buffer by kebab_log_pull_arm() */
+ static char asked_path[PATH_MOST];
+ static uint64_t asked_offset, asked_length;
+@@ -149,8 +176,9 @@
+ 			under = true;
+ 		}
+ 	}
+-	if (!under) {
+-		asked_wrong = "the path is not under /private/var/db/diagnostics/ or /private/var/db/uuidtext/";
++	if (!under && !profile_path(path, path_length)) {
++		asked_wrong = "the path is not under /private/var/db/diagnostics/ or /private/var/db/uuidtext/, nor a "
++		    "cpu-profile.log in an m2v folder under /private/var/";
+ 		return;
+ 	}
+ 	memcpy(asked_path, path, path_length);
+diff -ruN a/iokit/Kernel/arm/KebabGpuAccelOpens.h b/iokit/Kernel/arm/KebabGpuAccelOpens.h
+--- a/iokit/Kernel/arm/KebabGpuAccelOpens.h	2026-12-14 17:00:57.874573773 +0800
++++ b/iokit/Kernel/arm/KebabGpuAccelOpens.h	2026-12-14 17:00:57.875167427 +0800
+@@ -69,7 +69,7 @@
+ enum {
+     KGA_TABLE_PAIR = 0x8000u,           /* 0x8000|(a<<7)|b: two characters, b 0 for none */
+     KGA_TABLE_ROW = 0xc000u,            /* 0xc000|row: a row starts */
+-    KGA_TABLE_ROWS = 48,
++    KGA_TABLE_ROWS = 64,                /* kebab 0099: 48 before; hj-0019's sampler rows follow row 47 */
+     KGA_TABLE_CHARS = 90,
+     KGA_REFUSALS = 16,
+     KGA_REFUSAL_CPU_MAP = 0x100u,       /* clientMemoryForType()'s refusal, not a method */
