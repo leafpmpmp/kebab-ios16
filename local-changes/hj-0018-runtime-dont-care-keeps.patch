@@ -1,0 +1,460 @@
+diff -ruN -x target a/crates/metal2vulkan-runtime/src/clear_reach.rs b/crates/metal2vulkan-runtime/src/clear_reach.rs
+--- a/crates/metal2vulkan-runtime/src/clear_reach.rs	2026-12-14 13:08:46.357154107 +0800
++++ b/crates/metal2vulkan-runtime/src/clear_reach.rs	2026-12-14 13:13:19.113646754 +0800
+@@ -501,6 +501,23 @@
+ }
+ 
+ impl DrawnTiles {
++    /// kebab hj-0018: the pixels of a render area of `extent` the reached tiles cover, each tile
++    /// clipped to it.
++    pub(super) fn pixels(&self, extent: [u32; 2]) -> u64 {
++        let mut pixels = 0;
++        for ty in 0..self.rows {
++            for tx in 0..self.per_row {
++                if self.contains(tx, ty) {
++                    let [x, y] = [tx * self.tile[0], ty * self.tile[1]];
++                    let width = (extent[0].saturating_sub(x)).min(self.tile[0]);
++                    let height = (extent[1].saturating_sub(y)).min(self.tile[1]);
++                    pixels += u64::from(width) * u64::from(height);
++                }
++            }
++        }
++        pixels
++    }
++
+     /// Whether no tile is reached.
+     pub(super) fn is_empty(&self) -> bool {
+         self.words.iter().all(|&w| w == 0)
+@@ -881,6 +898,38 @@
+         assert_eq!(DrawnArea::unbounded().covered_tiles(), None);
+     }
+ 
++    /// kebab hj-0018: the pixels the reached tiles cover, each clipped to the render area.
++    #[test]
++    fn drawn_tiles_pixels_are_their_tiles_clipped_to_the_area() {
++        let rect = |x: i32, y: i32, w: u32, h: u32| vk::Rect2D {
++            offset: vk::Offset2D { x, y },
++            extent: vk::Extent2D {
++                width: w,
++                height: h,
++            },
++        };
++        let tile = [32u32, 16];
++        let extent = [100u32, 70];
++        let cases = [
++            // One whole tile inside the area.
++            (vec![rect(40, 20, 10, 10)], 32 * 16),
++            // The last tile, clipped to 4 by 6.
++            (vec![rect(96, 64, 4, 6)], 4 * 6),
++            // Opposite corners: a whole tile and the clipped last one.
++            (vec![rect(0, 0, 1, 1), rect(99, 69, 1, 1)], 32 * 16 + 4 * 6),
++            // The last column, clipped to 4 wide: five tiles, the last of them 6 high.
++            (vec![rect(97, 0, 3, 70)], 4 * (16 * 4 + 6)),
++        ];
++        for (case, (rects, pixels)) in cases.iter().enumerate() {
++            let mut area = DrawnArea::default();
++            area.add(rects);
++            let tiles = area
++                .tiles_of(tile, extent)
++                .expect("some tiles, not every one");
++            assert_eq!(tiles.pixels(extent), *pixels as u64, "case {case}");
++        }
++    }
++
+     /// The tiles a pass's rectangles reach are the tiles each overlaps, whether one of them
+     /// reaches every tile (no grid made) or none does: checked tile by tile.
+     #[test]
+diff -ruN -x target a/crates/metal2vulkan-runtime/src/device/adopt.rs b/crates/metal2vulkan-runtime/src/device/adopt.rs
+--- a/crates/metal2vulkan-runtime/src/device/adopt.rs	2026-12-14 13:08:58.549101792 +0800
++++ b/crates/metal2vulkan-runtime/src/device/adopt.rs	2026-12-14 13:13:18.765112343 +0800
+@@ -332,6 +332,7 @@
+             pipeline_records: raw.pipeline_records,
+             fail_in_place_check: false,
+             in_place_render_targets: false,
++            dont_care_loads_keep: false,
+             announce_each: raw.announce_each,
+             lowering_refuses: raw.lowering_refuses,
+             view_reinterpretation,
+diff -ruN -x target a/crates/metal2vulkan-runtime/src/device/create.rs b/crates/metal2vulkan-runtime/src/device/create.rs
+--- a/crates/metal2vulkan-runtime/src/device/create.rs	2026-12-14 13:08:58.656101333 +0800
++++ b/crates/metal2vulkan-runtime/src/device/create.rs	2026-12-14 13:13:18.765040839 +0800
+@@ -193,6 +193,17 @@
+     /// for the CPU, so a consumer that cannot say leaves it off. No Metal counterpart.
+     #[doc(hidden)]
+     pub in_place_render_targets: bool,
++    /// Let each device take a color attachment's `DontCare` load as a `Load`, keeping its texels,
++    /// where the pass stores the attachment and its texture renders straight into its own image
++    /// (`render_pass.rs`'s `keeps_dont_care`; kebab hj-0018): for a driver that renders every pass
++    /// straight to memory (Turnip under `TU_DEBUG=sysmem`), where a `Load` records nothing and the
++    /// clear that stands for Metal's answer is a pass over every byte. Off by default: such a load
++    /// clears to zero the tiles a draw reaches, as an Apple GPU leaves them (`clear_reach.rs`).
++    /// Metal leaves the texels undefined, so a load that keeps them is Metal's too, a GPU's that
++    /// does not render in tiles; a program that reads them as zero sees what the pass found. No
++    /// Metal counterpart.
++    #[doc(hidden)]
++    pub dont_care_loads_keep: bool,
+     /// Where each device hands its pipeline records: one [`PipelineRecord`](crate::PipelineRecord)
+     /// per pipeline state creation that made its state (compute, render, mesh render and tile
+     /// render, and the additional-binary-functions forms; and the one-sample or factor-scaling
+@@ -232,6 +243,7 @@
+             record_executions,
+             fail_in_place_check,
+             in_place_render_targets,
++            dont_care_loads_keep,
+             pipeline_records,
+         } = self;
+         f.debug_struct("DeviceOptions")
+@@ -259,6 +271,7 @@
+             .field("record_executions", record_executions)
+             .field("fail_in_place_check", fail_in_place_check)
+             .field("in_place_render_targets", in_place_render_targets)
++            .field("dont_care_loads_keep", dont_care_loads_keep)
+             .field(
+                 "pipeline_records",
+                 &pipeline_records.as_ref().map(|_| "hook"),
+@@ -1557,6 +1570,7 @@
+         pipeline_records: options.pipeline_records.clone(),
+         fail_in_place_check: options.fail_in_place_check,
+         in_place_render_targets: options.in_place_render_targets,
++        dont_care_loads_keep: options.dont_care_loads_keep,
+         view_reinterpretation,
+         generated_commands,
+         host_image_copy,
+@@ -1697,6 +1711,7 @@
+         record_executions,
+         fail_in_place_check,
+         in_place_render_targets,
++        dont_care_loads_keep,
+         pipeline_records: _,
+     } = a;
+     *policy == b.policy
+@@ -1719,6 +1734,7 @@
+         && *record_executions == b.record_executions
+         && *fail_in_place_check == b.fail_in_place_check
+         && *in_place_render_targets == b.in_place_render_targets
++        && *dont_care_loads_keep == b.dont_care_loads_keep
+ }
+ 
+ /// The group of `made` for `options`: the live one, or a new one on a new instance. Its index.
+diff -ruN -x target a/crates/metal2vulkan-runtime/src/device/mod.rs b/crates/metal2vulkan-runtime/src/device/mod.rs
+--- a/crates/metal2vulkan-runtime/src/device/mod.rs	2026-12-14 13:08:58.937100127 +0800
++++ b/crates/metal2vulkan-runtime/src/device/mod.rs	2026-12-14 13:13:18.765367557 +0800
+@@ -318,6 +318,9 @@
+     /// It renders into textures over host pages in place where that check passed
+     /// (`DeviceOptions::in_place_render_targets`).
+     pub(crate) renders_in_place: bool,
++    /// It takes a stored color attachment's `DontCare` load as a `Load`, keeping its texels
++    /// (`DeviceOptions::dont_care_loads_keep`, `render_pass.rs`'s `keeps_dont_care`).
++    pub(crate) keeps_dont_care_loads: bool,
+     /// How no-copy buffers import host memory, or why they are refused.
+     pub(super) host_import: Result<Importer, metal2vulkan::error::Unsupported>,
+     /// Whether the device imports a pointer to shared memory, once asked
+@@ -1195,6 +1198,9 @@
+     /// It renders into textures over host pages in place where its check of that passed
+     /// (`DeviceOptions::in_place_render_targets`).
+     pub(super) in_place_render_targets: bool,
++    /// It takes a stored color attachment's `DontCare` load as a `Load`
++    /// (`DeviceOptions::dont_care_loads_keep`).
++    pub(super) dont_care_loads_keep: bool,
+     /// Its views may reinterpret an image's components ([`DeviceShared`]'s field), outside
+     /// `enabled`'s vocabulary.
+     pub(super) view_reinterpretation: bool,
+@@ -1272,6 +1278,7 @@
+             pipeline_records,
+             fail_in_place_check,
+             in_place_render_targets,
++            dont_care_loads_keep,
+             view_reinterpretation,
+             generated_commands,
+             host_image_copy,
+@@ -1858,6 +1865,7 @@
+             in_place: crate::in_place::InPlaceChecks::new(fail_in_place_check),
+             in_place_render: crate::in_place::InPlaceChecks::new(fail_in_place_check),
+             renders_in_place: in_place_render_targets,
++            keeps_dont_care_loads: dont_care_loads_keep,
+             host_import,
+             shared_pointer_imports: OnceLock::new(),
+             extended_dynamic_state,
+diff -ruN -x target a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs	2026-12-14 13:09:00.374093962 +0800
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs	2026-12-14 13:13:19.104646805 +0800
+@@ -757,6 +757,9 @@
+     /// (`render.rs`), announces it ([`degrade_clear_conversion`]). `None` elsewhere: such a
+     /// clear's note is announced as the pass is laid out ([`layout`]).
+     pub(super) withheld_clear: Option<[f64; 4]>,
++    /// kebab hj-0018: the descriptor's load was `DontCare`, taken as `Load` on a device that
++    /// keeps such a load's texels ([`keeps_dont_care`]); the encoder counts it as it ends.
++    pub(super) kept_dont_care: bool,
+ }
+ 
+ impl std::fmt::Debug for ColorTarget {
+@@ -781,6 +784,7 @@
+             .field("stand_in", &self.stand_in)
+             .field("planes", &self.planes)
+             .field("withheld_clear", &self.withheld_clear)
++            .field("kept_dont_care", &self.kept_dont_care)
+             .finish()
+     }
+ }
+@@ -1295,9 +1299,44 @@
+     (load, store)
+ }
+ 
++/// kebab hj-0018: whether a pass takes a color attachment's `DontCare` load as a `Load` on a
++/// device that keeps such a load's texels (`keep`, `DeviceOptions::dont_care_loads_keep`): a
++/// `DontCare` load of an attachment the pass stores (`Store`, `StoreAndMultisampleResolve`; an
++/// `Unknown` store is the encoder's to decide later, and is not taken), of a texture that renders
++/// straight into its own image (`direct`, [`renders_direct`]). Metal leaves such a load's texels
++/// undefined; an Apple GPU zeroes the tiles a draw touches (`clear_reach.rs`), which the runtime
++/// does by a clear, and a GPU that renders straight to memory keeps them, as a `Load` does.
++fn keeps_dont_care(keep: bool, load: LoadAction, store: StoreAction, direct: bool) -> bool {
++    keep && load == LoadAction::DontCare && super::clear_reach::stores(store) && direct
++}
++
++/// Whether `color`'s texture renders straight into its own image: an image of its own, not a
++/// buffer's bytes, rendered through no shadow, not memoryless and not a two-plane YCbCr texture,
++/// each of which loads by a path of its own ([`keeps_dont_care`]).
++fn renders_direct(color: &RenderPassColorAttachmentDescriptor) -> bool {
++    color.texture.as_ref().is_some_and(|texture| {
++        !memoryless(texture)
++            && !ycbcr_renders(texture.pixel_format())
++            && !texture.over_buffer()
++            && texture.shadow().is_none()
++    })
++}
++
++/// Whether a pass on a device that keeps `DontCare` loads' texels (`keep`) takes `color`'s load
++/// as a `Load` ([`keeps_dont_care`]).
++fn kept_dont_care(keep: bool, color: &RenderPassColorAttachmentDescriptor) -> bool {
++    keep && keeps_dont_care(
++        keep,
++        color.load_action,
++        color.store_action,
++        renders_direct(color),
++    )
++}
++
+ /// Whether [`layout`] takes any of `descriptor`'s load or store actions as another one
+-/// ([`taken_actions`]), which alone needs a descriptor of its own.
+-fn takes_other_actions(descriptor: &RenderPassDescriptor) -> bool {
++/// ([`taken_actions`]), which alone needs a descriptor of its own; a color attachment's
++/// `DontCare` load as a `Load` on a device that keeps such a load's texels (`keep`).
++fn takes_other_actions(descriptor: &RenderPassDescriptor, keep: bool) -> bool {
+     let d = &descriptor.depth_attachment;
+     let s = &descriptor.stencil_attachment;
+     let moves = |texture: &Option<Texture>, load: LoadAction, store: StoreAction| {
+@@ -1309,7 +1348,7 @@
+         || descriptor
+             .color_attachments
+             .iter()
+-            .any(|c| moves(&c.texture, c.load_action, c.store_action))
++            .any(|c| moves(&c.texture, c.load_action, c.store_action) || kept_dont_care(keep, c))
+ }
+ 
+ /// A memoryless attachment's load and store actions in place, as it renders under them
+@@ -1323,8 +1362,9 @@
+ /// `descriptor` with each attachment's load and store actions as the pass takes them: a depth
+ /// attachment's `CustomSampleDepthStore` as `Store` (a probe: Metal stores the same samples, with
+ /// custom sample positions and without), then a memoryless attachment's as
+-/// [`memoryless_actions`] gives them.
+-fn taken_actions(descriptor: &RenderPassDescriptor) -> RenderPassDescriptor {
++/// [`memoryless_actions`] gives them, and on a device that keeps `DontCare` loads' texels
++/// (`keep`) such a color load as `Load` ([`keeps_dont_care`]).
++fn taken_actions(descriptor: &RenderPassDescriptor, keep: bool) -> RenderPassDescriptor {
+     let mut taken = descriptor.clone();
+     let d = &mut taken.depth_attachment;
+     if d.store_action == StoreAction::CustomSampleDepthStore {
+@@ -1334,6 +1374,9 @@
+     let s = &mut taken.stencil_attachment;
+     take_memoryless(&s.texture, &mut s.load_action, &mut s.store_action);
+     for c in &mut taken.color_attachments {
++        if kept_dont_care(keep, c) {
++            c.load_action = LoadAction::Load;
++        }
+         take_memoryless(&c.texture, &mut c.load_action, &mut c.store_action);
+     }
+     taken
+@@ -1485,11 +1528,17 @@
+     let not_yet = || Error::NotImplemented(RuntimeGap::Render);
+     // Each attachment's load and store actions as the pass takes them ([`taken_actions`]): a
+     // depth attachment's `CustomSampleDepthStore` as `Store` (a color or stencil attachment's is
+-    // refused, the module docs), and a memoryless attachment's as it renders under them.
++    // refused, the module docs), a memoryless attachment's as it renders under them, and on a
++    // device that keeps `DontCare` loads' texels a color's such load as `Load` (kebab hj-0018),
++    // each noted on its color target.
++    let keep = device.shared().keeps_dont_care_loads;
++    let kept: Vec<bool> = (descriptor.color_attachments.iter())
++        .map(|color| kept_dont_care(keep, color))
++        .collect();
+     let taken;
+-    let descriptor = match takes_other_actions(descriptor) {
++    let descriptor = match takes_other_actions(descriptor, keep) {
+         true => {
+-            taken = taken_actions(descriptor);
++            taken = taken_actions(descriptor, keep);
+             &taken
+         }
+         false => descriptor,
+@@ -1644,6 +1693,7 @@
+             stand_in,
+             planes: None,
+             withheld_clear,
++            kept_dont_care: kept.get(index).copied().unwrap_or(false),
+         }));
+     }
+     while colors.last().is_some_and(Option::is_none) {
+@@ -2399,18 +2449,51 @@
+     #[test]
+     fn a_descriptor_of_its_own_is_the_one_whose_actions_move() {
+         let plain = RenderPassDescriptor::new();
+-        assert!(!takes_other_actions(&plain));
++        assert!(!takes_other_actions(&plain, false));
++        // A color attachment without a texture keeps no texels: its `DontCare` load stays.
++        assert!(!takes_other_actions(&plain, true));
+         let mut custom = RenderPassDescriptor::new();
+         custom.depth_attachment.store_action = StoreAction::CustomSampleDepthStore;
+-        assert!(takes_other_actions(&custom));
++        assert!(takes_other_actions(&custom, false));
+         assert_eq!(
+-            taken_actions(&custom).depth_attachment.store_action,
++            taken_actions(&custom, false).depth_attachment.store_action,
+             StoreAction::Store
+         );
++        assert_eq!(
++            taken_actions(&plain, true).color_attachments[0].load_action,
++            LoadAction::DontCare
++        );
+         // A color attachment's default `Store` without a texture is no attachment's action.
+         assert_eq!(plain.color_attachments[0].store_action, StoreAction::Store);
+     }
+ 
++    /// kebab hj-0018: a `DontCare` load is taken as a `Load` only on a device that keeps such a
++    /// load's texels, of an attachment the pass stores, of a texture that renders straight into
++    /// its own image.
++    #[test]
++    fn only_a_stored_direct_dont_care_load_is_kept_and_only_where_asked() {
++        use LoadAction as L;
++        use StoreAction as S;
++        assert!(keeps_dont_care(true, L::DontCare, S::Store, true));
++        assert!(keeps_dont_care(
++            true,
++            L::DontCare,
++            S::StoreAndMultisampleResolve,
++            true
++        ));
++        assert!(!keeps_dont_care(false, L::DontCare, S::Store, true));
++        assert!(!keeps_dont_care(true, L::DontCare, S::Store, false));
++        for store in [S::DontCare, S::MultisampleResolve, S::Unknown] {
++            assert!(
++                !keeps_dont_care(true, L::DontCare, store, true),
++                "{store:?}"
++            );
++        }
++        for load in [L::Load, L::Clear] {
++            assert!(!keeps_dont_care(true, load, S::Store, true), "{load:?}");
++        }
++    }
++
+     /// Metal's defaults (probe 1 on an M4).
+     #[test]
+     fn descriptor_defaults_are_metals() {
+diff -ruN -x target a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+--- a/crates/metal2vulkan-runtime/src/render.rs	2026-12-14 13:08:50.143137861 +0800
++++ b/crates/metal2vulkan-runtime/src/render.rs	2026-12-14 13:13:18.763648708 +0800
+@@ -4314,6 +4314,26 @@
+         // no tile, else cleared to zero or its clear value, Metal's answer in each tile a draw
+         // reaches (`clear_reach.rs`), and only in those `tiles` bounds.
+         let dont_care = clear_reach::dont_care_loads(&mut layout, reach);
++        // kebab hj-0018: the color attachments whose `DontCare` load the pass took as a `Load`
++        // (`render_pass.rs`'s `keeps_dont_care`), over its render area, and those it gave Metal's
++        // answer above, a clear, over the render area or the tiles its draws reach; each layer's.
++        let counts = &device.shared().counts;
++        let layers = u64::from(layout.layers);
++        let area = u64::from(layout.extent[0]) * u64::from(layout.extent[1]) * layers;
++        let cleared_area = match &tiles {
++            Some(tiles) => tiles.pixels(layout.extent) * layers,
++            None => area,
++        };
++        for (index, color) in layout.colors.iter().enumerate() {
++            let Some(color) = color.as_ref() else {
++                continue;
++            };
++            if color.kept_dont_care {
++                counts.dont_care_kept(area);
++            } else if dont_care.color(index) && color.load == LoadAction::Clear {
++                counts.dont_care_cleared(cleared_area);
++            }
++        }
+         if let Some(named) = dont_care.named.clone() {
+             device.degrade(Degradation::DontCareLoadTiles, || {
+                 (
+diff -ruN -x target a/crates/metal2vulkan-runtime/src/work_counts.rs b/crates/metal2vulkan-runtime/src/work_counts.rs
+--- a/crates/metal2vulkan-runtime/src/work_counts.rs	2026-12-14 13:08:54.394119620 +0800
++++ b/crates/metal2vulkan-runtime/src/work_counts.rs	2026-12-14 13:13:19.136646626 +0800
+@@ -336,6 +336,10 @@
+     in_place_checks_unchecked: AtomicU64,
+     in_place_checks_recalled: AtomicU64,
+     host_render_targets_in_place: AtomicU64,
++    dont_care_colors_kept: AtomicU64,
++    dont_care_kept_pixels: AtomicU64,
++    dont_care_colors_cleared: AtomicU64,
++    dont_care_cleared_pixels: AtomicU64,
+     render_checks_run: AtomicU64,
+     render_checks_passed: AtomicU64,
+     render_checks_failed: AtomicU64,
+@@ -2269,6 +2273,24 @@
+         (self.in_place_checks_recalled).fetch_add(1, Ordering::Relaxed);
+     }
+ 
++    /// kebab hj-0018: a pass took a color attachment's `DontCare` load as a `Load`, over a render
++    /// area of `pixels`, on a device that keeps such a load's texels (`render_pass.rs`'s
++    /// `keeps_dont_care`).
++    pub(crate) fn dont_care_kept(&self, pixels: u64) {
++        self.dont_care_colors_kept.fetch_add(1, Ordering::Relaxed);
++        self.dont_care_kept_pixels
++            .fetch_add(pixels, Ordering::Relaxed);
++    }
++
++    /// kebab hj-0018: a pass gave a color attachment's `DontCare` load Metal's answer, a clear to
++    /// zero, over `pixels` (`clear_reach::dont_care_loads`).
++    pub(crate) fn dont_care_cleared(&self, pixels: u64) {
++        self.dont_care_colors_cleared
++            .fetch_add(1, Ordering::Relaxed);
++        self.dont_care_cleared_pixels
++            .fetch_add(pixels, Ordering::Relaxed);
++    }
++
+     /// Of the textures `host_texture_in_place` counts, one whose usage renders into it
+     /// (`in_place.rs`'s render targets).
+     pub(crate) fn host_render_target_in_place(&self) {
+@@ -4654,6 +4676,19 @@
+     /// Of `host_textures_in_place`, those whose usage renders into them: render targets in place
+     /// on a device that renders so (`DeviceOptions::in_place_render_targets`).
+     pub host_render_targets_in_place: u64,
++    /// kebab hj-0018: color attachments whose `DontCare` load a pass took as a `Load`, keeping
++    /// their texels, on a device that keeps such a load's texels
++    /// (`DeviceOptions::dont_care_loads_keep`), and the pixels of their passes' render areas
++    /// (each layer's).
++    pub dont_care_colors_kept: u64,
++    /// Of `dont_care_colors_kept`, the pixels.
++    pub dont_care_kept_pixels: u64,
++    /// kebab hj-0018: color attachments whose `DontCare` load a pass that draws gave Metal's
++    /// answer, a clear to zero (`clear_reach.rs`), and the pixels that clear covers: the render
++    /// area, or the tiles the draws reach (each layer's).
++    pub dont_care_colors_cleared: u64,
++    /// Of `dont_care_colors_cleared`, the pixels.
++    pub dont_care_cleared_pixels: u64,
+     /// Classes of host pages the device's check of rendering into an image over them answered
+     /// for in this process: `render_checks_passed`, `render_checks_failed` and
+     /// `render_checks_unchecked` together (a class whose first move did not pass is unchecked).
+@@ -5681,6 +5716,10 @@
+             in_place_checks_recalled: counters.in_place_checks_recalled.load(Ordering::Relaxed),
+             host_render_targets_in_place: (counters.host_render_targets_in_place)
+                 .load(Ordering::Relaxed),
++            dont_care_colors_kept: counters.dont_care_colors_kept.load(Ordering::Relaxed),
++            dont_care_kept_pixels: counters.dont_care_kept_pixels.load(Ordering::Relaxed),
++            dont_care_colors_cleared: counters.dont_care_colors_cleared.load(Ordering::Relaxed),
++            dont_care_cleared_pixels: counters.dont_care_cleared_pixels.load(Ordering::Relaxed),
+             render_checks_run: counters.render_checks_run.load(Ordering::Relaxed),
+             render_checks_passed: counters.render_checks_passed.load(Ordering::Relaxed),
+             render_checks_failed: counters.render_checks_failed.load(Ordering::Relaxed),
