@@ -1,0 +1,37 @@
+{
+  "status": "built-not-hardware-qualified",
+  "runtime_revision": "219f01365dc4c8eb346816c405b5b17403793764",
+  "runtime_id": "83081656983587ed3113929fc7bd27d7",
+  "runtime_source_id": "83081656983587ed3113929fc7bd27d7",
+  "diagnostic_fresh_pattern": null,
+  "gpu_cpu_profile": false,
+  "encode_thread": true,
+  "runtime_archive_sha256": "98c1c4dc686b101d021dcf7971d3655b3722140db639ac907f5989762b6d4f4f",
+  "plugin_sha256": "22f41c4f9718c607993f770b9adecbab7a2cb2762c685a579345920157365d66",
+  "turnip_sha256": "5e61ecb080237e27f70ced46f6be291bd9d160473f477d114bfa9fe6f6d4931b",
+  "fixture_air_sha256": "bb2b1e4063ec680176fca55fde0462556eeffd75edf43c00b80e5acd1276e28a",
+  "function_constant_air_sha256": "f4d513b5289c7437a0cef3f7f913586a4ad3f943ad8108dd1babfd53bb8a479f",
+  "device_accessed": false,
+  "installed": false,
+  "gpu_stage_trace": {
+    "enabled": false,
+    "process": "backboardd",
+    "maximum_bytes": 16777216,
+    "maximum_seconds": 360
+  },
+  "client_allowlist": {
+    "file": "NativeAdrenoMetal.clients",
+    "processes": 1,
+    "sha256": "e21ed31c8482c3fdff78a4d75aa57102e2c6082c87e932f6e05efe006187809b",
+    "requires_matching_kernel_client_windows": true
+  },
+  "turnip_policy": {
+    "render_mode": "sysmem",
+    "default_debug_flags": "sysmem,nocb",
+    "explicit_environment_preserved": true,
+    "hardware_qualified": false
+  },
+  "shader_prime_list": {
+    "embedded": false
+  }
+}

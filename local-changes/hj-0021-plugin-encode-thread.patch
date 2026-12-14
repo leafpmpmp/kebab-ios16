@@ -1,0 +1,621 @@
+diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-14 17:47:42
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-14 18:28:27
+@@ -12,7 +12,10 @@
+ #import <objc/runtime.h>
+ #import <objc/message.h>
+ #include <algorithm>
++#include <array>
+ #include <atomic>
++#include <condition_variable>
++#include <deque>
+ #include <mutex>
+ #include <pthread.h>
+ #include <string>
+@@ -34,6 +37,10 @@
+ #include "NativeMetalCpuProfile.h"
+ 
+ extern "C" void sys_dcache_flush(void *start, size_t length);
++// kebab hj-0021: build-metal.py --encode-thread sets 1 (the encoding thread in backboardd, below).
++#ifndef HOUJI_ENCODE_THREAD
++#define HOUJI_ENCODE_THREAD 0
++#endif
+ 
+ static NmbDevice *gDevice;
+ static id gDeviceObject;
+@@ -685,6 +692,8 @@
+ @property(nonatomic,strong) NBQueue *queue;
+ @property(atomic,copy) NSString *encodeFailure;
+ @property(atomic) BOOL committed,failedLocally;
++// kebab hj-0021: the commit's second half (-submit) has run, on the encoding thread when that runs.
++@property(atomic) BOOL submitted;
+ @property(nonatomic) uint64_t committedUs;
+ @property(nonatomic) uint32_t commitIndex;
+ @property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
+@@ -705,7 +714,140 @@
+ @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
+ - (void)declareResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages;
+ @end
++// kebab hj-0021 queue begin
++// kebab hj-0021: the encoding thread (AdrenoMetal's 1353601e, 6c7b0a08 and f3f63b66, written again for this frontend). In backboardd, built
++// with --encode-thread, the runtime's half of each encoder call -- residency, binds, draws, barriers, fences, an encoder's making and end,
++// events and a commit's submission -- runs on one thread of this plug-in's own, in the order the calls were made, and the caller goes on
++// once it has recorded the call: Core Animation's own encoding runs beside the runtime's, on two cores. A calling thread's calls collect
++// in its own batch, handed over at 64 calls, at an encoder's end, at a commit and before a wait. A wait on a command buffer first waits
++// until its submission has run; a resource's in-flight check waits for every batch handed over. Each batch carries the scheduling policy
++// of the thread that handed it over, and the thread takes the highest fixed or realtime one it has seen (a timeshare thread's priority
++// decays under its own load). Other processes, and builds without the switch, run each call at once on the caller's thread.
++namespace encode_thread {
++static bool enabled();   // backboardd, built with the switch (defined after this part)
++enum Reason {Full,End,Commit,Drain};
++struct Batch {std::vector<dispatch_block_t> calls;uint64_t serial=0;int policy=0,priority=0;};
++struct Counts {
++ std::atomic<uint64_t> batches{0},calls{0},wallUs{0},cpuUs{0},deepest{0},refused{0};
++ std::atomic<uint64_t> drains{0},waited{0},waitUs{0},longestWaitUs{0},full{0},ends{0},commits{0};
++ std::atomic<int> policy{0},priority{0};
++};
++static Counts gCounts;
++static thread_local bool tOnThread;
++static thread_local Batch *tBatch;
++static thread_local int tPolicy=-1,tPriority;
++static thread_local uint32_t tPolicyAge;
++static uint64_t clockUs() {return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000;}
++static uint64_t cpuClockUs() {return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)/1000;}
++static void raiseTo(std::atomic<uint64_t> &into,uint64_t value) {uint64_t seen=into.load();while(value>seen && !into.compare_exchange_weak(seen,value)){}}
++struct Thread {
++ std::mutex lock;
++ std::condition_variable work,idle;
++ std::deque<Batch *> batches;
++ uint64_t queued=0,done=0;                 // batches handed over and run, under the lock
++ int refusedPolicy=0,refusedPriority=-1;   // the thread's own
++};
++// Take a batch's policy when it is fixed or realtime and above what the thread has taken; a refused one is not asked again.
++static void adopt(Thread &t,const Batch &b) {
++ if(b.policy<=0 || b.policy==SCHED_OTHER)return;
++ if(gCounts.policy.load()!=0 && b.priority<=gCounts.priority.load())return;
++ if(b.policy==t.refusedPolicy && b.priority<=t.refusedPriority)return;
++ sched_param param{};param.sched_priority=b.priority;
++ if(pthread_setschedparam(pthread_self(),b.policy,&param)){t.refusedPolicy=b.policy;t.refusedPriority=b.priority;gCounts.refused++;return;}
++ gCounts.policy=b.policy;gCounts.priority=b.priority;
++}
++static void *run(void *arg) {
++ Thread &t=*(Thread *)arg;tOnThread=true;
++ pthread_setname_np("houji-encode");
++ std::unique_lock<std::mutex> lock(t.lock);
++ for(;;) {
++  t.work.wait(lock,[&]{return !t.batches.empty();});
++  Batch *batch=t.batches.front();t.batches.pop_front();
++  lock.unlock();
++  adopt(t,*batch);
++  const uint64_t wall=clockUs(),cpu=cpuClockUs(),calls=batch->calls.size();
++  @autoreleasepool {
++   for(dispatch_block_t call:batch->calls)call();
++   delete batch;   // the calls' blocks, and what they held, let go here
++  }
++  gCounts.batches++;gCounts.calls+=calls;gCounts.wallUs+=clockUs()-wall;gCounts.cpuUs+=cpuClockUs()-cpu;
++  lock.lock();t.done++;t.idle.notify_all();
++ }
++ return nullptr;
++}
++// The thread, made on first use; null if it could not be made (each call then runs at once).
++static Thread *thread() {
++ static Thread *made=[]{
++  Thread *t=new Thread;
++  pthread_attr_t attr;pthread_attr_init(&attr);
++  pthread_attr_set_qos_class_np(&attr,QOS_CLASS_USER_INTERACTIVE,0);
++  pthread_t id;
++  const bool ok=pthread_create(&id,&attr,run,t)==0;
++  pthread_attr_destroy(&attr);
++  if(!ok){delete t;return (Thread *)nullptr;}
++  return t;
++ }();
++ return made;
++}
++static bool on() {return enabled() && !tOnThread && thread();}
++// Hand this thread's batch over; the batch's serial, 0 if there was none.
++static uint64_t handOver(Reason why) {
++ Batch *b=tBatch;
++ if(!b || b->calls.empty())return 0;
++ tBatch=nullptr;
++ if(tPolicy<0 || ++tPolicyAge>=1024) {
++  int policy=0;sched_param param{};
++  if(pthread_getschedparam(pthread_self(),&policy,&param)==0){tPolicy=policy;tPriority=param.sched_priority;}else tPolicy=0;
++  tPolicyAge=0;
++ }
++ b->policy=tPolicy;b->priority=tPriority;
++ Thread &t=*thread();
++ uint64_t serial;
++ {std::lock_guard<std::mutex> lock(t.lock);serial=b->serial=++t.queued;t.batches.push_back(b);raiseTo(gCounts.deepest,t.batches.size());}
++ t.work.notify_one();
++ switch(why){case Full:gCounts.full++;break;case End:gCounts.ends++;break;case Commit:gCounts.commits++;break;case Drain:break;}
++ return serial;
++}
++// The runtime's half of a call: into this thread's batch when the thread runs, else at once.
++static void later(dispatch_block_t call) {
++ if(!on()){call();return;}
++ if(!tBatch)tBatch=new Batch;
++ tBatch->calls.push_back([call copy]);
++ if(tBatch->calls.size()>=64)handOver(Full);
++}
++// Hand this thread's batch over, then wait until `ready` answers yes (a command buffer's submission has run), or, with no `ready`, until
++// every batch handed over so far has run.
++static void wait(bool (^ready)(void)) {
++ if(!on())return;
++ handOver(Drain);
++ Thread &t=*thread();
++ gCounts.drains++;
++ std::unique_lock<std::mutex> lock(t.lock);
++ const uint64_t target=t.queued;
++ auto done=[&]{return ready?ready():t.done>=target;};
++ if(done())return;
++ const uint64_t began=clockUs();
++ t.idle.wait(lock,done);
++ const uint64_t took=clockUs()-began;
++ gCounts.waited++;gCounts.waitUs+=took;raiseTo(gCounts.longestWaitUs,took);
++}
++}
++// kebab hj-0021 queue end
++namespace encode_thread {
++static bool enabled() {
++ static const bool on=HOUJI_ENCODE_THREAD && !strcmp(getprogname(),"backboardd");
++ return on;
++}
++}
++// kebab hj-0021: the runtime's half of an encoder call. Its block takes values by copy (C arrays as std::array) and objects strongly,
++// reads nothing of the caller's that may change later, and does not return early. Without the switch it is the call itself.
++#if HOUJI_ENCODE_THREAD
++#define ENCODE(...) encode_thread::later(^{__VA_ARGS__;})
++#else
++#define ENCODE(...) do{__VA_ARGS__;}while(0)
++#endif
+ static void waitForResource(id resource) {
++ encode_thread::wait(nil);   // kebab hj-0021: every command buffer's uses recorded first
+  const uint64_t began=nowUs();
+  NSArray *pending;@synchronized(gInFlight){pending=gInFlight.allObjects;}
+  for(NBCommandBuffer *commandBuffer in pending) {
+@@ -730,7 +872,7 @@
+  }
+  else {gResourceApiFailures++;[_commandBuffer refuse:@"foreign residency resource"];return;}
+  [_commandBuffer.resourceOwners addObject:resource];
+- if(![self check:nmb_encoder_use_resource(_handle,buffer,texture,usage,stages) what:"useResource"])gResourceApiFailures++;
++ ENCODE(if(![self check:nmb_encoder_use_resource(self->_handle,buffer,texture,usage,stages) what:"useResource"])gResourceApiFailures++);
+ }
+ - (bool)check:(bool)ok what:(const char *)what {
+  if(!ok)[_commandBuffer refuse:[NSString stringWithFormat:@"%s: %@",what,lastError()]];
+@@ -739,9 +881,10 @@
+ - (void)endEncoding {
+  houji_cpu_profile::Scope profile(houji_cpu_profile::End);
+  ScopedTimed measured(gTimeEncoderEnd,&self.commandBuffer->encodedWork.endUs);
+- NmbEncoder *handle=_handle;_handle=nullptr;
+- if(!handle){[_commandBuffer refuse:@"endEncoding twice"];return;}
+- [self check:nmb_encoder_end(handle) what:"endEncoding"];
++ ENCODE(NmbEncoder *handle=self->_handle;self->_handle=nullptr;
++        if(!handle)[self->_commandBuffer refuse:@"endEncoding twice"];
++        else [self check:nmb_encoder_end(handle) what:"endEncoding"]);
++ encode_thread::handOver(encode_thread::End);
+ }
+ - (void)insertDebugSignpost:(NSString *)s {(void)s;}
+ - (void)pushDebugGroup:(NSString *)s {(void)s;}
+@@ -751,35 +894,39 @@
+  houji_cpu_profile::Scope profile(houji_cpu_profile::Bind);
+  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
+  if(buffer)[_commandBuffer.resourceOwners addObject:buffer];
+- [self check:nmb_encoder_set_buffer(_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"];
++ ENCODE([self check:nmb_encoder_set_buffer(self->_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"]);
+ }
+ - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
+  houji_cpu_profile::Scope profile(houji_cpu_profile::Bind);
+  if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
+  if(texture)[_commandBuffer.resourceOwners addObject:texture];
+  if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
+- [self check:nmb_encoder_set_texture(_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"];
++ ENCODE([self check:nmb_encoder_set_texture(self->_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"]);
+ }
+ - (void)sampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index stage:(uint32_t)stage {
+  houji_cpu_profile::Scope profile(houji_cpu_profile::Bind);
+  if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
+- [self check:nmb_encoder_set_sampler(_handle,stage,sampler?[(NBSampler *)sampler handle]:nullptr,(uint32_t)index) what:"setSamplerState"];
++ ENCODE([self check:nmb_encoder_set_sampler(self->_handle,stage,sampler?[(NBSampler *)sampler handle]:nullptr,(uint32_t)index) what:"setSamplerState"]);
+ }
+ - (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {
+  houji_cpu_profile::Scope profile(houji_cpu_profile::Bind);
+- [self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];
++ if(!encode_thread::on()){[self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];return;}
++ // kebab hj-0021: the caller's bytes are its own again once it returns. A null pointer stays null (refused, as before).
++ NSData *copy=bytes?[NSData dataWithBytes:bytes length:length]:nil;
++ ENCODE([self check:nmb_encoder_set_bytes(self->_handle,stage,copy?(copy.length?copy.bytes:""):nullptr,length,(uint32_t)index) what:"setBytes"]);
+ }
+ - (void)fence:(id<MTLFence>)fence stages:(uint64_t)stages update:(bool)update {
+  houji_cpu_profile::Scope profile(houji_cpu_profile::Bind);
+  if(![(id)fence isKindOfClass:[NBFence class]]){[_commandBuffer refuse:@"foreign fence"];return;}
+- NmbFence *handle=[(NBFence *)fence handle];
+- [self check:update?nmb_encoder_update_fence(_handle,handle,stages):nmb_encoder_wait_fence(_handle,handle,stages) what:update?"updateFence":"waitForFence"];
++ ENCODE(NmbFence *handle=[(NBFence *)fence handle];
++        [self check:update?nmb_encoder_update_fence(self->_handle,handle,stages):nmb_encoder_wait_fence(self->_handle,handle,stages)
++               what:update?"updateFence":"waitForFence"]);
+ }
+ - (void)updateFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:true];}
+ - (void)waitForFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:false];}
+ - (void)offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
+  houji_cpu_profile::Scope profile(houji_cpu_profile::Bind);
+- [self check:nmb_encoder_set_buffer_offset(_handle,stage,offset,(uint32_t)index) what:"setBufferOffset"];
++ ENCODE([self check:nmb_encoder_set_buffer_offset(self->_handle,stage,offset,(uint32_t)index) what:"setBufferOffset"]);
+ }
+ @end
+ 
+@@ -789,7 +936,7 @@
+ - (MTLDispatchType)dispatchType {return MTLDispatchTypeSerial;}
+ - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+  if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}
+- [self check:nmb_compute_set_pipeline(self.handle,[(NBComputePipeline *)state handle]) what:"setComputePipelineState"];
++ ENCODE([self check:nmb_compute_set_pipeline(self.handle,[(NBComputePipeline *)state handle]) what:"setComputePipelineState"]);
+ }
+ - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:0];}
+ - (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:0];}
+@@ -803,12 +950,12 @@
+ }
+ - (void)setSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self sampler:s index:i stage:0];}
+ - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {
+- [self check:nmb_compute_set_threadgroup_memory(self.handle,(uint32_t)n,(uint32_t)i) what:"setThreadgroupMemoryLength"];
++ ENCODE([self check:nmb_compute_set_threadgroup_memory(self.handle,(uint32_t)n,(uint32_t)i) what:"setThreadgroupMemoryLength"]);
+ }
+ - (void)dispatch:(MTLSize)size group:(MTLSize)group threads:(bool)threads {
+  gDispatches++;self.commandBuffer->encodedWork.dispatches++;
+- const uint64_t s[3]={size.width,size.height,size.depth},g[3]={group.width,group.height,group.depth};
+- [self check:nmb_compute_dispatch(self.handle,s,g,threads) what:"dispatch"];
++ const std::array<uint64_t,3> s={size.width,size.height,size.depth},g={group.width,group.height,group.depth};
++ ENCODE([self check:nmb_compute_dispatch(self.handle,s.data(),g.data(),threads) what:"dispatch"]);
+ }
+ - (void)dispatchThreads:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:true];}
+ - (void)dispatchThreadgroups:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:false];}
+@@ -816,12 +963,13 @@
+  if(![(id)buffer isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign indirect buffer"];return;}
+  [self.commandBuffer.resourceOwners addObject:buffer];
+  gDispatches++;gIndirectDispatches++;self.commandBuffer->encodedWork.dispatches++;
+- const uint64_t g[3]={group.width,group.height,group.depth};
+- [self check:nmb_compute_dispatch_indirect(self.handle,[(NBBuffer *)buffer handle],offset,g) what:"indirect dispatch"];
++ const std::array<uint64_t,3> g={group.width,group.height,group.depth};
++ ENCODE([self check:nmb_compute_dispatch_indirect(self.handle,[(NBBuffer *)buffer handle],offset,g.data()) what:"indirect dispatch"]);
+ }
+ - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {gResidencyCompute++;[self declareResource:r usage:u stages:0];}
+ - (void)memoryBarrierWithScope:(MTLBarrierScope)s {
+- gBarrierCompute++;if(![self check:nmb_encoder_memory_barrier_scope(self.handle,s,0,0) what:"memoryBarrierWithScope"])gResourceApiFailures++;
++ gBarrierCompute++;
++ ENCODE(if(![self check:nmb_encoder_memory_barrier_scope(self.handle,s,0,0) what:"memoryBarrierWithScope"])gResourceApiFailures++);
+ }
+ @end
+ 
+@@ -830,7 +978,7 @@
+ @implementation NBRenderEncoder
+ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
+  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
+- [self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"];
++ ENCODE([self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"]);
+ }
+ - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:1];}
+ - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:2];}
+@@ -853,30 +1001,31 @@
+ - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self sampler:s index:i stage:2];}
+ - (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
+  if(state && ![(id)state isKindOfClass:[NBDepthStencil class]]){[self.commandBuffer refuse:@"foreign depth/stencil state"];return;}
+- [self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"];
++ ENCODE([self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"]);
+ }
+ - (void)setViewport:(MTLViewport)v {
+- const double values[6]={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
+- [self check:nmb_render_set_viewport(self.handle,values) what:"setViewport"];
++ const std::array<double,6> values={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
++ ENCODE([self check:nmb_render_set_viewport(self.handle,values.data()) what:"setViewport"]);
+ }
+ - (void)setScissorRect:(MTLScissorRect)r {
+- const uint64_t values[4]={r.x,r.y,r.width,r.height};
+- [self check:nmb_render_set_scissor(self.handle,values) what:"setScissorRect"];
++ const std::array<uint64_t,4> values={r.x,r.y,r.width,r.height};
++ ENCODE([self check:nmb_render_set_scissor(self.handle,values.data()) what:"setScissorRect"]);
+ }
+ // The runtime takes cull mode, winding and fill mode together; this encoder keeps Metal's defaults until each is set.
+ - (void)raster {
+  NSNumber *cull=objc_getAssociatedObject(self,"cull"),*winding=objc_getAssociatedObject(self,"winding"),*fill=objc_getAssociatedObject(self,"fill");
+- [self check:nmb_render_set_raster(self.handle,cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue) what:"raster state"];
++ const uint64_t c=cull.unsignedLongLongValue,w=winding.unsignedLongLongValue,f=fill.unsignedLongLongValue;
++ ENCODE([self check:nmb_render_set_raster(self.handle,c,w,f) what:"raster state"]);
+ }
+ - (void)setCullMode:(MTLCullMode)m {objc_setAssociatedObject(self,"cull",@(m),OBJC_ASSOCIATION_RETAIN);[self raster];}
+ - (void)setFrontFacingWinding:(MTLWinding)w {objc_setAssociatedObject(self,"winding",@(w),OBJC_ASSOCIATION_RETAIN);[self raster];}
+ - (void)setTriangleFillMode:(MTLTriangleFillMode)f {objc_setAssociatedObject(self,"fill",@(f),OBJC_ASSOCIATION_RETAIN);[self raster];}
+ - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
+- [self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"];
++ ENCODE([self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"]);
+ }
+-- (void)setLineWidth:(float)width {[self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"];}
++- (void)setLineWidth:(float)width {ENCODE([self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"]);}
+ - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
+- [self check:nmb_render_set_visibility_mode(self.handle,mode,offset) what:"setVisibilityResultMode"];
++ ENCODE([self check:nmb_render_set_visibility_mode(self.handle,mode,offset) what:"setVisibilityResultMode"]);
+ }
+ - (void)setFragmentTexture:(id<MTLTexture>)t atTextureIndex:(NSUInteger)ti samplerState:(id<MTLSamplerState>)s atSamplerIndex:(NSUInteger)si {
+  [self texture:t index:ti stage:2];[self sampler:s index:si stage:2];
+@@ -889,18 +1038,18 @@
+ - (void)setTileBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {(void)p;(void)n;(void)i;[self.commandBuffer refuse:@"tile shaders are not supported"];}
+ - (void)dispatchThreadsPerTile:(MTLSize)size {(void)size;[self.commandBuffer refuse:@"tile shaders are not supported"];}
+ - (void)dispatchThreadsPerTile:(MTLSize)size inRegion:(MTLRegion)region {(void)size;(void)region;[self.commandBuffer refuse:@"tile shaders are not supported"];}
+-- (void)setStencilReferenceValue:(uint32_t)v {[self check:nmb_render_set_stencil_reference(self.handle,v,v) what:"setStencilReferenceValue"];}
++- (void)setStencilReferenceValue:(uint32_t)v {ENCODE([self check:nmb_render_set_stencil_reference(self.handle,v,v) what:"setStencilReferenceValue"]);}
+ - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b {
+- [self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"];
++ ENCODE([self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"]);
+ }
+ - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
+- const float c[4]={r,g,b,a};[self check:nmb_render_set_blend_color(self.handle,c) what:"setBlendColor"];
++ const std::array<float,4> c={r,g,b,a};ENCODE([self check:nmb_render_set_blend_color(self.handle,c.data()) what:"setBlendColor"]);
+ }
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
+  houji_cpu_profile::Scope profile(houji_cpu_profile::Draw);
+  ScopedTimed measured(gTimeDraw,&self.commandBuffer->encodedWork.drawUs);
+  gDraws++;self.commandBuffer->encodedWork.draws++;
+- [self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"];
++ ENCODE([self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"]);
+ }
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i {
+  [self drawPrimitives:t vertexStart:s vertexCount:n instanceCount:i baseInstance:0];
+@@ -915,7 +1064,7 @@
+  if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
+  [self.commandBuffer.resourceOwners addObject:b];
+  gDraws++;self.commandBuffer->encodedWork.draws++;
+- [self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"];
++ ENCODE([self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"]);
+ }
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
+                 instanceCount:(NSUInteger)i {
+@@ -926,7 +1075,8 @@
+ }
+ - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {gResidencyRender++;[self declareResource:r usage:u stages:s];}
+ - (void)memoryBarrierWithScope:(MTLBarrierScope)s afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {
+- gBarrierRender++;if(![self check:nmb_encoder_memory_barrier_scope(self.handle,s,a,b) what:"render memoryBarrierWithScope"])gResourceApiFailures++;
++ gBarrierRender++;
++ ENCODE(if(![self check:nmb_encoder_memory_barrier_scope(self.handle,s,a,b) what:"render memoryBarrierWithScope"])gResourceApiFailures++);
+ }
+ - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:true];}
+ - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:false];}
+@@ -954,17 +1104,18 @@
+ }
+ - (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)dO size:(NSUInteger)n {
+  if(![self buffers:NB_OBJECTS(s,d) count:2])return;
+- [self check:nmb_blit_copy_buffer(self.handle,[(NBBuffer *)s handle],so,[(NBBuffer *)d handle],dO,n) what:"copyFromBuffer:toBuffer:"];
++ ENCODE([self check:nmb_blit_copy_buffer(self.handle,[(NBBuffer *)s handle],so,[(NBBuffer *)d handle],dO,n) what:"copyFromBuffer:toBuffer:"]);
+ }
+ - (void)fillBuffer:(id<MTLBuffer>)b range:(NSRange)r value:(uint8_t)v {
+  if(![self buffers:NB_OBJECTS(b) count:1])return;
+- [self check:nmb_blit_fill_buffer(self.handle,[(NBBuffer *)b handle],r.location,r.location+r.length,v) what:"fillBuffer"];
++ ENCODE([self check:nmb_blit_fill_buffer(self.handle,[(NBBuffer *)b handle],r.location,r.location+r.length,v) what:"fillBuffer"]);
+ }
+ - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
+               toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dO {
+  if(![self textures:NB_OBJECTS(s,d) count:2])return;
+- const uint64_t a[3]={so.x,so.y,so.z},size[3]={z.width,z.height,z.depth},b[3]={dO.x,dO.y,dO.z};
+- [self check:nmb_blit_copy_texture(self.handle,[(NBTexture *)s handle],ss,sl,a,size,[(NBTexture *)d handle],ds,dl,b) what:"copyFromTexture:toTexture:"];
++ const std::array<uint64_t,3> a={so.x,so.y,so.z},size={z.width,z.height,z.depth},b={dO.x,dO.y,dO.z};
++ ENCODE([self check:nmb_blit_copy_texture(self.handle,[(NBTexture *)s handle],ss,sl,a.data(),size.data(),[(NBTexture *)d handle],ds,dl,b.data())
++                what:"copyFromTexture:toTexture:"]);
+ }
+ - (void)copyFromTexture:(id<MTLTexture>)s toTexture:(id<MTLTexture>)d {
+  if(![self textures:NB_OBJECTS(s,d) count:2])return;
+@@ -979,18 +1130,20 @@
+             sourceSize:(MTLSize)z toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
+      destinationOrigin:(MTLOrigin)dO {
+  if(![self buffers:NB_OBJECTS(s) count:1] || ![self textures:NB_OBJECTS(d) count:1])return;
+- const uint64_t size[3]={z.width,z.height,z.depth},b[3]={dO.x,dO.y,dO.z};
+- [self check:nmb_blit_buffer_to_texture(self.handle,[(NBBuffer *)s handle],o,row,image,size,[(NBTexture *)d handle],slice,level,b) what:"copyFromBuffer:toTexture:"];
++ const std::array<uint64_t,3> size={z.width,z.height,z.depth},b={dO.x,dO.y,dO.z};
++ ENCODE([self check:nmb_blit_buffer_to_texture(self.handle,[(NBBuffer *)s handle],o,row,image,size.data(),[(NBTexture *)d handle],slice,level,b.data())
++                what:"copyFromBuffer:toTexture:"]);
+ }
+ - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
+                toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)o destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)image {
+  if(![self textures:NB_OBJECTS(s) count:1] || ![self buffers:NB_OBJECTS(d) count:1])return;
+- const uint64_t a[3]={so.x,so.y,so.z},size[3]={z.width,z.height,z.depth};
+- [self check:nmb_blit_texture_to_buffer(self.handle,[(NBTexture *)s handle],slice,level,a,size,[(NBBuffer *)d handle],o,row,image) what:"copyFromTexture:toBuffer:"];
++ const std::array<uint64_t,3> a={so.x,so.y,so.z},size={z.width,z.height,z.depth};
++ ENCODE([self check:nmb_blit_texture_to_buffer(self.handle,[(NBTexture *)s handle],slice,level,a.data(),size.data(),[(NBBuffer *)d handle],o,row,image)
++                what:"copyFromTexture:toBuffer:"]);
+ }
+ - (void)generateMipmapsForTexture:(id<MTLTexture>)t {
+  if(![self textures:NB_OBJECTS(t) count:1])return;
+- [self check:nmb_blit_generate_mipmaps(self.handle,[(NBTexture *)t handle]) what:"generateMipmapsForTexture"];
++ ENCODE([self check:nmb_blit_generate_mipmaps(self.handle,[(NBTexture *)t handle]) what:"generateMipmapsForTexture"]);
+ }
+ - (void)synchronizeResource:(id<MTLResource>)r {(void)r;}
+ @end
+@@ -1015,10 +1168,12 @@
+ }
+ - (MTLCommandBufferStatus)status {
+  if(self.failedLocally)return MTLCommandBufferStatusError;
++ if(self.committed && !self.submitted)return MTLCommandBufferStatusCommitted;   // kebab hj-0021: its submission has not run yet
+  return (MTLCommandBufferStatus)nmb_command_buffer_status(_handle);
+ }
+ - (NSError *)error {
+  if(self.failedLocally)return nbError(self.encodeFailure);
++ if(!self.submitted)return nil;   // kebab hj-0021
+  if(self.status!=MTLCommandBufferStatusError)return nil;
+  char text[512]={};nmb_command_buffer_error(_handle,text,sizeof text);
+  return nbError([NSString stringWithUTF8String:text]);
+@@ -1032,15 +1187,21 @@
+ - (CFTimeInterval)kernelStartTime {return 0;}
+ - (CFTimeInterval)kernelEndTime {return 0;}
+ - (BOOL)commitAndWaitUntilSubmitted {[(id<MTLCommandBuffer>)self commit];[self waitUntilScheduled];return !self.failedLocally;}
+-- (CFTimeInterval)GPUStartTime {return nmb_command_buffer_gpu_time(_handle,false);}
+-- (CFTimeInterval)GPUEndTime {return nmb_command_buffer_gpu_time(_handle,true);}
+-- (id)encoder:(NBEncoder *)encoder handle:(NmbEncoder *)handle what:(NSString *)what {
++- (CFTimeInterval)GPUStartTime {return self.submitted?nmb_command_buffer_gpu_time(_handle,false):0;}   // kebab hj-0021
++- (CFTimeInterval)GPUEndTime {return self.submitted?nmb_command_buffer_gpu_time(_handle,true):0;}
++// kebab hj-0021: `make` makes the runtime's encoder, on the encoding thread when that runs. A refused one leaves the handle null, so the
++// encoder's calls fail its command buffer, as before.
++- (id)encoder:(NBEncoder *)encoder make:(NmbEncoder *(^)(void))make what:(NSString *)what {
+  if(self.committed){[self refuse:[what stringByAppendingString:@" after commit"]];return nil;}
+- if(!handle){[self refuse:[NSString stringWithFormat:@"%@: %@",what,lastError()]];encoder.commandBuffer=self;return encoder;}
+- encoder.handle=handle;encoder.commandBuffer=self;return encoder;
++ encoder.commandBuffer=self;
++ ENCODE(NmbEncoder *handle=make();
++        if(!handle)[self refuse:[NSString stringWithFormat:@"%@: %@",what,lastError()]];
++        encoder.handle=handle);
++ return encoder;
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+- return [self encoder:[NBComputeEncoder new] handle:self.committed?nullptr:nmb_compute_encoder_new(_handle) what:@"computeCommandEncoder"];
++ NmbCommandBuffer *handle=_handle;
++ return [self encoder:[NBComputeEncoder new] make:^{return nmb_compute_encoder_new(handle);} what:@"computeCommandEncoder"];
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type {
+  if(type!=MTLDispatchTypeSerial){[self refuse:@"concurrent compute dispatch"];return nil;}
+@@ -1048,7 +1209,8 @@
+ }
+ - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+  gBlits++;encodedWork.blits++;
+- return [self encoder:[NBBlitEncoder new] handle:self.committed?nullptr:nmb_blit_encoder_new(_handle) what:@"blitCommandEncoder"];
++ NmbCommandBuffer *handle=_handle;
++ return [self encoder:[NBBlitEncoder new] make:^{return nmb_blit_encoder_new(handle);} what:@"blitCommandEncoder"];
+ }
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+  houji_cpu_profile::Scope profile(houji_cpu_profile::Pass);
+@@ -1093,7 +1255,8 @@
+   [_resourceOwners addObject:d.visibilityResultBuffer];
+   pass.visibility=[(NBBuffer *)d.visibilityResultBuffer handle];
+  }
+- return [self encoder:[NBRenderEncoder new] handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
++ NmbCommandBuffer *handle=_handle;
++ return [self encoder:[NBRenderEncoder new] make:^{return nmb_render_encoder_new(handle,&pass);} what:@"renderCommandEncoder"];
+ }
+ - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
+ - (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
+@@ -1104,9 +1267,9 @@
+ - (void)event:(id<MTLEvent>)event value:(uint64_t)value signal:(bool)signal {
+  if(![(id)event isKindOfClass:[NBEvent class]]){[self refuse:@"foreign event"];return;}
+  if(self.committed){[self refuse:@"event encoded after commit"];return;}
+- NmbEvent *handle=[(NBEvent *)event handle];
+- if(!(signal?nmb_command_buffer_signal_event(_handle,handle,value):nmb_command_buffer_wait_event(_handle,handle,value)))
+-  [self refuse:[NSString stringWithFormat:@"%s: %@",signal?"encodeSignalEvent":"encodeWaitForEvent",lastError()]];
++ ENCODE(NmbEvent *handle=[(NBEvent *)event handle];
++        if(!(signal?nmb_command_buffer_signal_event(self->_handle,handle,value):nmb_command_buffer_wait_event(self->_handle,handle,value)))
++         [self refuse:[NSString stringWithFormat:@"%s: %@",signal?"encodeSignalEvent":"encodeWaitForEvent",lastError()]]);
+ }
+ - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:true];}
+ - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {[self event:event value:value signal:false];}
+@@ -1169,16 +1332,22 @@
+  dispatch_group_enter(_handlers);
+  dispatch_group_enter(_schedulingHandlers);
+  @synchronized(gInFlight){[gInFlight addObject:self];}
++ ENCODE([self submit]);
++ encode_thread::handOver(encode_thread::Commit);
++}
++// kebab hj-0021: the runtime's half of a commit, on the encoding thread after the command buffer's encoders (at once without it).
++- (void)submit {
+  if(!self.encodeFailure) {
+   flushSurfaces(_surfaces);
+   // Completion owns this reference; the runtime orders the non-owning scheduled callback before it.
+   void *context=(__bridge_retained void *)self;
+   if(nmb_command_buffer_on_completed(_handle,completed,context) &&
+-     nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle))return;
++     nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)){self.submitted=YES;return;}
+   (void)CFBridgingRelease(context);   // refused registration/commit cannot call the registered handlers
+   [self refuse:[@"commit: " stringByAppendingString:lastError()]];
+  }
+  self.failedLocally=YES;gCommitFailures++;
++ self.submitted=YES;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{[self finish];});
+ }
+ - (void)waitUntilCompleted {
+@@ -1186,6 +1355,7 @@
+  if(!self.committed)return;
+  nmb_command_buffer_trace(_handle,40,0);
+  const uint64_t began=nowUs();
++ encode_thread::wait(^bool{return self.submitted;});   // kebab hj-0021: its submission has run
+  if(!self.failedLocally)nmb_command_buffer_wait(_handle,0);
+  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
+  gTimeWaitCompleted.add(began);
+@@ -1196,6 +1366,7 @@
+  if(!self.committed)return;
+  nmb_command_buffer_trace(_handle,40,1);
+  const uint64_t began=nowUs();
++ encode_thread::wait(^bool{return self.submitted;});   // kebab hj-0021: its submission has run
+  bool scheduledOK=true;
+  {ScopedTimed measured(gTimeWaitNative);if(!self.failedLocally)scheduledOK=nmb_command_buffer_wait_scheduled(_handle);}
+  if(!scheduledOK){
+@@ -2283,6 +2454,19 @@
+     (unsigned long long)dm[9],(unsigned long long)dm[10],(unsigned long long)dm[11],(unsigned long long)dm[12],(unsigned long long)dm[13]);
+   }
+  }
++ // kebab hj-0021: the encoding thread. ET: batches run (b), calls run (c), ms the batches took (bw) and of the thread's CPU (bc), the
++ // deepest queue (dp), the policy and priority taken from its callers (pr, 0/0 none), refusals (pe); "ET off" where it does not run.
++ // EW: waits (dn), those that had to wait (dr), ms waited (dw), the longest wait in us (dx), batches handed over at 64 calls (ff),
++ // at an encoder's end (fe), at a commit (fc).
++ if(encode_thread::enabled()) {
++  const auto &e=encode_thread::gCounts;
++  row("ET b%llu c%llu bw%llu bc%llu dp%llu pr%d/%d pe%llu",(unsigned long long)e.batches.load(),(unsigned long long)e.calls.load(),
++   (unsigned long long)(e.wallUs.load()/1000),(unsigned long long)(e.cpuUs.load()/1000),(unsigned long long)e.deepest.load(),
++   e.policy.load(),e.priority.load(),(unsigned long long)e.refused.load());
++  row("EW dn%llu dr%llu dw%llu dx%llu ff%llu fe%llu fc%llu",(unsigned long long)e.drains.load(),(unsigned long long)e.waited.load(),
++   (unsigned long long)(e.waitUs.load()/1000),(unsigned long long)e.longestWaitUs.load(),(unsigned long long)e.full.load(),
++   (unsigned long long)e.ends.load(),(unsigned long long)e.commits.load());
++ } else row("ET off");
+ #if HOUJI_GPU_CPU_PROFILE
+  // hj-0019: the sampler's progress and folder (rows 48 on; the kernel's table holds 64 since kebab 0099).
+  {
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-14 17:47:42
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-14 18:28:27
+@@ -2617,6 +2617,18 @@
+     Blit(BlitCommandEncoder),
+ }
+ 
++// kebab hj-0021: the plug-in's encoding thread (backboardd, built with --encode-thread) makes, uses and ends encoders on its own
++// thread while the callers go on, and command buffers, queues and the device are used from both at once. So the encoders must be
++// Send, and the others Send + Sync, or this does not compile.
++const _: () = {
++    const fn send<T: Send>() {}
++    const fn send_sync<T: Send + Sync>() {}
++    send::<NmbEncoder>();
++    send_sync::<NmbCommandBuffer>();
++    send_sync::<CommandQueue>();
++    send_sync::<NmbDevice>();
++};
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_compute_encoder_new(command_buffer: *mut NmbCommandBuffer) -> *mut NmbEncoder {
+     guard(std::ptr::null_mut(), || {
+diff -ruN a/tools/build-metal.py b/tools/build-metal.py
+--- a/tools/build-metal.py	2026-12-13 15:52:29
++++ b/tools/build-metal.py	2026-12-14 18:28:27
+@@ -75,6 +75,8 @@
+                         help='backboardd only: bounded command timeline, max 16 MiB / 360 s; default off')
+     parser.add_argument('--gpu-cpu-profile', action='store_true',
+                         help='Diagnostic only: sample the compositor thread for 90 s; perturbs timing; default off')
++    parser.add_argument('--encode-thread', action='store_true',
++                        help='kebab hj-0021: backboardd runs the runtime\'s half of encoder calls on a thread of its own; default off')
+     parser.add_argument('--turnip-render-mode', choices=['sysmem', 'autotune'], default='sysmem',
+                         help='Explicit comparison: allow Turnip to select GMEM; concurrent binning stays off')
+     parser.add_argument('--diagnostic-fresh-pattern', choices=['green'],
+@@ -82,6 +84,8 @@
+     args = parser.parse_args()
+     if args.gpu_cpu_profile and not args.gpu_stage_trace:
+         parser.error('--gpu-cpu-profile requires --gpu-stage-trace for uptime correlation')
++    if args.encode_thread and args.gpu_cpu_profile:
++        parser.error('--encode-thread with --gpu-cpu-profile: the sampler follows one thread (kebab hj-0021)')
+     runtime, out = args.runtime.resolve(), args.output.resolve()
+     lock = json.loads((ROOT / 'sources.lock.json').read_text())
+     origin = json.loads((runtime / '.houji-source.json').read_text())
+@@ -147,6 +151,7 @@
+               '-DHOUJI_TURNIP_RENDER_AUTOTUNE=' + str(int(args.turnip_render_mode == 'autotune')),
+               '-DHOUJI_GPU_STAGE_TRACE=' + str(int(args.gpu_stage_trace)),
+               '-DHOUJI_GPU_CPU_PROFILE=' + str(int(args.gpu_cpu_profile)),
++              '-DHOUJI_ENCODE_THREAD=' + str(int(args.encode_thread)),
+               '-I', str(ROOT / 'graphics/include'), '-I', str(args.mesa_include.resolve())]
+     pm4 = ['xcrun', 'clang', *common, '-c', str(ROOT / 'graphics/include/AdrenoPM4.c'), '-o', str(out / 'AdrenoPM4.o')]
+     archive = target / 'aarch64-apple-ios/release/libnative_metal_bridge.a'
+@@ -179,6 +184,7 @@
+                   runtime_id=runtime_id, runtime_source_id=source_id,
+                   diagnostic_fresh_pattern=args.diagnostic_fresh_pattern,
+                   gpu_cpu_profile=args.gpu_cpu_profile,
++                  encode_thread=args.encode_thread,
+                   runtime_archive_sha256=digest(archive),
+                   plugin_sha256=digest(bundle / 'NativeAdrenoMetal'),
+                   turnip_sha256=digest(args.turnip), fixture_air_sha256=digest(args.fixture_air),

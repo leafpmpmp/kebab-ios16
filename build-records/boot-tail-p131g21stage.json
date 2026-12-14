@@ -1,0 +1,17 @@
+{
+  "out": "out/kebab-p131g21stage.img",
+  "bytes": 88862720,
+  "sha256": "4597a616c97b5227bf1ed2d3d44819b8e5f61e73331f8f74fefc5f5b01118792",
+  "image": {
+    "file": "out/kebab-p131g21stage-base.img",
+    "bytes": 74199040,
+    "sha256": "0047b4b9425569edbd795384926d28d00f9d02ebfd11963c353a9632614a08ca"
+  },
+  "blob": {
+    "file": "work/gpu-overlay/gpu-overlay-21.zlib",
+    "bytes": 13364816,
+    "sha256": "241d7eb069067ed0deedd1dd90c2693b7576f11577921fb50f2a24feb7a60bec",
+    "offset": 75497472
+  },
+  "partition_bytes": 100663296
+}
