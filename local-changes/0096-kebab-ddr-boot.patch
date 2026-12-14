@@ -1,0 +1,79 @@
+diff -ruN a/iokit/Kernel/arm/KebabGpuBoot.h b/iokit/Kernel/arm/KebabGpuBoot.h
+--- a/iokit/Kernel/arm/KebabGpuBoot.h	2026-12-14 14:19:10.271753911 +0800
++++ b/iokit/Kernel/arm/KebabGpuBoot.h	2026-12-14 14:19:10.272378070 +0800
+@@ -358,6 +358,9 @@
+     uint32_t metal, phase, passed, failed_step, wifi, agx;
+     int32_t result;
+     uint64_t start_us, elapsed_us;
++    uint32_t ddr;                       /* kebab 0096: /chosen/hios-ddr-boot as read */
++    int32_t ddr_result;                 /* kebab_rpmh_ddr_command()'s, where a vote was sent */
++    uint64_t ddr_us;
+ } kgb_serve;
+ 
+ static uint32_t KGBChosen(const char *property);
+@@ -365,6 +368,7 @@
+ extern "C" int kebab_a650_gpu_serve_prepare(const kebab_gpu_cycle_gmu *gmu);
+ static int KGBServeResult(void) { return kebab_a650_gpu_serve_prepare(&kebab_a650_gpu_cycle_gmu); }
+ extern "C" void kebab_gpu_coherent_probe(void);    /* kebab 0092 */
++extern "C" int kebab_rpmh_ddr_command(uint32_t which);  /* kebab 0035: 0 MC0MAX, 1 MC0BASE */
+ static void
+ KGBServeHold(void)
+ {
+@@ -388,6 +392,35 @@
+ };
+ #define KGB_SERVE_STEPS (sizeof(kgb_serve_steps) / sizeof(kgb_serve_steps[0]))
+ 
++/*
++ * kebab 0096: the DDR vote at boot. Once GPUSERVE passes, the serving core holds the RPMh lock for good
++ * (0069), and every later vote is refused (run 153b). /chosen/hios-ddr-boot asks for one of 0035's two
++ * votes: 1 MC0MAX (2,092 MHz), 2 MC0BASE (1,555 MHz); 0, absent or any other value sends nothing.
++ * KGBServe() sends it once, after its checks passed and before GPUMAP, while no one else may use the RPMh
++ * channel. It goes through 0035's own path (the kebab_vrm_write gate, the allow-list, its one-shot slot),
++ * which prints its lines. Its result is reported and never stops the serve steps.
++ */
++static inline int
++KGBDdrWhich(uint32_t property)
++{
++    return property == 1 ? 0 : property == 2 ? 1 : -1;
++}
++
++static void
++KGBDdrBoot(void)
++{
++    kgb_serve.ddr = KGBChosen("hios-ddr-boot");
++    const int which = KGBDdrWhich(kgb_serve.ddr);
++    if (which < 0) {
++        return;
++    }
++    const uint64_t start = KGBNowUs();
++    kgb_serve.ddr_result = kebab_rpmh_ddr_command((uint32_t)which);
++    kgb_serve.ddr_us = KGBNowUs() - start;
++    printf("KEBAB GPUBOOT: ddr vote %s; property=%u result=%d us=%llu\n", which ? "MC0BASE" : "MC0MAX",
++        kgb_serve.ddr, kgb_serve.ddr_result, (unsigned long long)kgb_serve.ddr_us);
++}
++
+ static void
+ KGBServe(int chain)
+ {
+@@ -405,6 +438,7 @@
+     }
+     kgb_serve.phase = KGBV_RUNNING;
+     kgb_serve.start_us = KGBNowUs();
++    KGBDdrBoot();                       /* kebab 0096: before GPUMAP, never a stop */
+     for (uint32_t i = 0; i < KGB_SERVE_STEPS; ++i) {
+         const uint64_t start = KGBNowUs();
+         kgb_serve_steps[i].hold();
+@@ -425,9 +459,10 @@
+ static void
+ KGBServeLine(void)
+ {
+-    printf("KEBAB GPUSERVE: boot; metal=%u agx=%u phase=%u passed=%u failed_step=%u result=%d wifi=%u ms=%llu\n",
+-        kgb_serve.metal, kgb_serve.agx, kgb_serve.phase, kgb_serve.passed, kgb_serve.failed_step, kgb_serve.result,
+-        kgb_serve.wifi, (unsigned long long)(kgb_serve.elapsed_us / 1000));
++    printf("KEBAB GPUSERVE: boot; metal=%u agx=%u phase=%u passed=%u failed_step=%u result=%d wifi=%u ms=%llu "
++        "ddr=%u/%d\n", kgb_serve.metal, kgb_serve.agx, kgb_serve.phase, kgb_serve.passed, kgb_serve.failed_step,
++        kgb_serve.result, kgb_serve.wifi, (unsigned long long)(kgb_serve.elapsed_us / 1000), kgb_serve.ddr,
++        kgb_serve.ddr_result);              /* kebab 0096: ddr=hios-ddr-boot/the vote's result */
+ }
+ 
+ static void
