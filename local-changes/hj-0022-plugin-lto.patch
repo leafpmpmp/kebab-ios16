@@ -1,0 +1,34 @@
+diff -ruN a/tools/build-metal.py b/tools/build-metal.py
+--- a/tools/build-metal.py	2026-12-14 18:28:27
++++ b/tools/build-metal.py	2026-12-14 19:12:28
+@@ -77,6 +77,8 @@
+                         help='Diagnostic only: sample the compositor thread for 90 s; perturbs timing; default off')
+     parser.add_argument('--encode-thread', action='store_true',
+                         help='kebab hj-0021: backboardd runs the runtime\'s half of encoder calls on a thread of its own; default off')
++    parser.add_argument('--lto', action='store_true',
++                        help='kebab hj-0022: build the bridge with fat link-time optimization and one code unit; default off')
+     parser.add_argument('--turnip-render-mode', choices=['sysmem', 'autotune'], default='sysmem',
+                         help='Explicit comparison: allow Turnip to select GMEM; concurrent binning stays off')
+     parser.add_argument('--diagnostic-fresh-pattern', choices=['green'],
+@@ -140,6 +142,13 @@
+                NMB_RUNTIME_ID=runtime_id, NMB_FIXTURE_AIR=str(args.fixture_air.resolve()),
+                NMB_FC_AIR=str(args.function_constant_air.resolve()))
+     env.pop('DYLD_LIBRARY_PATH', None)
++    # kebab hj-0022: link-time optimization across metal2vulkan, its runtime and the bridge, through cargo's profile
++    # variables. No profile setting of the caller's environment reaches the build: a build without --lto is cargo's
++    # default release, as before.
++    for name in [name for name in env if name.startswith('CARGO_PROFILE_')]:
++        del env[name]
++    if args.lto:
++        env.update(CARGO_PROFILE_RELEASE_LTO='fat', CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1')
+     # Do not inherit an ambient diagnostic setting. Rust tracks option_env!
+     # in its dependency fingerprint, so a reused target directory rebuilds it.
+     env['HOUJI_DIAGNOSTIC_FRESH_PATTERN'] = args.diagnostic_fresh_pattern or ''
+@@ -185,6 +194,7 @@
+                   diagnostic_fresh_pattern=args.diagnostic_fresh_pattern,
+                   gpu_cpu_profile=args.gpu_cpu_profile,
+                   encode_thread=args.encode_thread,
++                  lto=dict(lto='fat', codegen_units=1) if args.lto else None,
+                   runtime_archive_sha256=digest(archive),
+                   plugin_sha256=digest(bundle / 'NativeAdrenoMetal'),
+                   turnip_sha256=digest(args.turnip), fixture_air_sha256=digest(args.fixture_air),
