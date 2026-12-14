@@ -1,0 +1,50 @@
+{
+  "note": "hj-0023: the device trees for GPU overlay generation 24 (plug-in 23: new textures start at zero, built with LTO). Staging from kernel.macho-gpu-metal1.adt as generation 23's; the normal image's from kernel.macho-gpu-overlay18-metal2-level6-ddr1-llcc2-boost.adt (run 161's base) with only hios-gpu-overlay replaced.",
+  "staging": {
+    "input_sha256": "611b43048677c216ce47f6d0b3428d5b4f54719c3696278d3656cda49143801b",
+    "output": "work/payload/kernel.macho-gpu-overlay24-stage.adt",
+    "bytes": 4058232,
+    "sha256": "d99233da89d61fe77de9c4454005af03466ab4e6ed646279c20b6fa803d65a3d",
+    "added": {
+      "hios-gpu-overlay": {
+        "bytes": 716,
+        "sha256": "f2d93ffcc0a61185f57380f7aa70add90843d7edcd582d53c724ac080c7b7f3e"
+      },
+      "hios-gpu-overlay-stage": {
+        "bytes": 64,
+        "sha256": "804e611f75c4fbe165afc1f0166367b52fa7ec1143abc364aff201696849820e"
+      }
+    },
+    "replaced": {
+      "hios-gpu-boot": {
+        "old_bytes": 4,
+        "old_sha256": "67abdd721024f0ff4e0b3f4c2fc13bc5bad42d0b7851d456d88d203d15aaa450",
+        "bytes": 4,
+        "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"
+      },
+      "hios-gpu-metal": {
+        "old_bytes": 4,
+        "old_sha256": "67abdd721024f0ff4e0b3f4c2fc13bc5bad42d0b7851d456d88d203d15aaa450",
+        "bytes": 4,
+        "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"
+      }
+    },
+    "command": "python3 -I tools/kebab-adt-chosen.py --in work/payload/kernel.macho-gpu-metal1.adt --out work/payload/kernel.macho-gpu-overlay24-stage.adt --replace hios-gpu-boot=work/gpu-overlay/u32-0.bin --replace hios-gpu-metal=work/gpu-overlay/u32-0.bin --prop hios-gpu-overlay=work/gpu-overlay/hios-gpu-overlay-24.bin --prop hios-gpu-overlay-stage=work/gpu-overlay/hios-gpu-overlay-stage-24.bin"
+  },
+  "normal": {
+    "input_sha256": "0de1c6c478556b1d8b4eb45c327eff4ed8d5a9f2467cb32a22602ed2b3dfa8dd",
+    "output": "work/payload/kernel.macho-gpu-overlay24-metal2-level6-ddr1-llcc2-boost.adt",
+    "bytes": 4058332,
+    "sha256": "81d2474c57ef125ca878414b733a7ebd1cf49ab9b6cb778a9a432b0015005862",
+    "added": {},
+    "replaced": {
+      "hios-gpu-overlay": {
+        "old_bytes": 716,
+        "old_sha256": "889bb0784d1243d58369cc77d24f2b7dbfd0a7b1a7b6b3c971f568d33675ec74",
+        "bytes": 716,
+        "sha256": "f2d93ffcc0a61185f57380f7aa70add90843d7edcd582d53c724ac080c7b7f3e"
+      }
+    },
+    "command": "python3 -I tools/kebab-adt-chosen.py --in work/payload/kernel.macho-gpu-overlay18-metal2-level6-ddr1-llcc2-boost.adt --out work/payload/kernel.macho-gpu-overlay24-metal2-level6-ddr1-llcc2-boost.adt --replace hios-gpu-overlay=work/gpu-overlay/hios-gpu-overlay-24.bin"
+  }
+}

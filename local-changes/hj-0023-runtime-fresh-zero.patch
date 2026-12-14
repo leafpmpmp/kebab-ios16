@@ -1,0 +1,237 @@
+diff -ruN a/crates/metal2vulkan-runtime/src/device/adopt.rs b/crates/metal2vulkan-runtime/src/device/adopt.rs
+--- a/crates/metal2vulkan-runtime/src/device/adopt.rs	2026-12-14 13:13:21
++++ b/crates/metal2vulkan-runtime/src/device/adopt.rs	2026-12-14 19:49:08
+@@ -333,6 +333,7 @@
+             fail_in_place_check: false,
+             in_place_render_targets: false,
+             dont_care_loads_keep: false,
++            fresh_textures_read_zero: false,
+             announce_each: raw.announce_each,
+             lowering_refuses: raw.lowering_refuses,
+             view_reinterpretation,
+diff -ruN a/crates/metal2vulkan-runtime/src/device/create.rs b/crates/metal2vulkan-runtime/src/device/create.rs
+--- a/crates/metal2vulkan-runtime/src/device/create.rs	2026-12-14 13:13:20
++++ b/crates/metal2vulkan-runtime/src/device/create.rs	2026-12-14 19:49:08
+@@ -204,6 +204,14 @@
+     /// Metal counterpart.
+     #[doc(hidden)]
+     pub dont_care_loads_keep: bool,
++    /// Let each device start a new `Private` texture at zero where Metal's compressed texture
++    /// reads a fixed pattern before anything writes it (`texture/heap_tiled.rs`'s `fresh_pattern`,
++    /// taken from Apple M-series GPUs; kebab hj-0023): for a consumer that stands for a GPU that
++    /// keeps no texture compressed (an iPhone X's A11), whose new textures read the zeros of fresh
++    /// memory. The texture keeps the zeros its first move writes, as Metal's uncompressed one
++    /// does here. Off by default: the pattern, as the probes measured it. No Metal counterpart.
++    #[doc(hidden)]
++    pub fresh_textures_read_zero: bool,
+     /// Where each device hands its pipeline records: one [`PipelineRecord`](crate::PipelineRecord)
+     /// per pipeline state creation that made its state (compute, render, mesh render and tile
+     /// render, and the additional-binary-functions forms; and the one-sample or factor-scaling
+@@ -244,6 +252,7 @@
+             fail_in_place_check,
+             in_place_render_targets,
+             dont_care_loads_keep,
++            fresh_textures_read_zero,
+             pipeline_records,
+         } = self;
+         f.debug_struct("DeviceOptions")
+@@ -272,6 +281,7 @@
+             .field("fail_in_place_check", fail_in_place_check)
+             .field("in_place_render_targets", in_place_render_targets)
+             .field("dont_care_loads_keep", dont_care_loads_keep)
++            .field("fresh_textures_read_zero", fresh_textures_read_zero)
+             .field(
+                 "pipeline_records",
+                 &pipeline_records.as_ref().map(|_| "hook"),
+@@ -1571,6 +1581,7 @@
+         fail_in_place_check: options.fail_in_place_check,
+         in_place_render_targets: options.in_place_render_targets,
+         dont_care_loads_keep: options.dont_care_loads_keep,
++        fresh_textures_read_zero: options.fresh_textures_read_zero,
+         view_reinterpretation,
+         generated_commands,
+         host_image_copy,
+@@ -1712,6 +1723,7 @@
+         fail_in_place_check,
+         in_place_render_targets,
+         dont_care_loads_keep,
++        fresh_textures_read_zero,
+         pipeline_records: _,
+     } = a;
+     *policy == b.policy
+@@ -1735,6 +1747,7 @@
+         && *fail_in_place_check == b.fail_in_place_check
+         && *in_place_render_targets == b.in_place_render_targets
+         && *dont_care_loads_keep == b.dont_care_loads_keep
++        && *fresh_textures_read_zero == b.fresh_textures_read_zero
+ }
+ 
+ /// The group of `made` for `options`: the live one, or a new one on a new instance. Its index.
+@@ -2098,5 +2111,25 @@
+         // SAFETY: the callback data and its strings live for the call, and `user` is the sink,
+         // alive until every call of the test returned.
+         unsafe { deliver(severity, kind, &data, user as *mut std::ffi::c_void) };
++    }
++}
++
++/// kebab hj-0023: the option is off unless a consumer turns it on, and a device made for one
++/// setting is never the group of the other's.
++#[cfg(test)]
++mod kebab_hj0023 {
++    use super::{same_options, DeviceOptions};
++
++    #[test]
++    fn fresh_textures_read_zero_is_off_by_default_and_tells_devices_apart() {
++        let off = DeviceOptions::default();
++        assert!(!off.fresh_textures_read_zero);
++        let on = DeviceOptions {
++            fresh_textures_read_zero: true,
++            ..DeviceOptions::default()
++        };
++        assert!(same_options(&off, &off.clone()));
++        assert!(same_options(&on, &on.clone()));
++        assert!(!same_options(&off, &on));
+     }
+ }
+diff -ruN a/crates/metal2vulkan-runtime/src/device/mod.rs b/crates/metal2vulkan-runtime/src/device/mod.rs
+--- a/crates/metal2vulkan-runtime/src/device/mod.rs	2026-12-14 13:13:21
++++ b/crates/metal2vulkan-runtime/src/device/mod.rs	2026-12-14 19:49:08
+@@ -321,6 +321,9 @@
+     /// It takes a stored color attachment's `DontCare` load as a `Load`, keeping its texels
+     /// (`DeviceOptions::dont_care_loads_keep`, `render_pass.rs`'s `keeps_dont_care`).
+     pub(crate) keeps_dont_care_loads: bool,
++    /// Its new `Private` textures read zero, not Metal's fresh pattern
++    /// (`DeviceOptions::fresh_textures_read_zero`; kebab hj-0023).
++    pub(crate) fresh_reads_zero: bool,
+     /// How no-copy buffers import host memory, or why they are refused.
+     pub(super) host_import: Result<Importer, metal2vulkan::error::Unsupported>,
+     /// Whether the device imports a pointer to shared memory, once asked
+@@ -1201,6 +1204,8 @@
+     /// It takes a stored color attachment's `DontCare` load as a `Load`
+     /// (`DeviceOptions::dont_care_loads_keep`).
+     pub(super) dont_care_loads_keep: bool,
++    /// Its new `Private` textures read zero (`DeviceOptions::fresh_textures_read_zero`).
++    pub(super) fresh_textures_read_zero: bool,
+     /// Its views may reinterpret an image's components ([`DeviceShared`]'s field), outside
+     /// `enabled`'s vocabulary.
+     pub(super) view_reinterpretation: bool,
+@@ -1279,6 +1284,7 @@
+             fail_in_place_check,
+             in_place_render_targets,
+             dont_care_loads_keep,
++            fresh_textures_read_zero,
+             view_reinterpretation,
+             generated_commands,
+             host_image_copy,
+@@ -1866,6 +1872,7 @@
+             in_place_render: crate::in_place::InPlaceChecks::new(fail_in_place_check),
+             renders_in_place: in_place_render_targets,
+             keeps_dont_care_loads: dont_care_loads_keep,
++            fresh_reads_zero: fresh_textures_read_zero,
+             host_import,
+             shared_pointer_imports: OnceLock::new(),
+             extended_dynamic_state,
+diff -ruN a/crates/metal2vulkan-runtime/src/tests/heap_tiled.rs b/crates/metal2vulkan-runtime/src/tests/heap_tiled.rs
+--- a/crates/metal2vulkan-runtime/src/tests/heap_tiled.rs	2026-12-13 15:10:41
++++ b/crates/metal2vulkan-runtime/src/tests/heap_tiled.rs	2026-12-14 19:49:08
+@@ -1473,3 +1473,16 @@
+         assert_eq!(own_heap_layout(&HeapLayout::Measured, 4, apart), None);
+     }
+ }
++
++/// kebab hj-0023: a device whose new textures read zero takes no pattern at any level count; any
++/// other takes it wherever Metal compresses a level, and nowhere it compresses none.
++#[test]
++fn a_device_whose_new_textures_read_zero_takes_no_pattern() {
++    use crate::texture::heap_tiled::takes_fresh_pattern;
++    for levels in [1, 2, 15] {
++        assert!(takes_fresh_pattern(levels, false), "{levels}");
++        assert!(!takes_fresh_pattern(levels, true), "{levels}");
++    }
++    assert!(!takes_fresh_pattern(0, false));
++    assert!(!takes_fresh_pattern(0, true));
++}
+diff -ruN a/crates/metal2vulkan-runtime/src/texture/heap_tiled.rs b/crates/metal2vulkan-runtime/src/texture/heap_tiled.rs
+--- a/crates/metal2vulkan-runtime/src/texture/heap_tiled.rs	2026-12-13 15:10:41
++++ b/crates/metal2vulkan-runtime/src/texture/heap_tiled.rs	2026-12-14 19:49:08
+@@ -605,6 +605,14 @@
+     colour && usage.intersects(plain)
+ }
+ 
++/// kebab hj-0023: whether a new texture takes Metal's fresh pattern ([`fresh_pattern`]) over the
++/// first `levels` ([`pattern_levels`]): none where there are none, and none on a device whose new
++/// textures read zero (`DeviceOptions::fresh_textures_read_zero`), where the texture keeps the
++/// zeros its first move writes, as a GPU that keeps no texture compressed answers.
++pub(crate) fn takes_fresh_pattern(levels: u32, reads_zero: bool) -> bool {
++    levels != 0 && !reads_zero
++}
++
+ /// What a new `Private` texture Metal keeps losslessly compressed ([`metal_compresses`]) reads
+ /// before anything writes it, by pixel format: not zero, but one fixed texel in every texel of each
+ /// level whose shorter side is 16 texels or more ([`pattern_levels`]), and every sample (an Apple
+diff -ruN a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+--- a/crates/metal2vulkan-runtime/src/texture.rs	2026-12-14 10:08:43
++++ b/crates/metal2vulkan-runtime/src/texture.rs	2026-12-14 19:49:08
+@@ -3318,6 +3318,13 @@
+         if levels == 0 {
+             return Ok(None);
+         }
++        // kebab hj-0023: on a device whose new textures read zero, no pattern: the zeros of the
++        // first move stay. Counted, with level 0's texels (each layer's).
++        if !heap_tiled::takes_fresh_pattern(levels, self.shared().fresh_reads_zero) {
++            let texels = width * height * u64::from(plan.layers);
++            self.shared().counts.fresh_zeroed(texels);
++            return Ok(None);
++        }
+         let pattern = houji_pattern_probe(pf, levels, pattern);
+         let single = layout.samples == 1 && plan.usage.contains(ImageUsageFlags::TRANSFER_DST);
+         let copies = |texel: &'static [u8]| -> Result<Pattern, Error> {
+diff -ruN a/crates/metal2vulkan-runtime/src/work_counts.rs b/crates/metal2vulkan-runtime/src/work_counts.rs
+--- a/crates/metal2vulkan-runtime/src/work_counts.rs	2026-12-14 13:13:20
++++ b/crates/metal2vulkan-runtime/src/work_counts.rs	2026-12-14 19:49:08
+@@ -340,6 +340,8 @@
+     dont_care_kept_pixels: AtomicU64,
+     dont_care_colors_cleared: AtomicU64,
+     dont_care_cleared_pixels: AtomicU64,
++    fresh_zeroed_textures: AtomicU64,
++    fresh_zeroed_texels: AtomicU64,
+     render_checks_run: AtomicU64,
+     render_checks_passed: AtomicU64,
+     render_checks_failed: AtomicU64,
+@@ -2291,6 +2293,14 @@
+             .fetch_add(pixels, Ordering::Relaxed);
+     }
+ 
++    /// kebab hj-0023: a new `Private` texture started at zero where Metal's compressed one reads
++    /// its fresh pattern, on a device whose new textures read zero, with level 0's `texels`
++    /// (each layer's).
++    pub(crate) fn fresh_zeroed(&self, texels: u64) {
++        self.fresh_zeroed_textures.fetch_add(1, Ordering::Relaxed);
++        self.fresh_zeroed_texels.fetch_add(texels, Ordering::Relaxed);
++    }
++
+     /// Of the textures `host_texture_in_place` counts, one whose usage renders into it
+     /// (`in_place.rs`'s render targets).
+     pub(crate) fn host_render_target_in_place(&self) {
+@@ -4689,6 +4699,12 @@
+     pub dont_care_colors_cleared: u64,
+     /// Of `dont_care_colors_cleared`, the pixels.
+     pub dont_care_cleared_pixels: u64,
++    /// kebab hj-0023: new `Private` textures started at zero where Metal's compressed one reads
++    /// its fresh pattern, on a device whose new textures read zero
++    /// (`DeviceOptions::fresh_textures_read_zero`).
++    pub fresh_zeroed_textures: u64,
++    /// Of `fresh_zeroed_textures`, level 0's texels (each layer's).
++    pub fresh_zeroed_texels: u64,
+     /// Classes of host pages the device's check of rendering into an image over them answered
+     /// for in this process: `render_checks_passed`, `render_checks_failed` and
+     /// `render_checks_unchecked` together (a class whose first move did not pass is unchecked).
+@@ -5720,6 +5736,8 @@
+             dont_care_kept_pixels: counters.dont_care_kept_pixels.load(Ordering::Relaxed),
+             dont_care_colors_cleared: counters.dont_care_colors_cleared.load(Ordering::Relaxed),
+             dont_care_cleared_pixels: counters.dont_care_cleared_pixels.load(Ordering::Relaxed),
++            fresh_zeroed_textures: counters.fresh_zeroed_textures.load(Ordering::Relaxed),
++            fresh_zeroed_texels: counters.fresh_zeroed_texels.load(Ordering::Relaxed),
+             render_checks_run: counters.render_checks_run.load(Ordering::Relaxed),
+             render_checks_passed: counters.render_checks_passed.load(Ordering::Relaxed),
+             render_checks_failed: counters.render_checks_failed.load(Ordering::Relaxed),

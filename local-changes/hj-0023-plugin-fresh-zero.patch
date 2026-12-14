@@ -1,0 +1,63 @@
+diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-14 18:49:48
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-14 19:49:08
+@@ -2262,7 +2262,10 @@
+  row("XR pf553 pipelines=%llu failed=%llu two-plane-surfaces=%llu",(unsigned long long)gXr553Pipelines.load(),(unsigned long long)gXr553Failures.load(),(unsigned long long)gXrPlanarSurfaces.load());
+  row("TEX properties unoptimized=%llu swizzled=%llu views=%llu",(unsigned long long)gTextureUnoptimizedRequests.load(),(unsigned long long)gTextureSwizzledRequests.load(),(unsigned long long)gTextureSwizzledViews.load());
+  uint64_t patternProbe[2]={};nmb_pattern_probe_stats(patternProbe);
+- row("INIT green-marker=%llu plans=%llu",(unsigned long long)patternProbe[0],(unsigned long long)patternProbe[1]);
++ // kebab hj-0023: new textures started at zero in place of Metal's fresh pattern (fz) and their level 0's texels (millions).
++ uint64_t freshZeroed[2]={};if(gDevice)nmb_device_fresh_zeroed(gDevice,freshZeroed);
++ row("INIT green-marker=%llu plans=%llu fz%llu/%lluM",(unsigned long long)patternProbe[0],(unsigned long long)patternProbe[1],
++     (unsigned long long)freshZeroed[0],(unsigned long long)(freshZeroed[1]/1000000));
+  row("ANS hits=%llu misses=%llu entries=%llu",(unsigned long long)gAnswerHits.load(),
+      (unsigned long long)gAnswerMisses.load(),(unsigned long long)gAnswerEntries.load());
+  row("TU mode=%s flags=%s",houji_turnip::renderMode(),getenv("TU_DEBUG")?:"unset");
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-14 17:47:42
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-14 19:49:08
+@@ -43,6 +43,8 @@
+ void nmb_thread_qos_stats(uint64_t out[6]);
+ /* Diagnostic fresh-pattern marker: enabled flag, planned texture count. No GPU work. */
+ void nmb_pattern_probe_stats(uint64_t out[2]);
++/* kebab hj-0023: new textures started at zero in place of Metal's fresh pattern, and their level 0's texels. */
++bool nmb_device_fresh_zeroed(const NmbDevice *, uint64_t out[2]);
+ /* Checked/remapped ranges, identity queries/unknowns, total/max query us. */
+ bool nmb_no_copy_remaps(uint64_t out[6]);
+ /* Artifact lookups and driver pipeline records are separate cache layers. */
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-14 18:28:27
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-14 19:49:08
+@@ -181,6 +181,9 @@
+         // kebab hj-0018: a stored color attachment's DontCare load taken as a Load, keeping its texels, where a Load records
+         // nothing: only while Turnip renders every pass straight to memory.
+         options.dont_care_loads_keep = options.in_place_render_targets;
++        // kebab hj-0023: new textures read zero, as the iPhone X's GPU (no lossless compression) reads them, in place of
++        // the pattern an Apple M-series GPU's compressed texture reads (opaque magenta in 8-bit colour formats).
++        options.fresh_textures_read_zero = true;
+         Ok(boxed(NmbDevice(Device::system_default_with(&options).map_err(e("device"))?, std::sync::OnceLock::new(), std::sync::Mutex::new(NoCopyPages::default()))))
+     })
+ }
+@@ -451,6 +454,22 @@
+     let counts = metal2vulkan_runtime::houji_pattern_probe_statistics();
+     // SAFETY: the C header requires two writable words.
+     unsafe { std::ptr::copy_nonoverlapping(counts.as_ptr(), out, counts.len()); }
++}
++
++/// kebab hj-0023: new textures the device started at zero in place of Metal's fresh pattern, and their level 0's texels
++/// (each layer's), from its work counts, into the caller's 2 words.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_device_fresh_zeroed(device: *const NmbDevice, out: *mut u64) -> bool {
++    guard(false, || {
++        if out.is_null() {
++            return Err("null fresh zeroed".into());
++        }
++        // SAFETY: the header's 2 words.
++        let out = unsafe { std::slice::from_raw_parts_mut(out, 2) };
++        let w = get(device)?.0.work_counts();
++        out.copy_from_slice(&[w.fresh_zeroed_textures, w.fresh_zeroed_texels]);
++        Ok(true)
++    })
+ }
+ 
+ /// Separate artifact and driver-record counters, mirroring the C ABI.
