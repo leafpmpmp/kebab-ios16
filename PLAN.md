@@ -6440,6 +6440,33 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **173b, normal:** `out/kebab-p134g28l6d1c2b.img` (`ea2b4f67…`, 74,199,040 B): 172b's 604-byte arguments, owner module 27, generation 28. It differs from 172b only in the device tree and the owner module. Record `payload-p134g28l6d1c2b.json`.
     - Back: `out/kebab-p133g24l6d1c2b.img` (generation 24 stays on Preboot).
   - **Next: run 173**, as planned above.
+- **Run 173: the snapshots are stored purple, as flat single-colour images, and the GPU reads them exactly** (owner: "Yes, run 173", 2026-12-15, present, on the home network; logs `p173a.log`, `p173b.log`, `p173c.log`, journal `logs/p173-pull1/` to `pull4/`).
+  - **The consoles:** the consoles of 172c and 173a were still running when 173b's started. All three opened `/dev/ttyACM1` and the port kept closing ("multiple access on port?"). As a result:
+    - 173a's hash, WRITTEN and check lines were lost;
+    - 173b's mount line went to `p172c.log` and its `GPUBOOT` line to `p173a.log`.
+    - Both old consoles were stopped, and from then on 173b's was alone. Each boot's console is now stopped before the next one starts.
+  - **173a:** staged generation 28. Its panic message is the one 0072 raises only when every file was written and the every-boot check passed.
+  - **173b:** generation 28 mounted (check 471 ms, mount 2.5 ms), the GPU chain passed 21 steps. Before leaving 172c, the journal ended at 32,101,779 B; 173b's part starts there.
+  - **The startup check (`A start`, `AK st2`):**
+    - At all three sizes, every void-extent block's centre is read exactly as stored (`vx0`). The blocks copied back through an image match the memory (`cp0`), including 846 × 1827's partial last block row. Every texel of the first and last block rows is right, except the zero blocks' texels.
+    - **Turnip decodes an error block (all zeros) to transparent black, `00000000`, not to Apple's opaque magenta** (`zc00000000`, `eo` = every zero block). The wrong edge texels are exactly the zero blocks': 144 + 108 at 846 × 1827, 192 + 208 at 1125 × 2436, 48 + 24 at 217 × 215. `st2` means only that: the check expected Apple's error colour.
+    - So the runtime's copy and Turnip's ASTC sampling are right at the snapshots' sizes. An error block cannot make magenta on this phone.
+  - **Each snapshot (17 checked, none failed, none differing from its memory, none with an invalid, reserved or HDR block):**
+    - #1–#4, 1125 × 2436 (made at boot): 168,812 void-extent blocks and 2,926 valid blocks; stored `74acff`, decoded `74acfe`; no signature.
+    - **#5–#13, 846 × 1827 (tab overview, then app switcher): every one of the 96,884 blocks is a void-extent block of one colour, `f9c6f9`, with the signature.** Each decodes to exactly that colour.
+    - **#14–#17, 846 × 1827 (app switcher): 96,882 void-extent blocks of `b34db3` and 2 valid blocks, all with the signature.** Each decodes exactly.
+    - Every one arrived with its memory already filled and was never copied through our layout (`AU i0 o0`).
+  - **The owner's steps:**
+    - Tab overview (14:55): `FBCOLOR?` gave `c09ec0`, `cca9cc`, `f2cff2` and `fbeefb` in the background.
+    - A new tab on a plain page, then the tab overview again (14:56): one more 846 × 1827 snapshot (#8, flat `f9c6f9`, also loaded already filled). A tile with real content appeared on screen (`f1f5f7`, `f3f3f3`, blue `446d8f`) over the same purple background.
+    - **The owner: "Tiles are normal all the time, it's the background that's purple."** The tiles are drawn from other textures. The purple is the background, which run 171's pass 3.1 draws from the 846 × 1827 image.
+    - App switcher, a card pushed left (15:00): the card behind `b9a1b2`, `b69fb4`, `a391a4`; the front card mostly light (`fbf5fb`, `faf6fa`), with `f1d7f0` in places.
+  - **173c:** back on `p133g24l6d1c2b`: generation 24 mounted, the GPU chain passed.
+  - **What this means:**
+    - The purple is in the stored pictures. Each is an 846 × 1827 image (three quarters of the screen) of one flat colour: `f9c6f9` (light) or `b34db3`. A picture of an app or a page would have edges and text, so would have valid blocks; these have none. They are pictures of a blank surface whose colour is wrong: red equals blue, green low.
+    - Our ASTC path did not make them: Quartz Core receives their blocks already written, at exactly the layout's size. Their maker is whoever writes those blocks (an encoder on the CPU, from a render or a stored file).
+    - Unknown: whether they are made in this boot (and if so, whose render they come from and whether that render went through our GPU) or read from files saved in an earlier boot. Run 171's trace saw no render into an 846 × 1827 target in its windows.
+  - **Next, to be asked:** research (read-only) which iOS component makes three-quarter-scale ASTC snapshots of a blank surface, where it keeps them, whether they survive a reboot, and what render they come from; then a way to tell a stale file from a fresh render on the phone.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
