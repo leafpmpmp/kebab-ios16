@@ -6343,10 +6343,41 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **What this means:**
     - The refused-copy cause is ruled out for this purple: no copy took place, and no block is zero. The layout fix stays (it is Apple's rule, measured), but it did not change what is drawn.
     - The snapshots' bytes reach the texture whole and nonzero. The purple is either **in the stored picture** (the snapshot was taken from a frame that was already purple, so the encoded blocks hold the tint) or **in how 846 × 1827 ASTC reaches the sampler** (the runtime's copy of the block rows into its shadow image with a partial last block row, or Turnip's sampling). The 1125 × 2436 snapshots, whose height is whole blocks, drew right in run 171.
-  - **Next, to be asked: plan hj-0028,** which tells those two apart on the phone, without sending any picture off it:
+  - **Next: hj-0028, planned below** (first sketched here), which tells those two apart on the phone, without sending any picture off it:
     - In each `A` line, statistics of the stored blocks that need no full decode: the count of void-extent (constant-colour) blocks and their mean colour, read straight from the block, and the count of blocks whose encoding is reserved (those decode to the error colour). A tinted mean says the stored picture is purple; a neutral one says the bytes are clean and the purple is made after.
     - The decoded texture itself: backboardd samples each new snapshot once on the GPU into a small RGBA8 image (a few hundred texels), and the `A` line gives its mean and the signature count, set beside the void-extent colours of the same blocks.
     - If the stored picture is purple: where snapshots are taken (the render that produces them) is next, and whether new snapshots, made under the current GPU, are tinted.
+- **Plan: hj-0028 and run 173, the snapshots' stored colours against their decoded colours** (owner: "Yes, plan it", 2026-12-15; read-only: run 172's journal, the bridge's embedded-AIR path (`NMB_FC_AIR`, `Library::from_air`), hj-0027's replay kernel).
+  - **The question:** run 172's 846 × 1827 snapshots reach their textures whole (no zero block), yet the cards drawn from them are purple. Either the stored picture is purple, or the purple is made between the stored blocks and the sampler (the runtime's copy into its shadow image, Turnip's decoder), or later in the draw.
+  - **The handle:** many blocks of a snapshot of a flat UI are void-extent blocks, which state their colour outright (four 16-bit channels in the block). That colour is the stored picture's, read with no decoder; and the GPU must decode every texel of such a block to exactly that colour (within one 8-bit step). So one snapshot gives both answers.
+  - **hj-0028 (plug-in, a diagnostic build: `build-metal.py --gpu-astc-check`, `HOUJI_GPU_ASTC_CHECK`, with hj-0027's trace; backboardd only):**
+    - **A read kernel** (`astc_read.ll`, the runtime's own `read_texels` kernel from its ycbcr tests, with a variant reading each block's centre texel), assembled by `llvm-as` at build time and embedded as the bridge embeds its function-constant fixture (`NMB_ASTC_READ_AIR`). hj-0027's replay already made a pipeline from it through the runtime.
+    - **A startup check** (backboardd, once, after the existing ASTC copy check): native raw ASTC textures of 846 × 1827, 1125 × 2436 and 217 × 215 over known void-extent blocks (apple-probe's pattern, which Apple's GPU decodes exactly), each block's centre texel read, and every texel of the first and last block rows. A journal line `A start` and an `ACCEL?` row give the texels wrong by size and by block row. This qualifies the sampling the existing check leaves out ("sampling not qualified").
+    - **A check of each snapshot** (the first 32 ASTC textures made, right after their `A new` line), on a command buffer of the plug-in's own:
+      - the GPU image's blocks copied back to a buffer and compared with the memory: blocks differing, and the first block row that differs (the runtime's copy, with the partial last block row);
+      - each block's centre texel read through the sampler.
+      - On the CPU, at completion: each block classed as void-extent (LDR or HDR), reserved (block mode bits 0–3 zero), invalid by ASTC's other rules (a weight grid larger than the block, more than 64 weights, weight bits outside 24–96, four partitions with two planes, too few colour bits, more than 18 colour values), or valid.
+      - `A check #n` line: the class counts; the void-extent blocks' mean colour and how many have the signature (the stored picture); the decoded centres' mean, signature count and opaque-magenta count; at void-extent blocks, how many decoded centres differ from the stored colour; among valid blocks, how many decode to opaque magenta (an error the encoding does not call for).
+      - Only counts and mean colours leave the phone, as with `FBCOLOR?`; no picture.
+    - `ACCEL?`: a row `AK` with checks done, the stored-signature and decoded-signature totals, the void-extent mismatches and the valid-but-magenta blocks.
+  - **Host tests:**
+    - **The block classifier against Apple's decoder, on the Mac** (extending `apple-probe.m`): about 20,000 chosen and random blocks (each mode family, the edge cases above, void-extent LDR and HDR with and without extents), decoded by Apple's GPU in an `ASTC_4x4_LDR` texture. A block Apple decodes to the error colour must be classed invalid, reserved or HDR, and one it decodes otherwise must be classed valid or LDR void-extent. The answers are kept in the test's folder and the classifier (Rust) is run against them on this PC. Mutants.
+    - **The check's statistics** (Rust unit tests): blocks and decoded buffers built by hand (tinted and neutral void-extent colours, mismatches, magenta at valid blocks, a partial last block row) give the expected line.
+    - **The kernel on lavapipe:** both entry points through the runtime over an `RGBA8` texture (lavapipe cannot sample native raw ASTC, as hj-0027 found).
+    - **`check.py`:** the switch, backboardd only, the cap of 32, the check encoded after the texture is made, the texture held until the check completes, the journal lines and the row. Mutants.
+  - **Build:** plug-in 27 (`--lto --gpu-astc-trace --gpu-astc-check`, against `m2v-hj0023`), owner module 27, overlay generation 28, ADTs, images 173a (staging) and 173b. Kernel 134 stays. The image script is written whole, not by substitution, and its stage record is checked against the overlay's before building (run 172's lesson).
+  - **Run 173 (asked; the owner present, on the home network):**
+    1. 173a stages generation 28; 173b boots, and the owner unlocks. The startup check's line and row.
+    2. Safari's tab overview, about 20 s, a `FBCOLOR?` reading.
+    3. A fresh snapshot: in Safari, a new tab on a plain page, then the tab overview again (a snapshot made under today's GPU). A `FBCOLOR?` reading.
+    4. The app switcher with a card pushed left, a `FBCOLOR?` reading.
+    5. `ACCEL?`, the journal from this boot's start (the size taken before leaving the base image), and back on `p133g24l6d1c2b`.
+  - **What each answer leads to:**
+    - **The startup check finds wrong texels at 846 × 1827:** the runtime's copy or Turnip's sampling at that size; reproducible without the owner, fixed in hj-0029.
+    - **The void-extent colours carry the signature:** the stored picture is purple. Next is where snapshots are made (the render that produces them) and whether the fresh snapshot of step 3 is tinted too.
+    - **Stored colours neutral, decoded ones at void-extent blocks wrong:** real snapshots sample differently from the known blocks. Their descriptors (swizzle, sRGB, view) and block classes are next.
+    - **Valid blocks decoding to magenta, or many invalid ones:** the encoder's output and Turnip's decoder disagree; which blocks, set against Apple's decoder on the Mac.
+    - **All clean:** the texture is innocent and the purple is made by the draw (run 171's pass 3.1: the `TimgA2Xhf_Ixrg` draw and the 86 × 86 `A8` mask after it). Next is a replay of those draws with a known texture on the phone's self-test.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
