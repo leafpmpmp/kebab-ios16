@@ -6220,6 +6220,37 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     4. The app switcher with a card pushed left, moved a little for about 40 s. Two `FBCOLOR?` readings.
     5. The journal pulled from this boot's start (`kebab-log-pull.py --from`), then `tools/kebab-frame-trace.py`.
     6. Back on `p133g24l6d1c2b`.
+- **Run 171: the purple is made by drawing Safari's 846 x 1827 ASTC snapshots** (owner: "Yes, run 171", 2026-12-15; the owner at the phone, on the home network).
+  - **171a** staged generation 26: 6 files (35,770,195 B) written under `/private/preboot/.hios-gpu-26`, every hash matched, the every-boot check passed, then the staging panic as designed.
+  - **171b** booted with generation 26 mounted (check 490 ms), the GPU chain passed (21 steps), the display on. `ACCEL?` showed the trace waiting (`TR st1`); it armed at 95 s.
+    - Before leaving 170c, `LOGGET 0 1` gave the journal's size, 29,160,755 B: 171b's part starts there.
+    - **Tab overview** (`FBCOLOR?` twice): `662166` across the background (rows 7–9), `5b255b` below the cards, as in run 168.
+    - **App switcher, a card pushed left** (`FBCOLOR?` twice): the card behind tinted, `ad99ad`, `b19eb2`, `9d8c9d`, `b3a0b4` (red equal to blue, green lower).
+    - The trace at the end: `TR st2 w20 p91 d939 c517 b485 s201` (20 windows, 485 MB copied), no `TE`. Windows open only on frames, so a still screen took none.
+    - The journal from 29,160,755 to 31,251,238 (2,090,483 B) pulled in 7 s, its CRC matched (`logs/p171-pull/`). 4,090 `T` lines: 574 `K`, 91 `P`, 939 `D`, 517 `C` (copies measured), 201 `S` (91 memoryless, 90 framebuffer-only, 20 compressed), no `E` or `X`. `kebab-frame-trace.py`: 0 lines not understood.
+    - No GPU fault, no panic, backboardd never exited.
+    - **Unexpected:** mediaserverd aborted once (signal 6) during the tab overview part, while the trace was copying. Runs 169, 170b and 170c had none. Whether the trace's GPU work caused it is not known.
+  - **The finding: pass 3.1** (window 3, the tab overview), onto `t1`, a 1125 x 2436 `BGRA8Unorm` IOSurface it loads:
+    1. `PBGRAXm_A2Xhf`, a fill;
+    2. `PBGRAXm_TimgA2Xhf_Ixrg`, sampling `t5`: format 204, **`ASTC_4x4_LDR`, 846 x 1827, `Shared`, over a buffer of the caller's pages (no copy)**;
+    3. `PBGRABsovXm_TcimA2Xhf_Ialp`, source-over through an 86 x 86 `A8` mask.
+    - Before it, 1,951,760 of `t1`'s 2,740,500 texels had the signature (mean `7b527b`, the previous frame). After it, every texel has it (mean `541354`).
+    - Its measured inputs are clean, but `t5` is not measured: the trace skips compressed formats by design. So "inputs clean" in the tool's note means "measured inputs clean".
+    - Next, 3.3 downsamples `t1` into a 142 x 142 blur source (all signature, mean `4d114d`), and 3.4 draws the overview's cards over `t1` (mean `805080` after).
+  - **The ASTC textures:** all 16 format-204 textures are snapshots, 846 x 1827 (three quarters of the screen) or 1125 x 2436, `Shared`, read-only, over the caller's pages.
+    - The **846 x 1827** ones are drawn in the tab overview (windows 1, 2, 3, 6) and in the app switcher's cards (windows 15–17): where the purple is.
+    - The **1125 x 2436** ones are drawn into a cleared 1028 x 2052 target in windows 12 and 13: the result has **no signature at all** (mean `74aafe`).
+    - The other two passes the tool flagged (2.7, 18.2) downsample the framebuffer-only display surface, which the trace does not copy: they carry what is already on screen and do not make it.
+  - **The likely cause, not yet established:**
+    - The runtime's ASTC notes (`metal2vulkan-runtime/src/astc.rs`): a block of zeros reads magenta, the error block. Pure magenta dimmed over grey is a grey with (a, 0, a) added.
+    - If packed tightly, an 846-wide row of 4 x 4 blocks is 212 x 16 = 3,392 B, a multiple of 64; a 1125-wide row is 282 x 16 = 4,512 B, not one. Turnip needs 64-byte rows to use the caller's pages as they are (the host-page note under "Next, to be asked (speed)"), so the two sizes most likely take different paths in the runtime, and the 846-wide one's image does not hold the caller's blocks.
+    - Which path, and why its blocks are missing, is the next question; it needs no phone.
+  - **Back:** `out/kebab-p133g24l6d1c2b.img` flashed to `boot_b`; generation 24 mounted (check 392 ms), the GPU chain passed, the display came on. Generations 25 and 26 stay on Preboot.
+  - **Next, to be asked: plan hj-0027,** the snapshot draw replayed off the phone:
+    - an `ASTC_4x4_LDR` texture over a no-copy buffer at 846 x 1827 (rows of 3,392 B) and 1125 x 2436 (4,512 B), filled with known blocks and drawn as pass 3.1 draws it;
+    - through the runtime on lavapipe, and with the runtime's path choices given Turnip's format features (ASTC, linear tiling, row alignment), to find the path the 846-wide texture takes and where its blocks go;
+    - then the fix and a run.
+    - Also: `kebab-frame-trace.py` should name an adding pass's unmeasured inputs rather than call them clean.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
