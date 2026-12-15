@@ -6642,6 +6642,28 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - `SNAPASIDE com.apple.mobilesafari`;
     - if needed, `SNAPBACK com.apple.mobilesafari`;
     - `SNAPLS` as before.
+- **Run 176: Safari's launch images moved aside; SplashBoard made new ones, and the purple came back with them** (owner: "Yes, run 176", 2026-12-15, present, on the home network; logs `p176a.log`, `p176b.log`, `p176c.log`, listings `logs/p176a-snapls1.txt`, `p176a-snapls2.txt`, `p176b-snapls1.txt` to `3`, journal `logs/p176-pull1/`, `pull2/`, camera `captures/p176/`).
+  - **176a** (`p136g28l6d1c2b`): generation 28 mounted (check 474 ms), the GPU chain passed 21 steps. `SNAPLS`: 156 containers, 77 with `Library/SplashBoard`; Safari is app 126 with run 175's 11 files.
+  - **`SNAPASIDE com.apple.mobilesafari`:** "one of 156 containers has its launch group under Library/SplashBoard", then "Library/SplashBoard moved to Library/SplashBoard.kebab-old". The next `SNAPLS`: all 11 files under `.kebab-old` with their sizes and dates unchanged; the only other change was Calendar's scene snapshots, remade at every boot.
+  - **176b** (the same image again, so no process held the old images): generation 28 mounted, the chain passed. `SNAPLS` before the owner's steps: Safari had no `Library/SplashBoard`.
+  - **Tab overview (17:09):** still purple.
+    - `FBCOLOR?`: the top rows `f6c4f6`, the greys 192–223 red and blue 45 over green. The camera: tiles normal, background purple.
+    - The journal: three 846 × 1827 textures (#5–#7), each all 96,884 blocks flat `f9c6f9` with the signature, as in runs 173 and 174.
+    - `SNAPLS`: a new `Library/SplashBoard` for Safari, with one launch image of 2,062 B (the old ones 2,043 B), made 17:08:53.
+    - The journal's clock against the console's (the tab overview's last frame at 17:08:59.2, `t` 110.4 s): #5 was made at about 17:08:53.7, the same second as the file.
+  - **App switcher, a card pushed left (17:13):** purple cards (`cebacd`, `c9b5c8`; mid greys red and blue 15–27 over green).
+    - 17 new 846 × 1827 textures, each flat with the signature: `f9c6f9` (all 96,884 blocks) or `b34db3` (96,861 blocks and 23 valid blocks).
+    - Safari's new downscaled launch image (1,222 B; the old one 1,216 B) was written at 17:12:27; three `b34db3` textures (#10–#12) were made at about 17:12:27–28. Safari's new scene snapshots were written at 17:12:32, with two textures (#14, #15) at about 17:12:32.
+    - Settings' and Photos' cards also showed; their old launch images are still in place, so some of these textures are theirs.
+    - `ACCEL?`: normal.
+  - **176c:** back on `p133g24l6d1c2b`: generation 24 mounted, the chain passed. Safari's old images stay under `.kebab-old`, its new ones in `Library/SplashBoard` (`SNAPBACK` needs kernel 136).
+  - **What this means:**
+    - The old files were not the only source. With them out of reach, SplashBoard made new launch images today, and each time one was written, a flat purple 846 × 1827 texture appeared in the same second, in exactly the setup-day colours (`f9c6f9` = grey 248 under 20 % magenta, `b34db3` = grey 128 under 40 %).
+    - So most likely today's renders still make these images purple, by a path hj-0023 does not cover. That is the plan's second outcome.
+    - **Not proven:** the link between the new files and the textures rests on timing; the journal does not name a texture's source, and the files' bytes were not read.
+  - **Next, to be asked:**
+    - Settle it first: read Safari's new launch image itself (2,062 B) and decode it on the host. Its header gives its size, and its blocks its colour. `LOGGET` reads only the diagnostics folders and the plug-in's files today, so this is a kernel change for one more path kind (launch images under an app's `Library/SplashBoard`), read-only.
+    - If it is purple: find the render that makes it (splashboardd's launch-image render, and whether it runs through our plug-in in its own process).
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
