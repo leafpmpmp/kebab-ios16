@@ -6586,6 +6586,41 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **Safari (app 126):** four 2,043-B launch images from 2026-12-06 13:50 UTC and a 1,216-B downscaled one from 2026-12-07; its switcher snapshots are from 14:07 local today, and a 1,615-B and a 1,004-B launch image from run 174's restart (15:13 local).
     - The only launch images made since hj-0023 are run 174's: 1,602 to 1,615 B (Settings, Photos, Health, Maps, Safari), the new 720 × 1560 ones that took an old image's colour.
   - **What it means:** the 846 × 1827 flat images that run 171 found drawn under the tab overview and the switcher's cards are launch images from setup day, eight days before hj-0023. SplashBoard keeps them until something it keys them on changes, and Display Zoom only scaled them. Clearing them is the next step, to be asked: a new kind of write to the Data volume.
+- **Plan: 0104 and run 176, Safari's stored launch images moved aside** (owner: "Yes, plan it", 2026-12-15). Nothing built.
+  - **The question:** if SplashBoard has to make Safari's launch images again under today's build, are they still purple? One app first, by a rename that can be undone.
+  - **Why moving the files is safe for SplashBoard** (strings of its binary in `work/dsc-20H392`, read-only):
+    - a snapshot whose file is gone is invalid ("we're invalid because _path doesn't exist") and is reaped ("Reaping invalid snapshot");
+    - the system's storage purge (CacheDelete) removes these files routinely;
+    - it watches the folders with FSEvents, and makes a missing folder again (`XBEnsureDirectoryExistsAtPath`).
+    - Run 175's listing found only images in these folders: the manifest is kept elsewhere.
+  - **0104 (kernel 136 on 135): console `SNAPASIDE <bundle>` and `SNAPBACK <bundle>`.**
+    - The argument is copied out of the USB buffer into bounded storage, as `LOGGET`'s is. A bundle ID is letters, digits, dots and dashes, 1 to 100 characters; anything else is refused.
+    - **Finding the app:** the one container under `/private/var/mobile/Containers/Data/Application` whose `Library/SplashBoard/Snapshots/<bundle> - {DEFAULT GROUP}` is a folder (for Safari, run 175's app 126). Each step is looked up without following links, as `SNAPLS` does. With no match, or more than one, nothing changes and the count is printed.
+    - **`SNAPASIDE`:** one rename, `Library/SplashBoard` to `Library/SplashBoard.kebab-old`, through the kernel's own `renameat_internal` with `RENAME_EXCL`, as the two existing wrappers in `vfs_syscalls.c` do. The normal permission and MACF checks run; a refusal is reported, not worked around. Nothing is deleted, opened or written; the images stay as they are.
+    - **`SNAPBACK`:** finds the container by `Library/SplashBoard.kebab-old/Snapshots/<bundle> - {DEFAULT GROUP}`. It moves a new `Library/SplashBoard`, if SplashBoard made one, to `Library/SplashBoard.kebab-new`, then the old one back; each with `RENAME_EXCL`, and if the first fails the second is not tried. The files come back exactly; SplashBoard may still have dropped them from its manifest and make its own.
+    - `SNAPLS` also lists each container's `Library/SplashBoard.kebab-old` and `.kebab-new`, so the old images and any new ones show with their dates.
+    - The system's folder (`/private/var/mobile/Library/SplashBoard`) is not touched: Safari keeps its images in its container.
+  - **Host tests,** on the `SNAPLS` shim with a rename stand-in:
+    - one match: aside, then back;
+    - no match, and two matches;
+    - bundle IDs with `/`, `..`, a space, empty, and 101 characters;
+    - a link at `Library/SplashBoard` or at a step on the way;
+    - the target already there;
+    - `SNAPBACK` with and without a new folder, and with `.kebab-new` already there (it stops before touching the old one);
+    - mutants of each check.
+  - **Image `p136g28l6d1c2b`:** kernel 136 with run 174's generation-28 inputs: ADT `43850670…` (plug-in 27 with the ASTC check; generation 28 is already on Preboot, so no staging), owner module 27 (`383e48f1…`) and the 604-byte arguments, in a 0x407A000 payload. The inputs are the sizes of generation 24's, so the payload keeps about 480 KB free.
+  - **Run 176** (the owner at the phone, on the home network for the journal):
+    1. Boot; `SNAPLS`.
+    2. `SNAPASIDE com.apple.mobilesafari`; `SNAPLS` shows Safari's 11 files under `SplashBoard.kebab-old`.
+    3. Reboot into the same image, so no process still holds the old images.
+    4. The owner opens Safari, its tab overview, then the app switcher, as in runs 173 and 174, with `FBCOLOR?`, `ACCEL?` and the journal. The ASTC check gives each 846 × 1827 texture's colour and whether it carries the signature.
+    5. `SNAPLS` again: new files under Safari's `Library/SplashBoard`, with today's dates.
+    6. Back: `p133g24l6d1c2b`. The old images stay aside unless `SNAPBACK` is asked for.
+  - **What each answer leads to:**
+    - **New launch images without the signature, and the tab overview's background no longer purple:** the stored images were the whole cause. Next, to be asked: the same for the other apps and the system's folder (343 old images).
+    - **New images, purple again:** today's renders still make them. Next is the render that splashboardd does.
+    - **No new images, or the purple still drawn from elsewhere:** `SNAPBACK`, and look again at what the tab overview draws.
+  - **Risk:** one rename in Safari's container on the Data volume, the first write of this kind, so asked. If SpringBoard or Safari misbehaves, `SNAPBACK` puts the files back, and the base image never touches them.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
