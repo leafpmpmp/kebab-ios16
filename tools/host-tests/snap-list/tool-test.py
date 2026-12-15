@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""kebab 0103: tools/kebab-snapls.py on made-up console logs.   usage: tool-test.py KEBAB_SNAPLS_PY"""
+import os
+import subprocess
+import sys
+import tempfile
+
+TOOL = sys.argv[1]
+ENV = dict(os.environ, TZ='UTC')
+
+
+def listing(files, extra=(), end=True):
+    out = ['KEBAB SNAPLS: now 1765800000',
+           'KEBAB SNAPLS anchor .hios-gpu-24 folder made 1765700000 modified 1765700100',
+           'KEBAB SNAPLS anchor .hios-gpu-28 folder made 1765790000 modified 1765790100']
+    roots = {}
+    for root, path, size, made, modified in files:
+        roots.setdefault(root, []).append('KEBAB SNAPLS f %s size %d made %d modified %d' % (path, size, made, modified))
+    for root, lines in roots.items():
+        out.append('KEBAB SNAPLS root ' + root)
+        out.append('KEBAB SNAPLS d Snapshots made 1765000000 modified 1765000000')
+        out += lines
+        out.append('KEBAB SNAPLS root %s: %d entries, %d files, 0 bytes, files made 1 to 2' % (root, len(lines) + 1, len(lines)))
+    out += list(extra)
+    if end:
+        out += ['KEBAB SNAPLS apps: 3 containers, 1 with Library/SplashBoard, 0 with Library/Caches/Snapshots',
+                'KEBAB SNAPLS: end; 9 entries']
+    return out
+
+
+SYS, APP = 'system Library/SplashBoard', 'app 2 Library/SplashBoard'
+FIRST = [(SYS, 'Snapshots/s/UUID@3x.ktx', 1234, 1765750000, 1765750500),
+         (APP, 'Snapshots/a/UUID@3x.ktx', 2000, 1765795000, 1765795100),
+         (APP, 'Snapshots/a/downscaled/UUID@3x.ktx', 900, 1765100000, 1765100001)]
+SECOND = [FIRST[0],
+          (APP, 'Snapshots/a/UUID@3x.ktx', 2000, 1765795000, 1765799999),      # rewritten in place
+          (APP, 'Snapshots/a/downscaled/UUID@3x.ktx', 700, 1765799000, 1765799001)]   # replaced
+NOTE = 'KEBAB SNAPLS root system Library/Caches/Snapshots: not there, error 2'
+
+
+def run(lines, *args):
+    with tempfile.NamedTemporaryFile('wb', suffix='.log', delete=False) as f:
+        f.write(('\r\n'.join(lines) + '\r\n').encode())
+        name = f.name
+    try:
+        r = subprocess.run([sys.executable, '-I', TOOL, name] + list(args), capture_output=True, text=True, env=ENV)
+    finally:
+        os.unlink(name)
+    return r.returncode, r.stdout + r.stderr
+
+
+noise = ['ath11k (debug): ext irq 1022', 'KEBAB PROC: pid=1 name=launchd']
+log = noise + listing(FIRST, [NOTE]) + noise + ['ath11k (debug): ext irqKEBAB SNAPLS: now 1765800000'] + listing(SECOND, [NOTE])[1:]
+cases = [
+    ('the last listing by default', run(log), 0, [
+        'listing 2 of 2 (log lines ', 'the phone\'s time 2025-12-15 12:00:00',
+        'anchors: generation 24 made 2025-12-14 08:13:20, generation 28 made 2025-12-15 09:13:20',
+        'reference: generation 24 made 2025-12-14 08:13:20',
+        'system Library/SplashBoard: 2 entries, 1 files, 0 bytes, files made 1 to 2',
+        '  after  2025-12-14 22:06:40  size     1234  modified 2025-12-14 22:15:00  Snapshots/s/UUID@3x.ktx',
+        '  after  2025-12-15 11:43:20  size      700  modified 2025-12-15 11:43:21  Snapshots/a/downscaled/UUID@3x.ktx',
+        'note: root system Library/Caches/Snapshots: not there, error 2',
+        'note: apps: 3 containers, 1 with Library/SplashBoard, 0 with Library/Caches/Snapshots',
+        'note: end; 9 entries',
+        'totals: 3 files in 2 roots; 0 made before the reference, 3 after, 0 unknown'], ['NOT FINISHED']),
+    ('the first listing', run(log, '--listing', '1'), 0, [
+        'listing 1 of 2', 'totals: 3 files in 2 roots; 1 made before the reference, 2 after, 0 unknown',
+        '  before 2025-12-07 09:33:20  size      900'], []),
+    ('the diff', run(log, '--diff'), 0, [
+        'diff with listing 1: 2 files gone, 2 new or changed',
+        '  - app 2 Library/SplashBoard Snapshots/a/downscaled/UUID@3x.ktx  size 900  made 2025-12-07 09:33:20',
+        '  + app 2 Library/SplashBoard Snapshots/a/UUID@3x.ktx  size 2000  made 2025-12-15 10:36:40  modified 2025-12-15 11:59:59',
+        '  - app 2 Library/SplashBoard Snapshots/a/UUID@3x.ktx  size 2000  made 2025-12-15 10:36:40  modified 2025-12-15 10:38:20'],
+     ['Snapshots/s/UUID@3x.ktx  size 1234  made']),
+    ('another reference', run(log, '--reference', '28'), 0, [
+        'reference: generation 28 made 2025-12-15 09:13:20',
+        'totals: 3 files in 2 roots; 1 made before the reference, 2 after, 0 unknown'], []),
+    ('no reference', run(log, '--reference', '30'), 0, [
+        'no reference: generation 30\'s folder is not listed', 'totals: 3 files in 2 roots; 0 made before the reference, 0 after, 3 unknown'], []),
+    ('an unfinished listing', run(listing(FIRST, end=False)), 0, ['listing 1 of 1 (log lines 1-?), NOT FINISHED'], []),
+    ('no listing', run(noise), 1, ['no SNAPLS listing in'], []),
+    ('a listing out of range', run(log, '--listing', '3'), 1, ['there are 2 listings'], []),
+]
+failed = 0
+for name, (code, out), want_code, wants, unwanted in cases:
+    bad = [w for w in wants if w not in out] + ['unwanted: ' + u for u in unwanted if u in out]
+    if code != want_code:
+        bad.append('exit %d' % code)
+    if bad:
+        failed += 1
+        print('FAIL %s: %s\n%s' % (name, bad, out[:1500]))
+if failed:
+    sys.exit('kebab-snapls.py: %d of %d cases failed' % (failed, len(cases)))
+print('kebab-snapls.py: %d cases passed' % len(cases))

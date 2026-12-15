@@ -1,0 +1,198 @@
+/* kebab 0103 host test: kshim.h's calls over the host folder tree SNAP_TREE (see kshim.h). */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include "kshim.h"
+
+struct shim_vnode {
+	char host[8192];
+	struct stat st;
+};
+
+struct shim_uio {
+	off_t offset;
+	char *base;
+	size_t length, resid;
+};
+
+static int vnodes, opens;
+static long allocs;
+
+static const char *
+tree(void)
+{
+	const char *t = getenv("SNAP_TREE");
+
+	return t != NULL ? t : "/nonexistent-snap-tree";
+}
+
+int
+vnode_lookup(const char *path, int flags, vnode_t *vpp, vfs_context_t context)
+{
+	struct shim_vnode *v;
+
+	(void)context;
+	if (path[0] != '/') {
+		return EINVAL;
+	}
+	if (strlen(path) >= MAXPATHLEN) {
+		return ENAMETOOLONG;
+	}
+	if ((v = calloc(1, sizeof(*v))) == NULL) {
+		return ENOMEM;
+	}
+	snprintf(v->host, sizeof(v->host), "%s%s", tree(), path);
+	if (((flags & VNODE_LOOKUP_NOFOLLOW) ? lstat(v->host, &v->st) : stat(v->host, &v->st)) != 0) {
+		int error = errno;
+
+		free(v);
+		return error;
+	}
+	vnodes++;
+	*vpp = v;
+	return 0;
+}
+
+int vnode_put(vnode_t vp) { vnodes--; free(vp); return 0; }
+int vnode_isdir(vnode_t vp) { return S_ISDIR(vp->st.st_mode); }
+int vnode_isreg(vnode_t vp) { return S_ISREG(vp->st.st_mode); }
+
+int
+vnode_getattr(vnode_t vp, struct vnode_attr *va, vfs_context_t context)
+{
+	(void)context;
+	va->va_data_size = (uint64_t)vp->st.st_size;
+	va->va_create_time = vp->st.st_atim;
+	va->va_modify_time = vp->st.st_mtim;
+	va->va_supported = va->va_active;
+	return 0;
+}
+
+int
+VNOP_OPEN(vnode_t vp, int mode, vfs_context_t context)
+{
+	(void)mode;
+	(void)context;
+	if (!S_ISDIR(vp->st.st_mode)) {
+		return EISDIR;
+	}
+	opens++;
+	return 0;
+}
+
+int VNOP_CLOSE(vnode_t vp, int fflag, vfs_context_t context) { (void)vp; (void)fflag; (void)context; opens--; return 0; }
+
+static int
+by_name(const void *a, const void *b)
+{
+	return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* the folder's names, "." and ".." among them, in name order; the offset is an index into them */
+int
+VNOP_READDIR(vnode_t vp, uio_t uio, int flags, int *eofflag, int *numdirent, vfs_context_t context)
+{
+	DIR *d;
+	struct dirent *e;
+	char **names = NULL;
+	size_t n = 0, i;
+	int count = 0;
+
+	(void)flags;
+	(void)context;
+	if ((d = opendir(vp->host)) == NULL) {
+		return errno;
+	}
+	while ((e = readdir(d)) != NULL) {
+		names = realloc(names, (n + 1) * sizeof(*names));
+		names[n++] = strdup(e->d_name);
+	}
+	closedir(d);
+	qsort(names, n, sizeof(*names), by_name);
+	for (i = (size_t)uio->offset; i < n; i++) {
+		size_t namlen = strlen(names[i]);
+		uint16_t reclen = (uint16_t)((offsetof(struct kebab_dirent, d_name) + namlen + 1 + 3) & ~(size_t)3);
+		struct kebab_dirent *k;
+
+		if (reclen > uio->resid) {
+			break;
+		}
+		k = (struct kebab_dirent *)(void *)(uio->base + (uio->length - uio->resid));
+		memset(k, 0, reclen);
+		k->d_ino = (uint32_t)(i + 1);
+		k->d_reclen = reclen;
+		k->d_namlen = (uint8_t)namlen;
+		memcpy(k->d_name, names[i], namlen);
+		uio->resid -= reclen;
+		count++;
+	}
+	uio->offset = (off_t)i;
+	*eofflag = i >= n;
+	*numdirent = count;
+	for (size_t j = 0; j < n; j++) {
+		free(names[j]);
+	}
+	free(names);
+	return 0;
+}
+
+uio_t
+uio_create(int iovcount, off_t offset, int spacetype, int iodirection)
+{
+	uio_t u = calloc(1, sizeof(*u));
+
+	(void)iovcount;
+	(void)spacetype;
+	(void)iodirection;
+	if (u != NULL) {
+		u->offset = offset;
+		allocs++;
+	}
+	return u;
+}
+
+void
+uio_reset(uio_t uio, off_t offset, int spacetype, int iodirection)
+{
+	(void)spacetype;
+	(void)iodirection;
+	uio->offset = offset;
+	uio->base = NULL;
+	uio->length = uio->resid = 0;
+}
+
+int
+uio_addiov(uio_t uio, uint64_t baseaddr, uint64_t length)
+{
+	if (uio->base != NULL) {
+		return EINVAL;
+	}
+	uio->base = (char *)(uintptr_t)baseaddr;
+	uio->length = uio->resid = (size_t)length;
+	return 0;
+}
+
+user_ssize_t uio_resid(uio_t uio) { return (user_ssize_t)uio->resid; }
+off_t uio_offset(uio_t uio) { return uio->offset; }
+void uio_free(uio_t uio) { allocs--; free(uio); }
+vfs_context_t vfs_context_current(void) { return (vfs_context_t)0x1; }
+void microtime(struct timeval *tv) { tv->tv_sec = 1765800000; tv->tv_usec = 0; }
+void kebab_usb_log_flush(void) { fflush(stdout); }
+
+void *
+shim_alloc(size_t size, int flags)
+{
+	void *p = malloc(size);
+
+	if (p != NULL) {
+		memset(p, (flags & Z_ZERO) ? 0 : 0xa5, size);   /* what was not asked to be zeroed is not */
+		allocs++;
+	}
+	return p;
+}
+
+void shim_free(void *p, size_t size) { (void)size; if (p != NULL) { allocs--; } free(p); }
+int shim_vnodes(void) { return vnodes; }
+int shim_opens(void) { return opens; }
+long shim_allocs(void) { return allocs; }

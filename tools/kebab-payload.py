@@ -27,6 +27,11 @@ from pathlib import Path
 EPOCH = 315532800          # 1980-01-01: reproducible FAT timestamps
 XNU_8796_ARGS_LIMIT = 608  # BOOT_LINE_LENGTH in xnu-8796; longer lines are cut silently
 SIZE_MIB = 64
+# One copy of the FAT, not mformat's default two (kebab 0103, kernel 135): at 64 MiB FAT32 needs 512-byte clusters,
+# so each copy is about 508 KB, and with two the payload of kernel 133 had 1,536 bytes free; kernel 135 is 4 KB
+# bigger. EDK2's FAT driver takes the count from the volume (it refuses only 0), and the bytes KebabRamDisk sizes
+# its disk from (boot code at 446) are the same either way.
+FAT_COPIES = 1
 LABEL = 'KEBABESP'
 
 
@@ -77,7 +82,7 @@ def main():
             os.utime(path, (EPOCH, EPOCH))
         image = Path(scratch) / 'payload.img'
         env = dict(os.environ, MTOOLS_SKIP_CHECK='1', TZ='UTC')
-        subprocess.run(['mformat', '-C', '-F', '-T', str(SIZE_MIB * 2048), '-v', LABEL, '-N', '53484e47',
+        subprocess.run(['mformat', '-C', '-F', '-d', str(FAT_COPIES), '-T', str(SIZE_MIB * 2048), '-v', LABEL, '-N', '53484e47',
                         '-i', str(image), '::'], env=env, check=True, capture_output=True)
         for entry in sorted(stage.iterdir()):
             subprocess.run(['mcopy', '-i', str(image), '-s', '-Q', '-m', str(entry), '::/'],
@@ -88,7 +93,7 @@ def main():
         shutil.copyfile(image, a.out)
 
     report = {'payload': str(a.out), 'bytes': a.out.stat().st_size, 'sha256': sha256(a.out), 'label': LABEL,
-              'menu_timeout': a.timeout,
+              'menu_timeout': a.timeout, 'fat_copies': FAT_COPIES,
               'files': listing, 'kernel_args': line, 'kernel_args_bytes': len(line),
               'kernel_sha256': sha256(a.kernel), 'adt_sha256': sha256(a.adt),
               'trust_cache_sha256': sha256(a.trust_cache), 'hardware_tested': False}

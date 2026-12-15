@@ -6543,6 +6543,26 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **No snapshot files where the research says:** they are kept elsewhere, and the roots are widened.
     - Which file holds which image cannot be told without reading it; size (a flat image compresses to very little), folder and date are the clues. If those do not settle it, a read of only the image header's width and height is the next step, asked separately.
   - **Risk:** low. A folder listing with `LOGLS`'s calls, on the console's thread. A fault would panic, and the phone reboots into the same image.
+- **0103, kernel 135 and the run 175 image built; payloads now keep one FAT copy** (owner: "Yes, build them", then "Yes, one FAT copy", 2026-12-15). Nothing on the phone yet.
+  - **0103** (`tools/patch-kebab-snap-list.py`, `local-changes/0103-kebab-snap-list.patch`, 555 lines, on 0102): as planned, with these details:
+    - A root that reaches its 2,000 entries stops only itself; 8,000 in all stops everything.
+    - A run of 16 or more hex digits (dashes allowed inside) prints as `HEX`, so no part of an identifier leaks next to a UUID.
+    - Only Preboot names of 11 to 32 characters starting `.hios-gpu-` are anchors.
+    - A folder at the fifth level is marked "deeper, not entered".
+  - **Host test** (`tools/host-tests/snap-list/`, `bash build.sh PATCHED_TREE WORKDIR`, about 25 s):
+    - The walk, cut from the patched file, runs over a made tree (`make-tree.py`) through stand-ins for the vnode calls (`kshim.h`, `shim.c`; a file's access time stands for its creation time). 8,027 lines, 8,000 entries, every expected line; no UUID or long hex run printed; no vnode, open or allocation left.
+    - 21 mutants, each caught (masking, links followed at either lookup, levels, both limits, a container's name, the length check, `.` and `..`, the two times, a missing put or close, the path not restored, the anchor filter, the printed length).
+    - The wiring check (`check.py --wiring`) and 7 mutants of it, each caught.
+    - The 0102 host test still passes on the patched file.
+  - **`tools/kebab-snapls.py LOG [--listing N] [--reference GEN] [--diff]`:** each root's files marked made before or after generation 24, and the difference between two listings. `tool-test.py`: 8 cases passed.
+  - **Kernel 135** (`rebuild.sh 135`; 805 Wi-Fi symbols; prelink, loader and storage checks passed): `kernel.macho` `612fee9d…`, prelink `61242417…`, unmuted `93db11f6…`. In 0103's section, only the warnings the allocation macros give everywhere in the file, and the one of `LOGLS`'s name-length check, copied.
+  - **The payload was full.** Kernel 135's prelinked file is 61,931,520 B, 4,096 B more than kernels 133 and 134: its symbol table grew 1,824 B and crossed a page (the code fitted). The 64 MiB FAT of `p133g24l6d1c2b` had 1,536 B free, so `mcopy` failed ("Disk full").
+    - Kernel 134's symbol table ended 544 B before a page; fitting 0103 into that would only move the wall to the next change.
+    - **Fix (owner: "Yes, one FAT copy"):** `tools/kebab-payload.py` formats with one FAT copy (`mformat -d 1`), recorded as `fat_copies`. At 64 MiB, FAT32 needs 512-byte clusters, so each copy is about 508 KB; the payload now has 510,464 B free.
+    - **Why it should boot:** EDK2's FAT driver (`FatPkg/EnhancedFatDxe/Init.c`) takes the count from the volume and refuses only 0. KebabRamDisk sizes its disk from bytes 446 to 461 of the boot sector (boot code in a superfloppy), the same in both payloads (0x407A000). The firmware source on the Mac would refuse that size (its limit is 64 MiB), yet fw10 boots these bytes now, so fw10 was built from another version of that check; nothing about it changes here.
+    - **Not yet tried on the phone:** run 175 is the first boot of a one-copy payload. If the firmware refused it, the phone would stop in the UEFI and need the buttons to reach fastboot.
+  - **Image 175:** `out/kebab-p135g24l6d1c2b.img` (`a6da6635…`, 74,199,040 B): `p133g24l6d1c2b` with kernel 135 and the one-copy payload (`9d354e75…`); the same ADT (`81d2474c…`, generation 24), owner module 23 (`65b72fc6…`) and 604-byte arguments. Record `build-records/payload-p135g24l6d1c2b.json`.
+  - **Run 175:** as planned, with the owner nearby for the first boot.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
