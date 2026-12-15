@@ -77,6 +77,14 @@ def main():
             stream, first, last, lines, crc, rest = int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5)), \
                 m.group(6), m.group(7)
             total = stream
+            # The kernel (kebab 0042) labels a request's last, partial line with where its count of the file stopped,
+            # the file's end when the request stops before it (run 169: "LOGGET 0 1" sent byte 0 labelled 28548653).
+            # That line is the last thing sent, so it ends at `last`.
+            if section:
+                tail = max(section)
+                moved = last - len(section[tail])
+                if tail + len(section[tail]) > last and moved >= first and moved not in section:
+                    section[moved] = section.pop(tail)
             parts = []
             at = first
             complete = True
