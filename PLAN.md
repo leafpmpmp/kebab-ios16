@@ -6246,11 +6246,48 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - If packed tightly, an 846-wide row of 4 x 4 blocks is 212 x 16 = 3,392 B, a multiple of 64; a 1125-wide row is 282 x 16 = 4,512 B, not one. Turnip needs 64-byte rows to use the caller's pages as they are (the host-page note under "Next, to be asked (speed)"), so the two sizes most likely take different paths in the runtime, and the 846-wide one's image does not hold the caller's blocks.
     - Which path, and why its blocks are missing, is the next question; it needs no phone.
   - **Back:** `out/kebab-p133g24l6d1c2b.img` flashed to `boot_b`; generation 24 mounted (check 392 ms), the GPU chain passed, the display came on. Generations 25 and 26 stay on Preboot.
-  - **Next, to be asked: plan hj-0027,** the snapshot draw replayed off the phone:
+  - **Next: hj-0027, planned below** (first sketched as the snapshot draw replayed off the phone):
     - an `ASTC_4x4_LDR` texture over a no-copy buffer at 846 x 1827 (rows of 3,392 B) and 1125 x 2436 (4,512 B), filled with known blocks and drawn as pass 3.1 draws it;
     - through the runtime on lavapipe, and with the runtime's path choices given Turnip's format features (ASTC, linear tiling, row alignment), to find the path the 846-wide texture takes and where its blocks go;
     - then the fix and a run.
     - Also: `kebab-frame-trace.py` should name an adding pass's unmeasured inputs rather than call them clean.
+- **Plan: hj-0027 and run 172, the ASTC snapshots' bytes** (owner: "Yes, plan it", 2026-12-15; read-only: houji's frontend and its `NativeLinearTextureLayout.h`, `BlockTextureMemory.h`, `LinearTextureMemory.h`, the runtime `m2v-hj0023`, Turnip's source, run 171's journal and `ACCEL?`).
+  - **How Quartz Core makes the snapshots** (found while planning):
+    - It asks the device for a layout (`newTextureLayoutWithDescriptor:isHeapOrBufferBacked:`, an `MTLTextureLayout`), allocates `size` bytes at `alignment`, and fills them through the layout's `initializeTextureMemory:` and `copyFromLinearBytes:linearOffset:linearBytesPerRow:linearBytesPerImage:toTextureMemory:textureSlice:textureLevel:textureRegion:`.
+    - Then it makes the texture over that memory with `newTextureWithBytesNoCopy:length:descriptor:deallocator:`. For `ASTC_4x4` the frontend calls the runtime's `new_native_raw_astc4x4_texture` with the layout's row (rows of blocks, 16 bytes a block).
+    - Turnip has native ASTC LDR (`textureCompressionASTC_LDR`), so the phone samples the blocks in hardware. A block of zeros is a reserved encoding, which decodes to the error colour, opaque magenta.
+  - **Where the 846 x 1827 snapshot can lose its blocks:**
+    - **The layout's copy (most likely).** `initializeTextureMemory:` zeroes the memory. Then `blockCopy` refuses, and logs only to `NSLog` and the problem slots, when:
+      - the region is not the texture's own, for example rounded up to whole blocks (848 x 1828);
+      - or `linearBytesPerImage` is given and shorter than the rows copied. The check applies even to a single 2D slice, which Apple's copy may not check at all.
+      - 2436 rows are 609 whole blocks, but 1827 are 456¾. So a bytes-per-image or a region worked out in whole blocks rounded either way differs only for the 846 x 1827 snapshot. Refused, its memory stays zeros: all magenta.
+    - **The runtime's copy into the image** follows Vulkan's rules for a partial edge block: block rows to pixel row length, `buffer_image_height` 0, the extent to the image's edge. The plug-in's startup check copies a 217 x 215 one both ways. Less likely.
+    - **Sampling** a native ASTC image of that size: the startup check says "sampling not qualified". Least likely.
+    - Run 171's `ACCEL?` cannot tell. The texture tally shows only its six commonest kinds (the ASTC kind is in `+32`), and the problem slots keep only the first and the last two messages.
+  - **hj-0027 (plug-in, a diagnostic build: `build-metal.py --gpu-astc-trace`, `HOUJI_GPU_ASTC_TRACE`; backboardd's journal; no frame trace in it):**
+    - **`U` lines:** each copy of a compressed layout, in or out, at most 256 a process. Each gives the direction, format, size, region, linear offset, row and image, the layout's row and size, and the verdict, naming the check that refused.
+    - **`A` lines:** each ASTC texture made by `newTextureWithBytesNoCopy:`, at most 256. Each gives its size, row and bytes, and how many of its blocks are all zeros, counted on the CPU as it is made (1.5 MB and 2.7 MB for the two snapshot sizes, about a millisecond) and again at its first bind in a draw (a flag on the texture). That shows the blocks whatever order Quartz Core fills and makes them in, or memory it kept from an earlier boot.
+    - **`ACCEL?`:** a row `AU` with the copies taken and refused (by check), and the ASTC textures made, with zero blocks as made and at first bind.
+    - **The fix, carried only if the Mac's answers call for it:** our copy takes exactly what Apple's takes (below), and the `U` line keeps the old verdict beside the new. Run 172 then shows both the arguments and whether the purple goes. If Apple refuses the same calls, the build is diagnostic only.
+    - Also `kebab-frame-trace.py`: an adding pass's note names its unmeasured inputs (compressed or framebuffer-only) instead of calling them clean.
+  - **Host tests:**
+    - **Metal's answers, on the Mac** (`tools/host-tests/hj-0027-astc-layout/`). macOS Metal has the same SPI (probed: `newTextureLayoutWithDescriptor:isHeapOrBufferBacked:`, `newTextureWithBytesNoCopy:…`, and the `MTLTextureLayout` protocol's eight methods).
+      - Cases: `ASTC_4x4_LDR` at 846 x 1827, 1125 x 2436 and 217 x 215, with known blocks.
+      - Argument sets: the texture's region; the region rounded up to whole blocks; a region in blocks; `linearBytesPerImage` exact, rounded down a block row, and 0; offsets.
+      - For each case, whether Apple copies, refuses or asserts (each case in a process of its own), and what it copied: the blocks read back through `copyFromTextureMemory:`, and the texture from `newTextureWithBytesNoCopy:` read with `getBytes` and decoded by a blit to `RGBA8`.
+    - **Ours, on this PC:** the same argument sets through `BlockTextureMemory.h` and `LinearTextureMemory.h` (gcc, ASan and UBSan), today's verdicts and the fix's. The fix must agree with Apple in every case. Mutants.
+    - **The runtime on lavapipe:** the native raw ASTC path at both sizes, drawn as pass 3.1 draws it. Right blocks give the picture, zero blocks give magenta. Lavapipe has no ASTC, so this goes through the runtime's own decoder, not Turnip's: it shows the symptom from zero memory, not the phone's path.
+    - **`check.py` for the frontend's hooks,** with mutants: a hook left out, not backboardd-only, lines past their caps, the zero count taken before the copy can have run, the old verdict lost.
+  - **Build:** plug-in 26 (`--lto --gpu-astc-trace`, against `m2v-hj0023`), owner module 26, overlay generation 27, ADTs, images 172a (staging) and 172b. Kernel 134 stays.
+  - **Run 172 (asked; the owner present, on the home network):**
+    1. 172a stages generation 27; 172b boots, and the owner unlocks.
+    2. Safari's tab overview, then the app switcher with a card pushed left, about 20 s each, with a `FBCOLOR?` reading in each.
+    3. `ACCEL?` (`AU`), and the journal from this boot's start (the size taken before leaving the base image).
+    4. Back on `p133g24l6d1c2b`. Also watched: whether mediaserverd aborts again without the frame trace.
+  - **What each answer leads to:**
+    - **The 846 x 1827 copies refused and its blocks zeros:** the cause. If the build carries the fix and the purple is gone, the fix moves into the base build. If not, it is hj-0028, built on Apple's answers.
+    - **The copies taken and no zero blocks:** the bytes arrive. Next, sampling that size of native ASTC on Turnip, replayed on the phone's self-test (hj-0025's way) with a snapshot's own blocks.
+    - **No copies at all:** Quartz Core reused memory it kept, from an earlier boot or a cache. Its zero count says whether that memory is empty; the cache is next.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
