@@ -1,4 +1,12 @@
-/* kebab 0103 host test: kebab_snap_list() as cut from the patched kebab_log_pull.c (snap.inc), over SNAP_TREE. */
+/*
+ * kebab 0103 and 0104 host test: kebab_snap_list() and kebab_snap_move() as cut from the patched kebab_log_pull.c
+ * (snap.inc), over SNAP_TREE.
+ *   test                   SNAPLS
+ *   test aside|back TEXT   SNAPASIDE or SNAPBACK: TEXT is what follows the command in the console's buffer, copied
+ *                          to a buffer of exactly its length (no NUL after it), then the move
+ *   test move              the move, nothing asked
+ *   test twice TEXT        SNAPASIDE TEXT, then the move again, nothing asked
+ */
 #include <stdarg.h>
 #include <stdlib.h>
 #include "kshim.h"
@@ -25,10 +33,36 @@ say(const char *format, ...)
 
 #include "snap.inc"
 
-int
-main(void)
+/* the console's buffer: the text, and nothing after it */
+static void
+arm(bool back, const char *text)
 {
-	kebab_snap_list();
+	size_t length = strlen(text);
+	char *buf = malloc(length > 0 ? length : 1);
+
+	memcpy(buf, text, length);
+	kebab_snap_move_arm(back, buf, (uint32_t)length);
+	free(buf);
+}
+
+int
+main(int argc, char **argv)
+{
+	if (argc == 1) {
+		kebab_snap_list();
+	} else if (argc == 3 && (strcmp(argv[1], "aside") == 0 || strcmp(argv[1], "back") == 0)) {
+		arm(argv[1][0] == 'b', argv[2]);
+		kebab_snap_move();
+	} else if (argc == 2 && strcmp(argv[1], "move") == 0) {
+		kebab_snap_move();
+	} else if (argc == 3 && strcmp(argv[1], "twice") == 0) {
+		arm(false, argv[2]);
+		kebab_snap_move();
+		kebab_snap_move();
+	} else {
+		fprintf(stderr, "usage: test [aside|back|twice TEXT | move]\n");
+		return 2;
+	}
 	fflush(stdout);
 	if (shim_vnodes() != 0 || shim_opens() != 0 || shim_allocs() != 0) {
 		fprintf(stderr, "left behind: %d vnodes, %d opens, %ld allocations\n", shim_vnodes(), shim_opens(),

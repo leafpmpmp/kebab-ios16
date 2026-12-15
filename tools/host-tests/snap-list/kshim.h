@@ -1,5 +1,5 @@
 /*
- * kebab 0103 host test: the kernel calls kebab_snap_list() makes, done over a host folder tree by shim.c.
+ * kebab 0103 and 0104 host test: the kernel calls kebab_snap_list() and kebab_snap_move() make, done over a host folder tree by shim.c.
  * The tree is the folder SNAP_TREE names, standing for "/". A file's access time stands for its creation time
  * (the test sets both; nothing here opens a file, so neither changes).
  */
@@ -70,6 +70,9 @@ void shim_free(void *p, size_t size);
 int shim_vnodes(void);          /* looked up and not put back */
 int shim_opens(void);           /* opened and not closed */
 long shim_allocs(void);         /* allocated and not freed */
+/* kebab 0104: vfs_syscalls.c's renameat_internal(RENAME_EXCL | RENAME_NOFOLLOW_ANY) over SNAP_TREE: a link at
+ * any step but the last refuses (ELOOP), a target that is there refuses (EEXIST); each call is told on stderr */
+int kebab_snap_rename(vfs_context_t context, const char *from, const char *to);
 
 #define kalloc_data(size, flags)        shim_alloc((size), (flags))
 #define kfree_data(p, size)             shim_free((p), (size))

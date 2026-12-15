@@ -1,6 +1,7 @@
-/* kebab 0103 host test: kshim.h's calls over the host folder tree SNAP_TREE (see kshim.h). */
+/* kebab 0103 and 0104 host test: kshim.h's calls over the host folder tree SNAP_TREE (see kshim.h). */
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include "kshim.h"
@@ -196,3 +197,40 @@ void shim_free(void *p, size_t size) { (void)size; if (p != NULL) { allocs--; } 
 int shim_vnodes(void) { return vnodes; }
 int shim_opens(void) { return opens; }
 long shim_allocs(void) { return allocs; }
+
+/* a link at a step of path before its last, looked at without following: ELOOP */
+static int
+links_before_last(const char *path)
+{
+	char host[8192];
+	size_t base = (size_t)snprintf(host, sizeof(host), "%s", tree()), length = strlen(path);
+	struct stat st;
+
+	for (size_t i = 1; i < length; i++) {
+		if (path[i] == '/') {
+			snprintf(host + base, sizeof(host) - base, "%.*s", (int)i, path);
+			if (lstat(host, &st) == 0 && S_ISLNK(st.st_mode)) {
+				return ELOOP;
+			}
+		}
+	}
+	return 0;
+}
+
+int
+kebab_snap_rename(vfs_context_t context, const char *from, const char *to)
+{
+	char hf[8192], ht[8192];
+	int error;
+
+	(void)context;
+	if (from[0] != '/' || to[0] != '/' || strlen(from) >= MAXPATHLEN || strlen(to) >= MAXPATHLEN) {
+		error = EINVAL;
+	} else if ((error = links_before_last(from)) == 0 && (error = links_before_last(to)) == 0) {
+		snprintf(hf, sizeof(hf), "%s%s", tree(), from);
+		snprintf(ht, sizeof(ht), "%s%s", tree(), to);
+		error = renameat2(AT_FDCWD, hf, AT_FDCWD, ht, RENAME_NOREPLACE) == 0 ? 0 : errno;
+	}
+	fprintf(stderr, "rename %s -> %s: %d\n", from, to, error);
+	return error;
+}

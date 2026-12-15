@@ -6586,7 +6586,7 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **Safari (app 126):** four 2,043-B launch images from 2026-12-06 13:50 UTC and a 1,216-B downscaled one from 2026-12-07; its switcher snapshots are from 14:07 local today, and a 1,615-B and a 1,004-B launch image from run 174's restart (15:13 local).
     - The only launch images made since hj-0023 are run 174's: 1,602 to 1,615 B (Settings, Photos, Health, Maps, Safari), the new 720 × 1560 ones that took an old image's colour.
   - **What it means:** the 846 × 1827 flat images that run 171 found drawn under the tab overview and the switcher's cards are launch images from setup day, eight days before hj-0023. SplashBoard keeps them until something it keys them on changes, and Display Zoom only scaled them. Clearing them is the next step, to be asked: a new kind of write to the Data volume.
-- **Plan: 0104 and run 176, Safari's stored launch images moved aside** (owner: "Yes, plan it", 2026-12-15). Nothing built.
+- **Plan: 0104 and run 176, Safari's stored launch images moved aside** (owner: "Yes, plan it", 2026-12-15). Built (below).
   - **The question:** if SplashBoard has to make Safari's launch images again under today's build, are they still purple? One app first, by a rename that can be undone.
   - **Why moving the files is safe for SplashBoard** (strings of its binary in `work/dsc-20H392`, read-only):
     - a snapshot whose file is gone is invalid ("we're invalid because _path doesn't exist") and is reaped ("Reaping invalid snapshot");
@@ -6621,6 +6621,27 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **New images, purple again:** today's renders still make them. Next is the render that splashboardd does.
     - **No new images, or the purple still drawn from elsewhere:** `SNAPBACK`, and look again at what the tab overview draws.
   - **Risk:** one rename in Safari's container on the Data volume, the first write of this kind, so asked. If SpringBoard or Safari misbehaves, `SNAPBACK` puts the files back, and the base image never touches them.
+- **Built 0104, kernel 136 and the run 176 image** (owner: "Yes, build them", 2026-12-15). Not run.
+  - **0104** (`tools/patch-kebab-snap-aside.py`, `local-changes/0104-kebab-snap-aside.patch`; command 135) is as planned, with three additions:
+    - the rename is `renameat_internal` with `RENAME_EXCL | RENAME_NOFOLLOW_ANY`, so a link at any step of either path is refused as well as a target that is already there;
+    - `SNAPBACK` stops if `Library/SplashBoard` is a link or a file, before any rename;
+    - at most 4,000 containers are looked at; with more, nothing changes.
+    - Each reply names the bundle, the number of containers and which folder moved where, never a container.
+    - The request is used once: a second `SNAPASIDE` without its bundle ID is refused.
+  - **Host tests** (`tools/host-tests/snap-list`, now 0103 and 0104):
+    - `SNAPLS`'s listing again, with a `.kebab-old` and a `.kebab-new` listed;
+    - 35 move cases over made trees (`move-test.py`). Each checks the lines, the renames asked for, and every path of the tree afterwards. They cover all the planned cases, plus the line followed by more of the buffer, a bundle ID of exactly 100 characters, and the group itself a link or a file;
+    - 44 mutants of the code, 23 of them new, each caught by what the code does. None is caught by a compile error: two new ones and 0103's `hex-off` were, and are rewritten;
+    - 20 wiring mutants, 13 new: the command number, both argument loops, the dispatch, and the rename's flags (only exclusive and unfollowing, kernel paths, under `KEBAB`). No other console command is found inside the lines run 176 sends.
+  - **Kernel 136:** `kernel.macho` `d8355340…`, prelink `ae020074…`, unmuted `36a3b087…`. The build's warnings are the kernel's usual ones from the allocation macros; none is in the new rename wrapper.
+  - **Image `out/kebab-p136g28l6d1c2b.img`** (`ef699458…`, 74,199,040 B):
+    - payload `8c1cd990…`, 67,608,576 B, two FAT copies, data from 0x102000, 473,600 B free (`build-records/payload-p136g28l6d1c2b.json`);
+    - ADT `43850670…`, owner module `383e48f1…` and the 604 bytes of arguments are 134g28's;
+    - against `p134g28l6d1c2b`, the bytes that differ are all in the payload region, or the header's id.
+  - **Run 176's console lines:**
+    - `SNAPASIDE com.apple.mobilesafari`;
+    - if needed, `SNAPBACK com.apple.mobilesafari`;
+    - `SNAPLS` as before.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.

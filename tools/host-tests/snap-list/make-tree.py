@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kebab 0103 host test: the folder tree SNAPLS lists, and what it must print (kshim.h: access time = creation).
+"""kebab 0103 and 0104 host test: the folder tree SNAPLS lists, and what it must print (kshim.h: access time = creation).
 
 usage: make-tree.py TREE EXPECT.json   (TREE must not exist)
 """
@@ -65,7 +65,9 @@ patterns += [r'^KEBAB SNAPLS d Snapshots made \d+ modified \d+$',
 # the containers, in name order: app 1 is not a folder
 mk(APPS + '/0stray', *OTHER)
 lines += ['KEBAB SNAPLS root app 1 Library/SplashBoard: not a folder found without following, error 20',
-          'KEBAB SNAPLS root app 1 Library/Caches/Snapshots: not a folder found without following, error 20']
+          'KEBAB SNAPLS root app 1 Library/Caches/Snapshots: not a folder found without following, error 20',
+          'KEBAB SNAPLS root app 1 Library/SplashBoard.kebab-old: not a folder found without following, error 20',
+          'KEBAB SNAPLS root app 1 Library/SplashBoard.kebab-new: not a folder found without following, error 20']
 
 # app 2 (Safari): names to mask, a link out; 13 entries
 A = APPS + '/10000000-aaaa-4aaa-8aaa-aaaaaaaaaaaa/Library/SplashBoard/Snapshots/'
@@ -95,11 +97,23 @@ lines += ['KEBAB SNAPLS root app 2 Library/SplashBoard',
 patterns += [r'^KEBAB SNAPLS d Snapshots/sceneID:com\.apple\.mobilesafari-UUID made \d+ modified \d+$']
 forbidden += [r'escape/', r'Snapshots/escape/']
 
-# app 3: no SplashBoard; app 4: SplashBoard is a link to Preboot
-mk(APPS + '/20000000-bbbb-4bbb-8bbb-bbbbbbbbbbbb/Library/Preferences/keep', *OTHER)
+# app 3: no SplashBoard, but the folders SNAPASIDE and SNAPBACK set aside (kebab 0104); app 4: SplashBoard is a link
+C3 = APPS + '/20000000-bbbb-4bbb-8bbb-bbbbbbbbbbbb/Library/'
+mk(C3 + 'Preferences/keep', *OTHER)
+mk(C3 + 'SplashBoard.kebab-old/Snapshots/a.ktx', 1765450000, 1765450001, size=3)
+mk(C3 + 'SplashBoard.kebab-new/b.ktx', 1765460000, 1765460001, size=4)
+lines += ['KEBAB SNAPLS root app 3 Library/SplashBoard.kebab-old',
+          'KEBAB SNAPLS f Snapshots/a.ktx size 3 made 1765450000 modified 1765450001',
+          'KEBAB SNAPLS root app 3 Library/SplashBoard.kebab-old: 2 entries, 1 files, 3 bytes, files made 1765450000 to 1765450000',
+          'KEBAB SNAPLS root app 3 Library/SplashBoard.kebab-new',
+          'KEBAB SNAPLS f b.ktx size 4 made 1765460000 modified 1765460001',
+          'KEBAB SNAPLS root app 3 Library/SplashBoard.kebab-new: 1 entries, 1 files, 4 bytes, files made 1765460000 to 1765460000']
+stamp(C3 + 'SplashBoard.kebab-old/Snapshots', 1765440000, 1765440001)
+lines += ['KEBAB SNAPLS d Snapshots made 1765440000 modified 1765440001']
 mk(APPS + '/30000000-cccc-4ccc-8ccc-cccccccccccc/Library/SplashBoard', link='../../../../../../../preboot')
 lines += ['KEBAB SNAPLS root app 4 Library/SplashBoard: not a folder found without following, error 20']
-forbidden += [r'root app 3 ', r'root app 4 Library/SplashBoard$']
+forbidden += [r'root app 3 Library/(SplashBoard|Caches/Snapshots)(:|$)', r'root app 4 Library/SplashBoard$',
+              r'root system Library/SplashBoard\.kebab']
 
 # app 5: names too long to print and a path too long (4 entries); folders 7 deep (6 entries)
 C5 = '40000000-dddd-4ddd-8ddd-dddddddddddd'
@@ -129,8 +143,9 @@ for n, c in enumerate('6789'):
     for i in range(1950):
         mk(B + 'g%04d' % i, *OTHER)
 lines += ['KEBAB SNAPLS root app 9 Library/SplashBoard: 1951 entries, 1950 files, 0 bytes, files made 1765500000 to 1765500000',
-          'KEBAB SNAPLS root app 10 Library/SplashBoard: 119 entries, 118 files, 0 bytes, files made 1765500000 to 1765500000 (the limit in all was reached)',
-          'KEBAB SNAPLS apps: 10 containers, 7 with Library/SplashBoard, 1 with Library/Caches/Snapshots',
+          'KEBAB SNAPLS root app 10 Library/SplashBoard: 116 entries, 115 files, 0 bytes, files made 1765500000 to 1765500000 (the limit in all was reached)',
+          'KEBAB SNAPLS apps: 10 containers, 7 with Library/SplashBoard, 1 with Library/Caches/Snapshots, '
+          '1 with Library/SplashBoard.kebab-old, 1 with Library/SplashBoard.kebab-new',
           'KEBAB SNAPLS: end; 8000 entries (the limit in all was reached)']
 mk(APPS + '/a0000000-0000-4000-8000-000000000000/Library/SplashBoard/never.ktx', *OTHER)
 forbidden += [r'root app 11', r'never\.ktx']

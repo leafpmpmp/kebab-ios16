@@ -2,7 +2,8 @@
 """kebab 0103 host test checks.
 
 check.py OUT.txt EXPECT.json   the listing against what make-tree.py says it must be
-check.py --wiring TREE         SNAPLS's wiring in the patched kebab_usb.c and kebab_log_pull.c, then its mutants
+check.py --wiring TREE         SNAPLS's wiring (0103) and SNAPASIDE's and SNAPBACK's (0104) in the patched kebab_usb.c,
+                               kebab_log_pull.c and vfs_syscalls.c, then mutants of each
 """
 import json
 import re
@@ -111,29 +112,117 @@ PULL_MUTANTS = [
 ]
 
 
+def arm_loop(word, back):
+    w = 'sizeof("%s ") - 1' % word
+    return ('\t\tfor (uint32_t i = 0; i + %s <= received; i++) {\n'
+            '\t\t\tif (!memcmp(buf + i, "%s ", %s)) {\n'
+            '\t\t\t\tkebab_snap_move_arm(%s, buf + i + %s,\n'
+            '\t\t\t\t    received - i - (uint32_t)(%s));\n'
+            '\t\t\t\treturn UD_SNAP_MOVE;\n'
+            '\t\t\t}\n'
+            '\t\t}\n') % (w, word, w, 'true' if back else 'false', w, w)
+
+
+# the lines run 176 sends: no other command may be found in them
+SENT = ['SNAPASIDE com.apple.mobilesafari\n', 'SNAPBACK com.apple.mobilesafari\n']
+RENAME_CALL = ('\treturn renameat_internal(ctx, AT_FDCWD, CAST_USER_ADDR_T(from), AT_FDCWD, CAST_USER_ADDR_T(to), '
+               'UIO_SYSSPACE,\n\t           RENAME_EXCL | RENAME_NOFOLLOW_ANY);\n')
+
+
+def wiring_0104(usb, pull, vfs):
+    errors = []
+    defines = re.findall(r'#define (UD_\w+) (\d+)u', usb)
+    numbers = {}
+    for name, value in defines:
+        numbers.setdefault(value, []).append(name)
+    if ('UD_SNAP_MOVE', '135') not in defines or numbers.get('135') != ['UD_SNAP_MOVE']:
+        errors.append('UD_SNAP_MOVE is not 135 alone')
+    for word, back in (('SNAPASIDE', False), ('SNAPBACK', True)):
+        if usb.count(arm_loop(word, back)) != 1:
+            errors.append('the %s loop' % word)
+    if usb.count('return UD_SNAP_MOVE;') != 2 or usb.count('kebab_snap_move_arm(') != 3:
+        errors.append('UD_SNAP_MOVE returned or armed elsewhere')
+    commands = re.findall(r'ud_command_seen\(buf, received, "([^"]*)"', usb) + re.findall(r'memcmp\(buf \+ i, "([^"]*)"', usb)
+    commands = [c.replace('\\n', '\n') for c in commands]
+    if commands.count('SNAPASIDE ') != 1 or commands.count('SNAPBACK ') != 1:
+        errors.append('SNAPASIDE or SNAPBACK not once')
+    for c in commands:
+        if c not in ('SNAPASIDE ', 'SNAPBACK ') and any(c in s for s in SENT):
+            errors.append('%r is found in a line run 176 sends' % c)
+        if c not in ('SNAPASIDE ', 'SNAPBACK ') and ('SNAPASIDE ' in c or 'SNAPBACK ' in c):
+            errors.append('%r holds SNAPASIDE or SNAPBACK' % c)
+    if usb.count('command == UD_SNAP_MOVE') != 1 or not re.search(
+            r'\} else if \(command == UD_SNAP_MOVE\) \{[^\n]*\n\t\tkebab_snap_move\(\);\n\t\tkebab_usb_log_flush\(\);\n\t\} else if', usb):
+        errors.append('the dispatch is not kebab_snap_move() and a flush')
+    for decl in ('extern void kebab_snap_move_arm(bool back, const char *text, uint32_t length);',
+                 'extern void kebab_snap_move(void);'):
+        if usb.count(decl) != 1:
+            errors.append('no %s' % decl)
+    for head in ('void\nkebab_snap_move_arm(bool back, const char *text, uint32_t length)\n{', 'void\nkebab_snap_move(void)\n{'):
+        if pull.count('\n' + head) != 1 or pull.count('\n' + head.split('\n')[1] + '\n') != 1:
+            errors.append('%s is not defined once, not static' % head.split('(')[0].split('\n')[1])
+    if pull.count('extern int kebab_snap_rename(vfs_context_t context, const char *from, const char *to);') != 1:
+        errors.append('no kebab_snap_rename declaration')
+    m = re.search(r'\n#if defined\(KEBAB\)\n/\* kebab 0104:[^\n]*\n(?: \*[^\n]*\n)*int kebab_snap_rename\(vfs_context_t ctx, '
+                  r'const char \*from, const char \*to\);\nint\nkebab_snap_rename\(vfs_context_t ctx, const char \*from, '
+                  r'const char \*to\)\n\{\n((?:\t[^\n]*\n)+)\}\n#endif\n', vfs)
+    if not m or m.group(1) != RENAME_CALL or vfs.count('kebab_snap_rename(') != 2:
+        errors.append('kebab_snap_rename is not the exclusive, unfollowing kernel-space rename under KEBAB')
+    return errors
+
+
+USB_MUTANTS_0104 = [
+    ('0104 number shared', '#define UD_SNAP_MOVE 135u', '#define UD_SNAP_MOVE 134u'),
+    ('0104 back armed as aside', 'kebab_snap_move_arm(true, buf', 'kebab_snap_move_arm(false, buf'),
+    ('0104 aside armed as back', 'kebab_snap_move_arm(false, buf', 'kebab_snap_move_arm(true, buf'),
+    ('0104 a length off', 'received - i - (uint32_t)(sizeof("SNAPBACK ") - 1));',
+     'received - i - (uint32_t)(sizeof("SNAPBACK ")));'),
+    ('0104 no flush', '\t\tkebab_snap_move();\n\t\tkebab_usb_log_flush();\n', '\t\tkebab_snap_move();\n'),
+    ('0104 wrong call', '\t\tkebab_snap_move();\n\t\tkebab_usb_log_flush();\n', '\t\tkebab_snap_list();\n\t\tkebab_usb_log_flush();\n'),
+    ('0104 a command inside the line', '"SNAPLS\\n", sizeof("SNAPLS\\n")', '"SNAP", sizeof("SNAP")'),
+]
+PULL_MUTANTS_0104 = [
+    ('0104 static move', '\nvoid\nkebab_snap_move(void)\n{', '\nstatic void\nkebab_snap_move(void)\n{'),
+]
+VFS_MUTANTS_0104 = [
+    ('0104 links followed', 'RENAME_EXCL | RENAME_NOFOLLOW_ANY);', 'RENAME_EXCL);'),
+    ('0104 not exclusive', 'RENAME_EXCL | RENAME_NOFOLLOW_ANY);', 'RENAME_NOFOLLOW_ANY);'),
+    ('0104 swapped', 'RENAME_EXCL | RENAME_NOFOLLOW_ANY);', 'RENAME_SWAP | RENAME_NOFOLLOW_ANY);'),
+    ('0104 user space', 'CAST_USER_ADDR_T(to), UIO_SYSSPACE,\n\t           RENAME_EXCL',
+     'CAST_USER_ADDR_T(to), UIO_USERSPACE,\n\t           RENAME_EXCL'),
+    ('0104 outside KEBAB', '#if defined(KEBAB)\n/* kebab 0104:', '#if 1\n/* kebab 0104:'),
+]
+
+
 def wiring_all(tree):
     usb = open(tree + '/bsd/dev/kebab_usb.c').read()
     pull = open(tree + '/bsd/dev/kebab_log_pull.c').read()
-    errors = wiring(usb, pull)
+    vfs = open(tree + '/bsd/vfs/vfs_syscalls.c').read()
+    errors = wiring(usb, pull) + wiring_0104(usb, pull, vfs)
     if errors:
         print('wiring FAIL: ' + '; '.join(errors))
         return 1
     missed = 0
-    for name, old, new in USB_MUTANTS + PULL_MUTANTS:
-        on_usb = (name, old, new) in USB_MUTANTS
-        text = usb if on_usb else pull
-        if text.count(old) != 1:
-            print('  wiring mutant %s: not applied' % name)
-            missed += 1
-            continue
-        text = text.replace(old, new)
-        if not (wiring(text, pull) if on_usb else wiring(usb, text)):
-            print('  wiring mutant %s: NOT caught' % name)
-            missed += 1
+    groups = [(USB_MUTANTS, 'usb', wiring), (PULL_MUTANTS, 'pull', wiring), (USB_MUTANTS_0104, 'usb', wiring_0104),
+              (PULL_MUTANTS_0104, 'pull', wiring_0104), (VFS_MUTANTS_0104, 'vfs', wiring_0104)]
+    count = 0
+    for mutants, where, check in groups:
+        for name, old, new in mutants:
+            count += 1
+            texts = {'usb': usb, 'pull': pull, 'vfs': vfs}
+            if texts[where].count(old) != 1:
+                print('  wiring mutant %s: not applied' % name)
+                missed += 1
+                continue
+            texts[where] = texts[where].replace(old, new)
+            found = check(texts['usb'], texts['pull']) if check is wiring else check(texts['usb'], texts['pull'], texts['vfs'])
+            if not found:
+                print('  wiring mutant %s: NOT caught' % name)
+                missed += 1
     if missed:
         print('wiring FAIL: %d mutants missed' % missed)
         return 1
-    print('wiring passed; %d mutants, each caught' % len(USB_MUTANTS + PULL_MUTANTS))
+    print('wiring passed; %d mutants, each caught' % count)
     return 0
 
 
