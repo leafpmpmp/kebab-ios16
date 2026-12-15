@@ -6851,6 +6851,27 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **178b, normal:** `out/kebab-p137g29l6d1c2b.img` (`58220f5a…`, 74,199,040 B): payload `0e21ba95…`, 67,608,576 B, two FAT copies; run 177's 604-byte arguments, owner module 28, generation 29. Against run 177's `p137g24l6d1c2b`, it differs only in the payload (device tree and owner module) and the header's id. Record `payload-p137g29l6d1c2b.json`.
     - Back: `out/kebab-p133g24l6d1c2b.img` (generation 24 stays on Preboot).
   - **Next: run 178**, as planned above. Two things differ from the plan: the `QF` line, and the `SQ` row's two more fields. If backboardd dies with `deny(1) syscall-unix 336`, the picture is a file. That is an answer in itself; the run then goes back to `p133g24l6d1c2b`.
+- **Run 178: the purple pictures are PaperBoardUI's cached wallpaper blurs, mapped from files; backboardd only shows them** (owner: "Yes, run 178", 2026-12-15, present, on the home network; logs `p178a.log`, `p178b.log`, `p178c.log`, listings `logs/p178b-snapls1.txt` and `-snapls2.txt`, journal `logs/p178-pull1/`, analysis `logs/p178-analysis.txt`).
+  - **Before leaving 177b:** the journal was 35,449,961 B (`LOGGET` from run 176b's end, 6,039 lines, CRC matching). 178b's part starts there.
+  - **178a:** staged generation 29 (8 entries, 35,820,419 B; every file's SHA-256 matched; the every-boot check passed). Its panic is 0072's "staged on Preboot, durable".
+  - **178b:** generation 29 mounted (check 490 ms, mount 2.5 ms), the GPU chain passed 21 steps. No process died and the sandbox refused nothing all run (no `deny(1)` line). So `proc_info` (the `QF` lines' call) is on backboardd's list.
+  - **The owner's steps** (`FBCOLOR?`):
+    - Safari, a plain page (21:13): clean. Whites and neutral greys, `r-g` +0.00.
+    - The app switcher, Safari's card pushed left (21:14): the card behind is purple (`b4a1b4` down the left edge).
+    - Safari's tab overview (21:14): the flat `f9c6f9` tile again (rows 7–9).
+    - `SNAPLS` before and after: 659 entries both times. Leaving Safari replaced its scene snapshot (app 125's SplashBoard 43,770 B larger); nothing else changed.
+  - **The trace** (`SQ q11 s0 g7/2983 x0 w0/0 r7554`; `AK c11 vs678188`): 11 ASTC textures, 4 at 1125 × 2436 (the wallpaper's `74acff`, clean) and 7 at 846 × 1827, all 7 purple (`f9c6f9` ×3, `b34db3` ×4).
+    - **Every one is a file mapped into backboardd:** Core Animation's tag (51, LayerKit), true-shared (`sm5`), 3–7 references, read-only (`pr1/1`), an external pager behind it, mapped whole from offset 0. The `QF` lines name the purple ones' files (masked):
+      - `/private/var/containers/Data/System/UUID/Library/Caches/com.apple.PaperBoardUI/PosterViewController-0xHEX/MappedImageCache/Variant-home/CachedSnapshot-UltraLightTintedBlur_tinted_2010:0:0:0.0:80:0.0:0.0.cpbitmap`, the `f9c6f9` textures (#5, #6, #11);
+      - the same folder's `CachedSnapshot-MediumGrayTintedBlur_tinted_2020:0:0:0.0:10:0.5:0.6.cpbitmap`, the `b34db3` ones (#7–#10).
+    - **The stack** (named on the Mac against the extracted shared cache) is Quartz Core's render server drawing a layer's contents: `render_layers` → `LayerNode::apply` → `render_contents_background` → `Context::bind_image` → `MetalContext::bind_image_impl` → `MetalContext::update_texture` → our `newTextureWithBytesNoCopy:`. The 1125 × 2436 ones come the same way (one through `CacheNode::retain_surface`).
+    - **backboardd drew none of them.** No render pass in any dump had an 846 × 1827 colour attachment, no blit touched one (7 dumps, 2,983 encoders, 5 s before each texture), and no texture of that size was made in backboardd (`s0`). The forced frame-trace windows never opened (`TR w0`).
+    - **What the colours say, with the files' names:** `f9c6f9` is grey 248 at 80 % over pure magenta (the name's `80`); `b34db3` is grey 128 at 60 % over pure magenta (the name's `0.6`). The tint is right; the blurred wallpaper under it was solid magenta when these files were rendered. Solid magenta is what metal2vulkan's new textures held before hj-0023 (run 167): an Apple M-series GPU's pattern. Most likely these caches were rendered then and have been reused from disk on every boot since. That would explain why no GPU change since run 167 has moved the purple.
+  - **Back:** `p133g24l6d1c2b` (178c): generation 24 mounted, the chain passed 21 steps.
+  - **The analysis tool** first counted the journal's own `S t= … name=` lines (shader specialisations) as not understood; it now reads only `Q #`, `QF #` and `S #` lines (its test has such a line and a mutant for it: 38 checks, 24 mutants caught).
+  - **Next, to be asked:** a plan for these cache files.
+    - First, a read-only listing of PaperBoardUI's `MappedImageCache` (names masked, sizes, times; as `SNAPLS` does for SplashBoard), to see when they were made (before run 167 or not) and which other variants are there.
+    - Then, as run 176 did for Safari's launch images, moving them aside so PaperBoardUI renders them again under today's GPU. If they come back purple, the renderer that makes them (in SpringBoard or PosterBoard, which have no GPU device here) is the next thing to read. Both are kernel console changes, so asked first.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.

@@ -37,6 +37,7 @@ def st(n, sig, box='-', grid='2d2d2dff'):
 
 JOURNAL = '\n'.join([
     'F family waiver line',
+    'S t=6130 us=174 ok=1 name=fixed_frag_lph_cph k=fc_attachment_count:49:02',
     'R t=5 tid=7 main=0 us=10 ok=1 samples=1 topo=0 ds=0/0 label=N3Oc3mtc4abcd | v vsh | f fsh | QuartzCore',
     'G start watched 846x1827 ring 4096 span 5000ms dumps 32 lines 40000 q 64 s 64 windows 16',
     'S #1 surface o40 f80 846x1827 u5 op0 k1 surf77 fcc42475241 pl0/0 row3392 alloc6201344 846x1827 t40 st=QuartzCore+0x1010',
@@ -106,7 +107,7 @@ CHECKS = [
     ('the frame trace', 'frame trace windows (tools/kebab-frame-trace.py):'),
     ('the frame trace', '  1 windows, 1 with a pass adding the signature; 0 lines not understood'),
 ]
-ABSENT = [('other journal lines', 'family waiver'), ('other journal lines', 'label=N3Oc3mtc4abcd'), ('other journal lines', 'QQ'),
+ABSENT = [('other journal lines', 'family waiver'), ('other journal lines', 'label=N3Oc3mtc4abcd'), ('other journal lines', 'QQ'), ('the journal\'s own S lines', 'fixed_frag_lph_cph'),
           ('a QF line for memory with no file', '/must/not/attach'), ('a QF line for no Q line', '/no/such/q'),
           ('a Q line whose file mark disagrees', 'Q #5 ')]
 
@@ -141,12 +142,13 @@ MUTANTS = [
     ('the text segment ignored', '    return text, syms', '    return 0, syms'),
     ('--image ignored', '            self.paths[os.path.basename(p)] = p', '            pass'),
     ('stacks not grouped', "stacks.setdefault(tuple(q['stack'][:frames]), []).append(q['n'])", "stacks.setdefault((q['n'],) + tuple(q['stack'][:frames]), []).append(q['n'])"),
-    ('every line read', "        if not line.startswith(('Q ', 'QF ', 'S ', 'G ', 'A new ', 'A check ')):\n            continue", '        if False:\n            continue'),
+    ('every line read', "        if not line.startswith(('Q #', 'QF #', 'S #', 'G ', 'A new ', 'A check ')):\n            continue", '        if False:\n            continue'),
+    ('the journal\'s own S lines read', "line.startswith(('Q #', 'QF #', 'S #',", "line.startswith(('Q #', 'QF #', 'S ',"),
     ('a dump given to the first texture', "out['q'][-1]['dumps'].append(dump)", "out['q'][0]['dumps'].append(dump)"),
     ('blits as renders', "into = [e for e in d['entries'] if e['type'] == 'R' and", "into = [e for e in d['entries'] if e['type'] == 'B' and"),
     ('an entry outside its dump kept', "if dump is None or dump['n'] != n:", 'if dump is None:'),
     ('the frame trace not read', "    if t['t'] and os.path.isfile(args.frame_trace):", '    if False:'),
-    ('QF lines not read', "        if not line.startswith(('Q ', 'QF ', 'S ',", "        if not line.startswith(('Q ', 'S ',"),
+    ('QF lines not read', "        if not line.startswith(('Q #', 'QF #', 'S #',", "        if not line.startswith(('Q #', 'S #',"),
     ('a QF line for memory with no file', "if q['region'] is None or not q['region']['external'] or q['region'].get('path'):", "if q['region'] is None:"),
     ('the file mark not checked', "    if kv.get('file') != ('+' if r['external'] else '-'):", "    if False:"),
     ('a file without its path as none', "        return s + '; file: a file (path not read)'", "        return s + '; file: none'"),

@@ -11,7 +11,7 @@ the rest counted) and the textures of the watched size made then (S lines). Then
 tools/kebab-frame-trace.py reads them.
 
 Usage: python3 -I kebab-source-trace.py JOURNAL [--dsc DIR] [--image PATH ...] [--frame-trace TOOL] [--frames N]
-Reads only `Q `, `QF `, `S `, `G `, `A new `, `A check ` and `T ` lines; prints no other journal content. The images are read as
+Reads only `Q #`, `QF #`, `S #`, `G `, `A new `, `A check ` and `T ` lines (the journal's own `S t=` lines are not the trace's); prints no other journal content. The images are read as
 data (their load commands and symbol tables), never run.
 """
 import argparse
@@ -149,7 +149,7 @@ def parse(lines):
         if line.startswith('T '):
             out['t'].append(line)
             continue
-        if not line.startswith(('Q ', 'QF ', 'S ', 'G ', 'A new ', 'A check ')):
+        if not line.startswith(('Q #', 'QF #', 'S #', 'G ', 'A new ', 'A check ')):
             continue
         w = line.split(' ')
         try:
