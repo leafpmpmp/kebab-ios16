@@ -1,0 +1,265 @@
+diff -ruN a/graphics/metal/AdrenoMetal/BlockTextureMemory.h b/graphics/metal/AdrenoMetal/BlockTextureMemory.h
+--- a/graphics/metal/AdrenoMetal/BlockTextureMemory.h	2026-12-15 13:31:44.714610809 +0800
++++ b/graphics/metal/AdrenoMetal/BlockTextureMemory.h	2026-12-15 13:35:22.498400079 +0800
+@@ -12,15 +12,41 @@
+     if(!multiply(across,blockBytes,row) || !plan(across,rows,blockBytes,row,alignment,blocks))return false;
+     out={blocks,width,height,bw,bh};return true;
+ }
++// kebab hj-0027: why a block copy of region `r` is refused, or nullptr where it is taken. Apple's rules for a 2D slice,
++// measured on an Apple GPU (tools/host-tests/hj-0027-astc-layout): the region names the blocks from the one its origin lies
++// in, as many as cover its size (rounded up), and is refused, copying nothing, only where they run past the texture's
++// blocks; the linear bytes per image are not looked at. `before` gives the rules this layout had until hj-0027 (an origin
++// on a block, a size of whole blocks unless it reaches the texture's edge exactly, the rows within the bytes per image),
++// for the journal's record of what they would have done.
++inline const char *blockRefusal(const BlockLayout &l,uint64_t linearRow,uint64_t linearImage,const Region &r,bool before) {
++    if(r.z || r.depth!=1 || !r.width || !r.height)return "shape";
++    const uint64_t across=l.blocks.width,down=l.blocks.height;
++    const uint64_t bx=r.x/l.bw,by=r.y/l.bh,bw=r.width/l.bw+(r.width%l.bw!=0),bh=r.height/l.bh+(r.height%l.bh!=0);
++    if(before) {
++        if(r.x%l.bw || r.y%l.bh || r.x>l.width || r.y>l.height)return "origin";
++        if(r.width>l.width-r.x || (r.width%l.bw && r.width!=l.width-r.x))return "width";
++        if(r.height>l.height-r.y || (r.height%l.bh && r.height!=l.height-r.y))return "height";
++        uint64_t rowBytes,last;
++        if(linearImage) {
++            if(!multiply(bw,l.blocks.texel,rowBytes) || !multiply(bh-1,linearRow,last) || !add(last,rowBytes,last))return "span";
++            if(last>linearImage)return "image";
++        }
++        return nullptr;
++    }
++    if(bx>across || bw>across-bx)return "width";
++    if(by>down || bh>down-by)return "height";
++    return nullptr;
++}
+ inline bool blockCopy(const BlockLayout &l,void *texture,void *linear,uint64_t offset,
+                       uint64_t row,uint64_t image,uint64_t slice,uint64_t level,
+-                      const Region &r,bool toTexture) {
+-    if(r.z || r.depth!=1 || !r.width || !r.height || r.x%l.bw || r.y%l.bh ||
+-       r.x>l.width || r.width>l.width-r.x || r.y>l.height || r.height>l.height-r.y ||
+-       (r.width%l.bw && r.width!=l.width-r.x) ||
+-       (r.height%l.bh && r.height!=l.height-r.y))return false;
+-    const Region blocks={r.x/l.bw,r.y/l.bh,0,
+-        r.width/l.bw+(r.width%l.bw!=0),r.height/l.bh+(r.height%l.bh!=0),1};
+-    return copy(l.blocks,texture,linear,offset,row,image,slice,level,blocks,toTexture);
++                      const Region &r,bool toTexture,const char **why=nullptr) {
++    const char *refused=blockRefusal(l,row,image,r,false);
++    if(!refused) {
++        const Region blocks={r.x/l.bw,r.y/l.bh,0,r.width/l.bw+(r.width%l.bw!=0),r.height/l.bh+(r.height%l.bh!=0),1};
++        // One slice: its bytes per image are not looked at, as Apple's copy does not look at them.
++        if(!copy(l.blocks,texture,linear,offset,row,0,slice,level,blocks,toTexture))refused="span";
++    }
++    if(why)*why=refused;
++    return !refused;
+ }
+ }
+diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-15 13:31:44.455612011 +0800
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-15 13:49:05.039744120 +0800
+@@ -45,6 +45,10 @@
+ #ifndef HOUJI_GPU_FRAME_TRACE
+ #define HOUJI_GPU_FRAME_TRACE 0
+ #endif
++// kebab hj-0027: build-metal.py --gpu-astc-trace sets 1 (how Quartz Core fills its ASTC textures, into backboardd's journal, below).
++#ifndef HOUJI_GPU_ASTC_TRACE
++#define HOUJI_GPU_ASTC_TRACE 0
++#endif
+ 
+ static NmbDevice *gDevice;
+ static id gDeviceObject;
+@@ -259,8 +263,88 @@
+ @property(nonatomic,strong) id<MTLHeap> parentHeap;
+ @property(nonatomic) NSUInteger heapOffset;
+ @property(nonatomic) BOOL counted;
++#if HOUJI_GPU_ASTC_TRACE
++@property(nonatomic) uint32_t astcTrace;   // kebab hj-0027: 1 + its slot in astc_trace's table until its first bind, else 0
++#endif
+ - (void)countUse;
+ @end
++#if HOUJI_GPU_ASTC_TRACE
++// kebab hj-0027: how Quartz Core fills its ASTC textures (build-metal.py --gpu-astc-trace; diagnostic only: nothing here changes a
++// result), in backboardd, the one process with a device. Into the journal:
++//   U      each copy through a compressed texture layout (NativeLinearTextureLayout.h), in or out: its arguments, its verdict under
++//          today's rules and under the rules before hj-0027, and for a copy in that was taken, the zero blocks among those it read
++//          (at most 256 lines a process);
++//   A new  each ASTC texture made over such memory (newTextureWithBytesNoCopy:), with how many of its blocks are all zeros, which
++//          decode to the error colour, opaque magenta (at most 256);
++//   A bind the same count again at that texture's first bind to an encoder, whatever order its memory was filled and it was made in.
++// ACCEL?'s AU row counts every one, past the caps too.
++#include "BlockTextureMemory.h"   // the layout's types (NativeLinearTextureLayout.h, which includes it again, comes later)
++namespace astc_trace {
++static const bool gOn=!strcmp(getprogname(),"backboardd");
++struct Slot {const uint8_t *memory;uint64_t across,rows,row;};
++static Slot gSlots[256];
++static std::mutex gLock;
++static std::atomic<uint64_t> gIn,gOut,gRefused,gRefusedWidth,gRefusedHeight,gRefusedShape,gRefusedSpan,gOldRefused,gMade,gMadeZero,gBound,gBoundZero;
++static std::atomic<uint32_t> gCopyLines,gMadeLines;
++static unsigned long long ms() {return (unsigned long long)((nowUs()-gJournalBegan)/1000);}
++static uint64_t zeroBlocks(const uint8_t *m,uint64_t across,uint64_t rows,uint64_t row) {
++ uint64_t n=0;
++ for(uint64_t y=0;y<rows;y++){const uint8_t *p=m+y*row;for(uint64_t x=0;x<across;x++,p+=16){uint64_t a,b;memcpy(&a,p,8);memcpy(&b,p+8,8);n+=!(a|b);}}
++ return n;
++}
++// One copy through a compressed layout, after it: `why` today's refusal and `before` the old rules' (null where taken).
++static void copy(bool in,uint64_t format,const native_linear::BlockLayout &l,const void *memory,const void *linear,uint64_t offset,
++                 uint64_t row,uint64_t image,uint64_t slice,uint64_t level,const native_linear::Region &r,const char *why,const char *before) {
++ if(!gOn)return;
++ (in?gIn:gOut)++;
++ if(why){gRefused++;(!strcmp(why,"width")?gRefusedWidth:!strcmp(why,"height")?gRefusedHeight:!strcmp(why,"shape")?gRefusedShape:gRefusedSpan)++;}
++ if(before)gOldRefused++;
++ if(gCopyLines.fetch_add(1)>=256)return;
++ char zeros[48]="-";
++ if(in && !why && linear){
++  // The blocks the copy read: its region's, rounded up, rows `row` apart from `offset` (a refused copy's span is not known to be readable).
++  const uint64_t across=r.width/l.bw+(r.width%l.bw!=0),rows=r.height/l.bh+(r.height%l.bh!=0);
++  snprintf(zeros,sizeof zeros,"%llu/%llu",(unsigned long long)zeroBlocks((const uint8_t *)linear+offset,across,rows,row),(unsigned long long)(across*rows));
++ }
++ char text[360];
++ snprintf(text,sizeof text,"U %s f%llu %llux%llu r%llu,%llu,%llu %llux%llux%llu s%llu l%llu o%llu row%llu img%llu lrow%llu lb%llu m%p now=%s old=%s zs=%s t%llu",
++  in?"in":"out",(unsigned long long)format,(unsigned long long)l.width,(unsigned long long)l.height,(unsigned long long)r.x,(unsigned long long)r.y,
++  (unsigned long long)r.z,(unsigned long long)r.width,(unsigned long long)r.height,(unsigned long long)r.depth,(unsigned long long)slice,
++  (unsigned long long)level,(unsigned long long)offset,(unsigned long long)row,(unsigned long long)image,(unsigned long long)l.blocks.row,
++  (unsigned long long)l.blocks.bytes,memory,why?:"ok",before?:"ok",zeros,ms());
++ journal(text);
++}
++// An ASTC texture made over a layout's memory (`ok` whether the runtime made it): its slot for the first bind, or 0.
++static uint32_t made(uint64_t format,const native_linear::BlockLayout &l,const void *memory,uint64_t length,bool ok) {
++ if(!gOn)return 0;
++ const uint64_t across=l.blocks.width,rows=l.blocks.height,zero=zeroBlocks((const uint8_t *)memory,across,rows,l.blocks.row);
++ if(ok){gMade++;if(zero)gMadeZero++;}
++ const uint32_t n=gMadeLines.fetch_add(1);
++ if(n>=256)return 0;
++ char text[200];
++ snprintf(text,sizeof text,"A new #%u f%llu %llux%llu lrow%llu lb%llu len%llu m%p zero=%llu/%llu %s t%llu",n+1,(unsigned long long)format,
++  (unsigned long long)l.width,(unsigned long long)l.height,(unsigned long long)l.blocks.row,(unsigned long long)l.blocks.bytes,
++  (unsigned long long)length,memory,(unsigned long long)zero,(unsigned long long)(across*rows),ok?"made":"refused",ms());
++ journal(text);
++ if(!ok)return 0;
++ std::lock_guard<std::mutex> lock(gLock);
++ gSlots[n]={(const uint8_t *)memory,across,rows,l.blocks.row};
++ return n+1;
++}
++// A texture's bind to an encoder: its first, if it has a slot, gets an A bind line.
++static void bind(NBTexture *t,uint32_t stage) {
++ if(!t.astcTrace)return;
++ uint32_t slot;Slot s;
++ {std::lock_guard<std::mutex> lock(gLock);slot=t.astcTrace;if(!slot)return;t.astcTrace=0;s=gSlots[slot-1];}
++ const uint64_t zero=zeroBlocks(s.memory,s.across,s.rows,s.row);
++ gBound++;if(zero)gBoundZero++;
++ char text[120];
++ snprintf(text,sizeof text,"A bind #%u m%p zero=%llu/%llu st%u t%llu",slot,(const void *)s.memory,(unsigned long long)zero,
++  (unsigned long long)(s.across*s.rows),stage,ms());
++ journal(text);
++}
++}
++#endif
+ // AdrenoMetal 4d789e9: a retained wrapper alone does not mark the surface in use
+ // for IOSurface pools. Only the render server opts in; command resource owners
+ // already keep each texture/view until completion, including frontend failures.
+@@ -951,6 +1035,9 @@
+  if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
+  if(texture)[_commandBuffer.resourceOwners addObject:texture];
+  if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
++#if HOUJI_GPU_ASTC_TRACE
++ if(texture)astc_trace::bind((NBTexture *)texture,stage);
++#endif
+  FRAME_TRACE(NBTexture *t=(NBTexture *)texture;
+              nmb_frame_trace_texture(tracePass,stage,(uint32_t)index,t?t.handle:nullptr,t?t.globalTraceObjectID:0,t?traceKind(t):0));
+  ENCODE([self check:nmb_encoder_set_texture(self->_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"]);
+@@ -1888,9 +1975,16 @@
+   nmb_texture_new_native_astc4x4(buffer.handle,&descriptor,layout->linear.row):
+   nmb_texture_new_linear(buffer.handle,&descriptor,0,layout->linear.row,layout->linear.row*layout->linear.height);
+  tallyTexture(layout->compressed?'a':'r',(uint32_t)descriptor.format,handle!=nullptr);
++#if HOUJI_GPU_ASTC_TRACE
++ // kebab hj-0027: its zero blocks as it is made, after every copy its maker made into the memory first.
++ const uint32_t astcSlot=layout->compressed?astc_trace::made(layout->format,layout->block,bytes,length,handle!=nullptr):0;
++#endif
+  if(!handle){NBLOG(@"native-metal: raw linear texture bridge refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  texture.buffer=buffer;texture.offset=0;texture.rowBytes=layout->linear.row;installed=YES;
++#if HOUJI_GPU_ASTC_TRACE
++ texture.astcTrace=astcSlot;
++#endif
+  static unsigned logged;if(logged++<4)NSLog(@"native-metal: raw linear texture ready fmt=%llu %llux%llu row=%llu bytes=%llu",layout->format,uint64_t(d.width),uint64_t(d.height),layout->linear.row,layout->linear.bytes);
+  return (id<MTLTexture>)texture;
+ }
+@@ -2379,6 +2473,17 @@
+     (unsigned long long)tr[3],(unsigned long long)tr[4],(unsigned long long)(tr[5]>>20),(unsigned long long)tr[6]);
+    if(why[0])row("TE %.80s",why);}}
+ #endif
++#if HOUJI_GPU_ASTC_TRACE
++ // kebab hj-0027: the ASTC trace: i/o copies in and out through compressed layouts; r of them refused (w width, h height, s shape,
++ // p span); old, how many the rules before hj-0027 would have refused; n ASTC textures made, z of them with zero blocks; b first
++ // binds, y of them with zero blocks.
++ if(astc_trace::gOn)
++  row("AU i%llu o%llu r%llu w%llu h%llu s%llu p%llu old%llu n%llu z%llu b%llu y%llu",(unsigned long long)astc_trace::gIn.load(),
++   (unsigned long long)astc_trace::gOut.load(),(unsigned long long)astc_trace::gRefused.load(),(unsigned long long)astc_trace::gRefusedWidth.load(),
++   (unsigned long long)astc_trace::gRefusedHeight.load(),(unsigned long long)astc_trace::gRefusedShape.load(),
++   (unsigned long long)astc_trace::gRefusedSpan.load(),(unsigned long long)astc_trace::gOldRefused.load(),(unsigned long long)astc_trace::gMade.load(),
++   (unsigned long long)astc_trace::gMadeZero.load(),(unsigned long long)astc_trace::gBound.load(),(unsigned long long)astc_trace::gBoundZero.load());
++#endif
+  row("ANS hits=%llu misses=%llu entries=%llu",(unsigned long long)gAnswerHits.load(),
+      (unsigned long long)gAnswerMisses.load(),(unsigned long long)gAnswerEntries.load());
+  row("TU mode=%s flags=%s",houji_turnip::renderMode(),getenv("TU_DEBUG")?:"unset");
+diff -ruN a/graphics/metal/AdrenoMetal/NativeLinearTextureLayout.h b/graphics/metal/AdrenoMetal/NativeLinearTextureLayout.h
+--- a/graphics/metal/AdrenoMetal/NativeLinearTextureLayout.h	2026-12-15 13:31:44.588611394 +0800
++++ b/graphics/metal/AdrenoMetal/NativeLinearTextureLayout.h	2026-12-15 13:40:51.893861429 +0800
+@@ -39,8 +39,13 @@
+               textureLevel:(NSUInteger)level textureRegion:(MTLRegion)region {
+     native_linear::Region r={region.origin.x,region.origin.y,region.origin.z,
+                             region.size.width,region.size.height,region.size.depth};
+-    if(!(compressed?native_linear::blockCopy(block,memory,const_cast<void *>(bytes),offset,row,image,slice,level,r,true):native_linear::copy(linear,memory,const_cast<void *>(bytes),offset,row,image,slice,level,r,true)))
+-        NBLOG(@"native-metal: native linear layout refused invalid upload span");
++    const char *why=nullptr;
++    const bool copied=compressed?native_linear::blockCopy(block,memory,const_cast<void *>(bytes),offset,row,image,slice,level,r,true,&why):native_linear::copy(linear,memory,const_cast<void *>(bytes),offset,row,image,slice,level,r,true);
++#if HOUJI_GPU_ASTC_TRACE
++    if(compressed)astc_trace::copy(true,format,block,memory,bytes,offset,row,image,slice,level,r,why,native_linear::blockRefusal(block,row,image,r,true));
++#endif
++    // kebab hj-0027: "texture" puts it in the texture problems' count, and the check that refused it is named.
++    if(!copied)NBLOG(@"native-metal: texture layout refused an upload (%s)",compressed?(why?:"?"):"linear span");
+ }
+ - (void)copyFromTextureMemory:(const void *)memory textureSlice:(NSUInteger)slice
+                  textureLevel:(NSUInteger)level textureRegion:(MTLRegion)region
+@@ -48,8 +53,12 @@
+             linearBytesPerRow:(NSUInteger)row linearBytesPerImage:(NSUInteger)image {
+     native_linear::Region r={region.origin.x,region.origin.y,region.origin.z,
+                             region.size.width,region.size.height,region.size.depth};
+-    if(!(compressed?native_linear::blockCopy(block,const_cast<void *>(memory),bytes,offset,row,image,slice,level,r,false):native_linear::copy(linear,const_cast<void *>(memory),bytes,offset,row,image,slice,level,r,false)))
+-        NBLOG(@"native-metal: native linear layout refused invalid download span");
++    const char *why=nullptr;
++    const bool copied=compressed?native_linear::blockCopy(block,const_cast<void *>(memory),bytes,offset,row,image,slice,level,r,false,&why):native_linear::copy(linear,const_cast<void *>(memory),bytes,offset,row,image,slice,level,r,false);
++#if HOUJI_GPU_ASTC_TRACE
++    if(compressed)astc_trace::copy(false,format,block,memory,bytes,offset,row,image,slice,level,r,why,native_linear::blockRefusal(block,row,image,r,true));
++#endif
++    if(!copied)NBLOG(@"native-metal: texture layout refused a download (%s)",compressed?(why?:"?"):"linear span");
+ }
+ @end
+ 
+diff -ruN a/tools/build-metal.py b/tools/build-metal.py
+--- a/tools/build-metal.py	2026-12-15 13:31:44.984609557 +0800
++++ b/tools/build-metal.py	2026-12-15 13:40:51.893986966 +0800
+@@ -88,6 +88,10 @@
+                         help='kebab hj-0026, diagnostic only: backboardd traces a few of its frames (passes, draws, bindings, '
+                              'and its attachments and sampled textures copied and measured), from 90 s after its device opens, '
+                              'into its pipeline journal; default off')
++    parser.add_argument('--gpu-astc-trace', action='store_true',
++                        help="kebab hj-0027, diagnostic only: backboardd journals each copy through an ASTC texture layout "
++                             '(arguments and verdicts) and each ASTC texture made over such memory (its zero blocks, as made and '
++                             'at its first bind); default off')
+     parser.add_argument('--diagnostic-fresh-pattern', choices=['green'],
+                         help='Diagnostic only: mark fresh optimized RGBA8/BGRA8 private texture patterns; not a rendering fix')
+     args = parser.parse_args()
+@@ -176,6 +180,7 @@
+               '-DHOUJI_ENCODE_THREAD=' + str(int(args.encode_thread)),
+               '-DHOUJI_GPU_SELF_TEST=' + str(int(bool(args.gpu_self_test))),
+               '-DHOUJI_GPU_FRAME_TRACE=' + str(int(args.gpu_frame_trace)),
++              '-DHOUJI_GPU_ASTC_TRACE=' + str(int(args.gpu_astc_trace)),
+               '-I', str(ROOT / 'graphics/include'), '-I', str(args.mesa_include.resolve())]
+     pm4 = ['xcrun', 'clang', *common, '-c', str(ROOT / 'graphics/include/AdrenoPM4.c'), '-o', str(out / 'AdrenoPM4.o')]
+     archive = target / 'aarch64-apple-ios/release/libnative_metal_bridge.a'
+@@ -214,6 +219,7 @@
+                   gpu_frame_trace=(dict(process='backboardd', start_seconds=90, interval_seconds=10, windows=60, window_ms=40,
+                                         passes=64, copy_bytes=96 << 20, journal_bytes=48 << 20)
+                                    if args.gpu_frame_trace else None),
++                  gpu_astc_trace=(dict(process='backboardd', copy_lines=256, texture_lines=256) if args.gpu_astc_trace else None),
+                   lto=dict(lto='fat', codegen_units=1) if args.lto else None,
+                   runtime_archive_sha256=digest(archive),
+                   plugin_sha256=digest(bundle / 'NativeAdrenoMetal'),

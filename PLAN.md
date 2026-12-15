@@ -6288,6 +6288,48 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **The 846 x 1827 copies refused and its blocks zeros:** the cause. If the build carries the fix and the purple is gone, the fix moves into the base build. If not, it is hj-0028, built on Apple's answers.
     - **The copies taken and no zero blocks:** the bytes arrive. Next, sampling that size of native ASTC on Turnip, replayed on the phone's self-test (hj-0025's way) with a snapshot's own blocks.
     - **No copies at all:** Quartz Core reused memory it kept, from an earlier boot or a cache. Its zero count says whether that memory is empty; the cache is next.
+- **hj-0027 and the run 172 images built: Apple's rules for the ASTC layout copy, and a trace of the snapshots' bytes** (owner: "Yes, build them", 2026-12-15). Nothing on the phone yet.
+  - **Metal's answers, on the Mac** (`tools/host-tests/hj-0027-astc-layout/apple-probe.m`, `apple-probe.sh`; answers in `apple-answers.txt`):
+    - The device's layout for `ASTC_4x4_LDR`, filled by `copyFromLinearBytes:…` with known void-extent blocks, read back by the layout's `copyFromTextureMemory:…`, and decoded on the GPU. 12 argument sets at 846 × 1827, 1125 × 2436 and 217 × 215, each in a process of its own.
+    - **Apple takes every argument set,** and copies exactly the blocks named:
+      - `linearBytesPerImage` is not looked at: exact, one block row short, whole block rows rounded down (`floor(h/4)`), and 0 all copy everything;
+      - a region rounded up to whole blocks (848 × 1828) copies everything;
+      - a region names the blocks from the one its origin lies in, as many as cover its size rounded up (an origin of x = 2 with a width of 844 copies 211 block columns, not 212);
+      - a region past the last block copies nothing, without an exception;
+      - a region given in blocks (212 × 457 for 846 × 1827) is taken as texels: 53 × 115 blocks.
+    - **Our layout refused** (the old rules, replayed): bytes-per-image short of the rows (one block row short at every size; `floor(h/4)` rows at 846 × 1827 and 217 × 215 but **not** at 1125 × 2436, whose 2436 rows are whole blocks); a region rounded up; an origin inside a block; a size not of whole blocks short of the edge. A bytes-per-image of `floor(h/4)` block rows is the one argument that splits the two snapshot sizes as run 171 saw them.
+    - `newTextureWithBytesNoCopy:…` is not answered on macOS (the AGX device forwards it to one without it: an unrecognised selector), so the probe decodes the copied blocks through an ordinary texture.
+  - **hj-0027** (`local-changes/hj-0027-plugin-astc-layout.patch`, 265 lines, 4 files):
+    - **The fix** (`BlockTextureMemory.h`, in every build): the block copy takes what Apple's takes. A region is refused only where its blocks run past the texture's (it copies nothing then, as Apple's); one slice's bytes per image are not looked at; a region's blocks start at its origin's block and cover its size rounded up. `blockRefusal(…, before)` names the check that refuses, today's or the old rules'. Uncompressed layouts (`LinearTextureMemory.h`) are unchanged and not measured.
+    - **The trace** (frontend and `NativeLinearTextureLayout.h`, under `#if HOUJI_GPU_ASTC_TRACE`, `build-metal.py --gpu-astc-trace`; backboardd only, the one process with a device; nothing in it changes a result), into backboardd's journal:
+      - `U in|out f… WxH rX,Y,Z WxHxD s… l… o… row… img… lrow… lb… m<memory> now=<ok|check> old=<ok|check> zs=<zero blocks read>/<blocks> t<ms>`: each copy through a compressed layout, after it ran, with today's verdict and the old rules', and for a copy in that was taken, how many of the blocks it read were zeros (at most 256 lines).
+      - `A new #n f… WxH lrow… lb… len… m<memory> zero=<z>/<blocks> made|refused t<ms>`: each ASTC texture made over a layout's memory (`newTextureWithBytesNoCopy:`), its zero blocks counted as it is made (at most 256).
+      - `A bind #n m<memory> zero=<z>/<blocks> st<stage> t<ms>`: the same texture's zero blocks at its first bind to an encoder.
+      - `ACCEL?`: `AU i<copies in> o<out> r<refused> w h s p<by check> old<the old rules would refuse> n<made> z<made with zero blocks> b<first binds> y<bound with zero blocks>`.
+    - A refused layout copy's message now names its check and says "texture", so it counts in the texture problems (it counted in none).
+    - `build-metal.py --gpu-astc-trace` sets the define and records the caps.
+  - **Host tests** (`tools/host-tests/hj-0027-astc-layout/`, `bash test.sh OLD NEW WORKDIR`):
+    - `layout_check.cc` (gcc, ASan, UBSan): Apple's 36 cases through the patched header; the blocks copied match Apple's block for block in all 36, and the old-rules verdict matches the old header case by case. 7 mutants, each caught.
+    - `check.py`: the trace's wiring (off by default, compiled out without the switch, backboardd only, caps, every line into the journal, each copy traced after it ran with both verdicts, a texture counted where it is made and at its first bind after the foreign-object refusal, the `AU` row, the build switch and record). 21 mutants, each caught.
+    - **Not done: the runtime on lavapipe.** The planned replay made the native raw ASTC texture over a buffer at 846 × 1827 and bound it, but the runtime refused the dispatch (`Unsupported … R8G8B8A8_UNORM SampledImage`): without device ASTC it has no carrier for native block rows over a buffer. Lavapipe has no ASTC, and the Mac's Xcode has no Metal Toolchain (a download), so this path has no host replay; on the phone Turnip samples it natively.
+  - **`kebab-frame-trace.py`:** a pass's inputs the trace skipped are named, not called clean. On run 171: "3.1 t1 +788740 (from before; measured inputs clean; not measured: t5 (format 204))". hj-0026's `analysis-test.py` has a window for it: 24 checks, 14 mutants, each caught.
+  - **Plug-in 26:** `metal-kebab26`, `--lto --gpu-astc-trace` (no frame trace, no self-test pack), against `m2v-hj0023`, in 108 s.
+    - The first build stopped in the frontend: the trace's block used the layout's types before their header. It now includes `BlockTextureMemory.h` itself.
+    - 18,491,520 B; the same 369 imports and 262 exports as plug-in 25; the same two warnings as plug-in 25 (the telemetry row's format string, a duplicate `-lobjc`).
+    - The record differs from plug-in 25's only in `gpu_astc_trace`, `gpu_frame_trace` (none) and the plug-in's and the runtime archive's hashes. The archive names its output folder (`metal-kebab26/bridge`); no Rust source changed. The runtime identity (`83081656…`) is unchanged, so the shader cache on the phone stays valid.
+    - cdhash `3d6430c9…`, SHA-256 `2f106ce8…`. Record `build-records/metal-build-26.json`.
+  - **Owner module 26:** owner module 25 was rebuilt first and matched byte for byte. 68,588 B, `07f60929…`, ValidTrustCaches port passed; Apple's three modules unchanged. Record `build-records/trust-bundle-owner26.json`.
+  - **Overlay generation 27:** only the plug-in's binary changed.
+    - Files 35,770,179 B; manifest `34498cd5…`; stage record `ab1667f6…`; blob 11,961,204 B (`cbf440cf…`).
+    - On the phone: `/private/preboot/.hios-gpu-27`.
+    - 0072's host test: 591 passed.
+    - Record `build-records/gpu-overlay-27.json`.
+  - **ADTs** (`build-records/adt-gpu-overlay27.json`): normal `43d1f7d4…` (34 bytes from generation 26's), staging `db2a9790…` (34 bytes).
+  - **Images (kernel 134 unchanged, unmuted `8c7f5206…`):**
+    - **172a, staging:** `out/kebab-p134g27stage.img` (`9ec2256b…`, 87,461,888 B): 171a's arguments with the clock refreshed, blob at 0x4800000. Records `payload-p134g27stage.json`, `boot-tail-p134g27stage.json`.
+    - **172b, normal:** `out/kebab-p134g27l6d1c2b.img` (`f4c7cacb…`, 74,199,040 B): 171b's 604-byte arguments, owner module 26, generation 27; it differs from 171b only in the device tree and the owner module. Record `payload-p134g27l6d1c2b.json`.
+    - Back: `out/kebab-p133g24l6d1c2b.img` (generation 24 stays on Preboot).
+  - **Next, to be asked: run 172** as planned above. In the journal: whether Quartz Core's copies reach the layout with a bytes-per-image that the old rules refused (`old=image`), and the snapshots' zero blocks as made and at first bind; on screen, whether the purple is gone.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.

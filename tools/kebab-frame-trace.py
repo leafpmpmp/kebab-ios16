@@ -7,7 +7,8 @@ copy before the pass (a Load), else its last copy in the window (an earlier pass
 colour (a Clear). A pass whose attachment comes out with at least --min-texels more texels of the purple's signature (red
 and blue within 2, green at least 8 below both) adds the signature; the window's first such pass is shown with its draws:
 their pipelines (label and functions, from the R lines), the textures they sampled as measured, and the bytes they bound.
-Also shown: whether that pass's sampled textures were clean; textures whose first sight in the window (a copy before a
+Also shown: whether that pass's sampled textures were clean, naming those the trace skipped (a compressed format, a
+framebuffer-only texture: not measured, so not known clean); textures whose first sight in the window (a copy before a
 pass, or a sampled copy) already has the signature or pure magenta, with their kind (their content came from outside the
 window: another frame, a blit, another process); textures that change between two traced passes (a blit, a compute pass,
 another command buffer); clears to a signature colour; and windows cut by the copies' cap.
@@ -164,7 +165,13 @@ def analyse(wid, window, min_texels):
             if delta >= min_texels and first is None:
                 inputs = [u for d in p['draws'] for u in d['sampled']]
                 dirty = sorted({u for u in inputs if ((known.get(u) or copy.get(('in', u)) or {}).get('sig') or 0)})
-                note = 'no draws' if not p['draws'] else 'inputs clean' if not dirty else 'input %s has it' % ','.join('t%d' % u for u in dirty)
+                # kebab hj-0027: an input the trace skipped (run 171's ASTC snapshots) was not measured, so is not known clean.
+                skipped = {s['texture']: s['why'] for s in p['skips'] if s['when'] == 'in'}
+                unmeasured = sorted({u for u in inputs if u in skipped and (known.get(u) or copy.get(('in', u))) is None})
+                note = ('no draws' if not p['draws'] else 'input %s has it' % ','.join('t%d' % u for u in dirty) if dirty else
+                        'measured inputs clean' if unmeasured else 'inputs clean')
+                if p['draws'] and unmeasured:
+                    note += '; not measured: %s' % ', '.join('t%d (%s)' % (u, skipped[u]) for u in unmeasured)
                 first = (index, t, whence, prior, after, delta, note)
             known[t] = after
         for c in p['copies']:

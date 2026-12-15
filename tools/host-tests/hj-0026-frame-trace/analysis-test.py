@@ -87,6 +87,15 @@ TRACE = '\n'.join([
     'T P 8.1 cb9 64x64 s1 c0=t6:l0:sl0:L1S1:0.000,0.000,0.000,0.000',
     'T C 8.1 before t6 f80 64x64 ' + st(4096, 0, mag=12),
     'T S 8.1 after t6 cap',
+    # window 9 (kebab hj-0027): the pass adding it samples an ASTC texture the trace skipped, as run 171's pass 3.1 did
+    'T W 9 t=170001 n=9',
+    'T K 9 t1 f80 1080x2400x1 l1 a1 s1 ty2 sm2 u5 fo0 k1',
+    'T K 9 t5 f204 846x1827x1 l1 a1 s1 ty2 sm0 u1 fo0 k6',
+    'T P 9.1 cb10 1080x2400 s1 c0=t1:l0:sl0:L1S1:0.000,0.000,0.000,0.000',
+    'T D 9.1.1 r1 pr3 v0+4 i1+0 ft=0:t5 vt= fs=0:s1 vp=0,0,1080,2400,0,1',
+    'T C 9.1 before t1 f80 1080x2400 ' + GREY,
+    'T S 9.1 in t5 format 204',
+    'T C 9.1 after t1 f80 1080x2400 ' + st(2592000, 9000),
 ]) + '\n'
 
 CHECKS = [
@@ -105,7 +114,8 @@ CHECKS = [
     ([], 'window 5 t=130001ms: 1 passes, 0 draws, 2 copies, 0 skipped, 2 errors; first pass adding the signature: 5.1 t1 +16 (from before; no draws)', None),
     ([], None, 'window 6 t=140001ms: 1 passes, 0 draws, 4 copies, 0 skipped, 0 errors; first'),
     ([], None, 'window 7 t=150001ms: 2 passes, 1 draws, 3 copies, 0 skipped, 0 errors; first'),
-    ([], '8 windows, 3 with a pass adding the signature; 3 lines not understood', None),
+    ([], '9 windows, 4 with a pass adding the signature; 3 lines not understood', None),
+    ([], 'first pass adding the signature: 9.1 t1 +9000 (from before; measured inputs clean; not measured: t5 (format 204))', None),
     ([], '\n     1 N4blur v=vb f=fb\n', None),
     ([], 'textures first seen with the signature or magenta, by kind: plain 3, IOSurface 1, view 1', None),
     ([], 'window 1 in full (the pass adding the signature: 1.2):', None),
@@ -131,6 +141,7 @@ MUTANTS = [
     ('an output taken as a first sight', "if c['when'] != 'after' and t not in seen", 'if t not in seen'),
     ('magenta not looked at', "((s['sig'] or 0) or (s['mag'] or 0))", "(s['sig'] or 0)"),
     ('inputs not looked at', "dirty = sorted({u for u in inputs if", 'dirty = sorted({u for u in [] if'),
+    ('skipped inputs called clean', "unmeasured = sorted({u for u in inputs if u in skipped", "unmeasured = sorted({u for u in [] if u in skipped"),
     ('the cap not noted', "if any(s['why'] == 'cap' for", "if any(s['why'] == 'caps' for"),
     ('errors not counted', "                at(f[2])['errors'].append(f[1] + ' ' + ' '.join(f[3:]))\n", '                pass\n'),
 ]
