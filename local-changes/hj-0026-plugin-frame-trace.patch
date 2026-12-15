@@ -1,0 +1,1609 @@
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeFrameTrace.rs b/graphics/metal/AdrenoMetal/bridge/NativeFrameTrace.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeFrameTrace.rs	1970-01-01 08:00:00.000000000 +0800
++++ b/graphics/metal/AdrenoMetal/bridge/NativeFrameTrace.rs	2026-12-15 13:03:05.446035938 +0800
+@@ -0,0 +1,990 @@
++// SPDX-License-Identifier: MIT
++//! kebab hj-0026: a trace of a few of the render server's frames, for the purple Quartz Core's real frames show and its
++//! pipelines alone do not (hj-0025). Every render pass of a window is recorded: its colour attachments, its draws (the
++//! pipeline, counts, viewport, scissor, blend colour, the textures and samplers bound) and the bytes each draw's vertex and
++//! fragment stages read. Its attachments are copied before the pass where it loads them and after it, and the textures it
++//! sampled after it, by blits in the render server's own command buffer; each copy is measured once that completes.
++//!
++//! Windows: the trace arms `Settings::start` after it starts, then every `Settings::interval`, `Settings::windows` times. The
++//! first render pass after arming opens a window, which takes every pass begun within `Settings::window` of it, at most
++//! `Settings::passes` passes and `Settings::bytes` bytes of copies. A still screen draws nothing, so a window waits for the
++//! next frame. The trace stops once it has written `Settings::journal` bytes.
++//!
++//! The lines, written through the sink (the plug-in's pipeline journal), one write a command buffer once it completes:
++//!   `T W WINDOW t=MS n=WINDOWS`                    a window opened, MS since the trace started
++//!   `T K W tID fFMT WxHxD lLEVELS aARRAY sSAMPLES tyTYPE smSTORAGE uUSAGE foFBONLY kKIND`   a texture's first sight in a window;
++//!                                                  KIND (hex, from the caller): 1 IOSurface, 2 over a buffer, 4 that buffer's
++//!                                                  pages the caller's (no copy), 8 from a heap, 16 a view, 32 made
++//!                                                  framebuffer-only, 64 a drawable
++//!   `T R ID LINE`                                  a pipeline's first use in the trace: its journal line
++//!   `T P W.P cbN WxH sSAMPLES cI=tID:lLEVEL:slSLICE:LLOADSSTORE:R,G,B,A ...`   a pass and its colour attachments (from the
++//!                                                  plug-in, c8 to c15 are c0 to c7's resolve textures)
++//!   `T D W.P.D rPIPELINE prPRIM (vSTART+COUNT | xTYPE:COUNT@OFFSET bvBASE) iINSTANCES+BASE ft=I:tID,.. vt=.. fs=I:sID,..
++//!        vp=X,Y,W,H,N,F sc=X,Y,W,H bc=R,G,B,A`     a draw
++//!   `T B W.P.D (v|f)INDEX CONTENT`                 a binding whose bytes changed since the pass's last draw: `bytes lLEN HEX`,
++//!                                                  `shared|managed bID oOFFSET lLEN HEX`, `private bID oOFFSET`, `none`
++//!   `T C W.P (before|after|in) tID fFMT WxH n=.. grey=.. sig=.. mag=.. box=X0,Y0,X1,Y1 a=MIN-MAX grid=CxR:RRGGBBAA.. `
++//!   `T S W.P (before|after|in) tID WHY`            a copy skipped
++//!   `T E W.P WHY`                                  a copy refused or a command buffer failed (the window stops)
++//!   `T X W.P WHY`                                  a pass not ended, or its command buffer not completed in time
++//! `sig`: red and blue within 2 of each other and green at least 8 below both (the purple's signature); `mag`: opaque
++//! magenta (red and blue 254 or more, green 1 or less, alpha 254 or more); both `-` for formats without the three colours.
++//! A copy is measured as 8-bit codes: 10-bit and half-float channels scaled to 255, an `A8Unorm` texel as (0, 0, 0, a).
++
++use metal2vulkan_runtime::{
++    BlitCommandEncoder, BlitOption, Buffer, CommandBuffer, CommandBufferStatus, Device, Origin, ResourceOptions, Size,
++    StorageMode, Texture,
++};
++use std::collections::{HashMap, HashSet};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{mpsc, Arc, Mutex, MutexGuard};
++use std::time::{Duration, Instant};
++
++#[derive(Clone, Copy, Debug)]
++pub struct Settings {
++    pub start: Duration,
++    pub interval: Duration,
++    pub windows: u32,
++    pub window: Duration,
++    pub passes: u32,
++    pub bytes: u64,
++    /// A command buffer not completed this long after its window opened is written without its copies.
++    pub abandon: Duration,
++    /// Bytes of lines written, after which no pass is traced.
++    pub journal: u64,
++}
++
++impl Settings {
++    pub const PHONE: Settings = Settings {
++        start: Duration::from_secs(90),
++        interval: Duration::from_secs(10),
++        windows: 60,
++        window: Duration::from_millis(40),
++        passes: 64,
++        bytes: 96 << 20,
++        abandon: Duration::from_secs(10),
++        journal: 48 << 20,
++    };
++}
++
++/// The trace's states, `progress()[0]` (0 where no trace was started).
++pub const WAITING: u64 = 1;
++pub const TRACING: u64 = 2;
++pub const DONE: u64 = 3;
++pub const STOPPED: u64 = 4;
++/// Refused copies or failed command buffers that stop the trace.
++const ERRORS_TO_STOP: u32 = 3;
++/// Bytes of a binding written a draw.
++const BINDING_BYTES: usize = 256;
++
++/// A colour attachment of a pass, as the caller describes it.
++pub struct Attachment<'a> {
++    pub texture: &'a Texture,
++    pub key: u64,
++    pub kind: u64,
++    pub level: u64,
++    pub slice: u64,
++    pub load: u64,
++    pub store: u64,
++    pub clear: [f64; 4],
++}
++
++// ---- measuring ----
++
++/// Bytes a texel of the formats measured (Metal's values), none for the others.
++pub fn texel_bytes(format: u32) -> Option<u64> {
++    match format {
++        1 | 10 => Some(1),
++        25 | 30 => Some(2),
++        65 | 70 | 71 | 80 | 81 | 90 | 94 => Some(4),
++        115 => Some(8),
++        _ => None,
++    }
++}
++
++fn has_colour(format: u32) -> bool {
++    matches!(format, 70 | 71 | 80 | 81 | 90 | 94 | 115)
++}
++
++fn ten(v: u32) -> u8 {
++    ((v * 255 + 511) / 1023) as u8
++}
++
++fn half(lo: u8, hi: u8) -> u8 {
++    let h = u16::from_le_bytes([lo, hi]);
++    let sign = h >> 15;
++    let exponent = (h >> 10) & 0x1f;
++    let mantissa = (h & 0x3ff) as f32;
++    let value = match exponent {
++        0 => mantissa / 1024.0 / 16384.0,
++        31 => return if mantissa == 0.0 && sign == 0 { 255 } else { 0 },
++        e => (1.0 + mantissa / 1024.0) * f32::powi(2.0, e as i32 - 15),
++    };
++    if sign == 1 || value <= 0.0 {
++        0
++    } else if value >= 1.0 {
++        255
++    } else {
++        (value * 255.0 + 0.5) as u8
++    }
++}
++
++/// A texel of `format` at `p` as 8-bit red, green, blue and alpha codes.
++pub fn texel(format: u32, p: &[u8]) -> [u8; 4] {
++    match format {
++        1 => [0, 0, 0, p[0]],
++        10 => [p[0], 0, 0, 255],
++        25 => [half(p[0], p[1]), 0, 0, 255],
++        30 => [p[0], p[1], 0, 255],
++        65 => [half(p[0], p[1]), half(p[2], p[3]), 0, 255],
++        70 | 71 => [p[0], p[1], p[2], p[3]],
++        80 | 81 => [p[2], p[1], p[0], p[3]],
++        90 | 94 => {
++            let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
++            let (x, y, z, a) = (ten(v & 1023), ten((v >> 10) & 1023), ten((v >> 20) & 1023), ((v >> 30) * 85) as u8);
++            if format == 90 { [x, y, z, a] } else { [z, y, x, a] }
++        }
++        115 => [half(p[0], p[1]), half(p[2], p[3]), half(p[4], p[5]), half(p[6], p[7])],
++        _ => [0, 0, 0, 0],
++    }
++}
++
++#[derive(Debug, Default, PartialEq)]
++pub struct Stats {
++    pub texels: u64,
++    pub grey: u64,
++    /// None for a format without red, green and blue.
++    pub signature: Option<u64>,
++    pub magenta: Option<u64>,
++    pub signature_box: Option<[u64; 4]>,
++    pub alpha: [u8; 2],
++    pub columns: u64,
++    pub rows: u64,
++    pub grid: Vec<[u8; 4]>,
++}
++
++pub fn is_signature(c: [u8; 4]) -> bool {
++    c[0].abs_diff(c[2]) <= 2 && u16::from(c[1]) + 8 <= u16::from(c[0].min(c[2]))
++}
++
++pub fn is_magenta(c: [u8; 4]) -> bool {
++    c[0] >= 254 && c[1] <= 1 && c[2] >= 254 && c[3] >= 254
++}
++
++/// Measures `width` × `height` texels of `format`, rows `row` bytes apart.
++pub fn measure(format: u32, bytes: &[u8], width: u64, height: u64, row: u64) -> Option<Stats> {
++    let size = texel_bytes(format)?;
++    if width == 0 || height == 0 || row < width * size || (bytes.len() as u64) < row * (height - 1) + width * size {
++        return None;
++    }
++    let colour = has_colour(format);
++    let (columns, rows) = (width.min(8), height.min(8));
++    let mut sums = vec![[0u64; 5]; (columns * rows) as usize];
++    let mut s = Stats { alpha: [255, 0], columns, rows, ..Stats::default() };
++    let (mut signature, mut magenta, mut boxed) = (0u64, 0u64, None::<[u64; 4]>);
++    for y in 0..height {
++        let line = &bytes[(y * row) as usize..];
++        let cell_row = y * rows / height * columns;
++        for x in 0..width {
++            let c = texel(format, &line[(x * size) as usize..]);
++            let cell = &mut sums[(cell_row + x * columns / width) as usize];
++            for k in 0..4 {
++                cell[k] += u64::from(c[k]);
++            }
++            cell[4] += 1;
++            if c[0] == c[1] && c[1] == c[2] {
++                s.grey += 1;
++            }
++            s.alpha = [s.alpha[0].min(c[3]), s.alpha[1].max(c[3])];
++            if colour {
++                if is_signature(c) {
++                    signature += 1;
++                    boxed = Some(match boxed {
++                        None => [x, y, x, y],
++                        Some(b) => [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)],
++                    });
++                }
++                if is_magenta(c) {
++                    magenta += 1;
++                }
++            }
++        }
++    }
++    s.texels = width * height;
++    if colour {
++        s.signature = Some(signature);
++        s.magenta = Some(magenta);
++        s.signature_box = boxed;
++    }
++    s.grid = sums.iter().map(|c| {
++        let n = c[4].max(1);
++        [0, 1, 2, 3].map(|k| ((c[k] + n / 2) / n) as u8)
++    }).collect();
++    Some(s)
++}
++
++pub fn stats_text(s: &Stats) -> String {
++    let opt = |v: Option<u64>| v.map_or("-".to_string(), |v| v.to_string());
++    let boxed = s.signature_box.map_or("-".to_string(), |b| format!("{},{},{},{}", b[0], b[1], b[2], b[3]));
++    let grid: Vec<String> = s.grid.iter().map(|c| format!("{:02x}{:02x}{:02x}{:02x}", c[0], c[1], c[2], c[3])).collect();
++    format!("n={} grey={} sig={} mag={} box={} a={}-{} grid={}x{}:{}", s.texels, s.grey, opt(s.signature), opt(s.magenta),
++            boxed, s.alpha[0], s.alpha[1], s.columns, s.rows, grid.join("."))
++}
++
++fn hex(bytes: &[u8]) -> String {
++    bytes.iter().map(|b| format!("{b:02x}")).collect()
++}
++
++fn fnv(bytes: &[u8]) -> u64 {
++    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3))
++}
++
++fn storage(mode: StorageMode) -> u64 {
++    match mode {
++        StorageMode::Shared => 0,
++        StorageMode::Managed => 1,
++        StorageMode::Private => 2,
++        StorageMode::Memoryless => 3,
++        _ => 9,
++    }
++}
++
++// ---- state ----
++
++#[derive(Clone)]
++enum Bound {
++    Bytes(Vec<u8>, usize),
++    Buffer(Buffer, u64, u64),
++}
++
++struct Copy {
++    when: &'static str,
++    texture: u64,
++    format: u32,
++    width: u64,
++    height: u64,
++    row: u64,
++    buffer: Buffer,
++}
++
++struct Target {
++    texture: Texture,
++    key: u64,
++    id: u64,
++    level: u64,
++    slice: u64,
++    load: u64,
++}
++
++struct Pass {
++    cb: u64,
++    window: u32,
++    index: u32,
++    lines: Vec<String>,
++    targets: Vec<Target>,
++    sampled: Vec<(u64, u64, Texture)>,
++    textures: [HashMap<u32, u64>; 2],
++    samplers: [HashMap<u32, u64>; 2],
++    bound: [HashMap<u32, Bound>; 2],
++    written: [HashMap<u32, String>; 2],
++    pipeline: u64,
++    viewport: Option<[f64; 6]>,
++    scissor: Option<[f64; 4]>,
++    blend: Option<[f64; 4]>,
++    draws: u32,
++    copies: Vec<Copy>,
++    ended: bool,
++}
++
++struct Batch {
++    number: u64,
++    opened: Instant,
++    passes: Vec<u64>,
++    captured: HashSet<u64>,
++}
++
++struct Window {
++    id: u32,
++    opened: Instant,
++    passes: u32,
++    bytes: u64,
++    closed: bool,
++    textures: HashMap<u64, u64>,
++    buffers: HashMap<u64, u64>,
++    samplers: HashMap<u64, u64>,
++}
++
++#[derive(Default)]
++struct Counts {
++    passes: u64,
++    draws: u64,
++    copies: u64,
++    bytes: u64,
++    skipped: u64,
++}
++
++struct State {
++    window: Option<Window>,
++    windows: u32,
++    next_arm: Instant,
++    passes: HashMap<u64, Pass>,
++    batches: HashMap<u64, Batch>,
++    batch_numbers: u64,
++    pipelines: HashMap<(u64, u64), u64>,
++    errors: u32,
++    stopped: bool,
++    why: String,
++    counts: Counts,
++    next_pass: u64,
++    /// Command buffers taken from `batches` whose lines are being written.
++    writing: u32,
++}
++
++enum Message {
++    Done(u64, Option<String>),
++}
++
++pub struct FrameTrace {
++    device: Device,
++    settings: Settings,
++    began: Instant,
++    /// Nanoseconds since `began` before which no pass can open a window (0 while one is open, `u64::MAX` once the trace is done).
++    gate: AtomicU64,
++    /// Bytes written through the sink.
++    written: AtomicU64,
++    state: Mutex<State>,
++    sender: mpsc::Sender<Message>,
++}
++
++fn since(began: Instant, at: Instant) -> u64 {
++    at.saturating_duration_since(began).as_nanos() as u64
++}
++
++impl Window {
++    /// The window's id of a texture, and its `K` line at the first sight.
++    fn texture(&mut self, key: u64, texture: &Texture, kind: u64, lines: &mut Vec<String>) -> u64 {
++        if let Some(id) = self.textures.get(&key) {
++            return *id;
++        }
++        let id = self.textures.len() as u64 + 1;
++        self.textures.insert(key, id);
++        lines.push(format!(
++            "T K {} t{} f{} {}x{}x{} l{} a{} s{} ty{} sm{} u{} fo{} k{:x}",
++            self.id, id, texture.pixel_format().as_raw(), texture.width(), texture.height(), texture.depth(),
++            texture.mipmap_level_count(), texture.array_length(), texture.sample_count(), texture.texture_type().as_raw(),
++            storage(texture.storage_mode()), texture.usage().as_raw(), u8::from(texture.framebuffer_only()), kind
++        ));
++        id
++    }
++
++    fn numbered(map: &mut HashMap<u64, u64>, key: u64) -> u64 {
++        let next = map.len() as u64 + 1;
++        *map.entry(key).or_insert(next)
++    }
++}
++
++impl FrameTrace {
++    /// Starts the trace and its thread, which measures the copies and writes the lines through `sink`.
++    pub fn start(device: Device, settings: Settings, sink: Box<dyn Fn(&str) + Send>) -> Arc<FrameTrace> {
++        let (sender, receiver) = mpsc::channel();
++        let began = Instant::now();
++        let trace = Arc::new(FrameTrace {
++            device,
++            settings,
++            began,
++            gate: AtomicU64::new(settings.start.as_nanos() as u64),
++            written: AtomicU64::new(0),
++            state: Mutex::new(State {
++                window: None,
++                windows: 0,
++                next_arm: began + settings.start,
++                passes: HashMap::new(),
++                batches: HashMap::new(),
++                batch_numbers: 0,
++                pipelines: HashMap::new(),
++                errors: 0,
++                stopped: false,
++                why: String::new(),
++                counts: Counts::default(),
++                next_pass: 1,
++                writing: 0,
++            }),
++            sender,
++        });
++        let worker = Arc::clone(&trace);
++        let spawned = std::thread::Builder::new().name("m2v-frame-trace".into()).spawn(move || loop {
++            match receiver.recv_timeout(Duration::from_secs(1)) {
++                Ok(Message::Done(batch, failed)) => worker.finish(batch, failed, &*sink),
++                Err(mpsc::RecvTimeoutError::Timeout) => worker.sweep(&*sink),
++                Err(mpsc::RecvTimeoutError::Disconnected) => break,
++            }
++        });
++        if spawned.is_err() {
++            let mut s = trace.lock();
++            s.stopped = true;
++            s.why = "no thread".into();
++            trace.gate.store(u64::MAX, Ordering::Relaxed);
++        }
++        trace
++    }
++
++    fn lock(&self) -> MutexGuard<'_, State> {
++        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
++    }
++
++    /// Whether a pass begun now may be traced (cheap; `pass` decides).
++    pub fn due(&self) -> bool {
++        since(self.began, Instant::now()) >= self.gate.load(Ordering::Relaxed)
++    }
++
++    fn regate(&self, s: &State) {
++        let gate = if s.stopped || (s.windows >= self.settings.windows && s.window.as_ref().is_none_or(|w| w.closed)) {
++            u64::MAX
++        } else if s.window.as_ref().is_some_and(|w| !w.closed) {
++            0
++        } else {
++            since(self.began, s.next_arm)
++        };
++        self.gate.store(gate, Ordering::Relaxed);
++    }
++
++    fn stop(&self, s: &mut State, why: String) {
++        s.errors += 1;
++        s.why = why;
++        if let Some(w) = s.window.as_mut() {
++            w.closed = true;
++        }
++        if s.errors >= ERRORS_TO_STOP {
++            s.stopped = true;
++        }
++        self.regate(s);
++    }
++
++    /// A render pass begun in `cb`: its id, or 0 when it is not traced. `batch` is the command buffer's key, one no other
++    /// command buffer has in the trace's life (the frontend's serial number; an address could be reused by a command buffer
++    /// made before the trace's thread has written the last one there).
++    pub fn pass(&self, cb: &CommandBuffer, batch: u64, size: [u64; 3], colors: &[Option<Attachment<'_>>]) -> u64 {
++        if !self.due() {
++            return 0;
++        }
++        let now = Instant::now();
++        let mut guard = self.lock();
++        let s = &mut *guard;
++        if s.stopped {
++            return 0;
++        }
++        if self.written.load(Ordering::Relaxed) >= self.settings.journal {
++            s.stopped = true;
++            s.why = "journal cap".into();
++            if let Some(w) = s.window.as_mut() {
++                w.closed = true;
++            }
++            self.regate(s);
++            return 0;
++        }
++        if let Some(w) = s.window.as_mut() {
++            if !w.closed && (now.saturating_duration_since(w.opened) > self.settings.window || w.passes >= self.settings.passes
++                || w.bytes >= self.settings.bytes)
++            {
++                w.closed = true;
++            }
++        }
++        let mut lines = Vec::new();
++        if s.window.as_ref().is_none_or(|w| w.closed) {
++            if s.windows >= self.settings.windows || now < s.next_arm {
++                self.regate(s);
++                return 0;
++            }
++            s.windows += 1;
++            s.window = Some(Window {
++                id: s.windows,
++                opened: now,
++                passes: 0,
++                bytes: 0,
++                closed: false,
++                textures: HashMap::new(),
++                buffers: HashMap::new(),
++                samplers: HashMap::new(),
++            });
++            s.next_arm = now + self.settings.interval;
++            lines.push(format!("T W {} t={} n={}", s.windows, since(self.began, now) / 1_000_000, s.windows));
++            self.regate(s);
++        }
++        let w = s.window.as_mut().expect("an open window");
++        w.passes += 1;
++        let (window, index) = (w.id, w.passes);
++        if !s.batches.contains_key(&batch) {
++            s.batch_numbers += 1;
++            let sender = self.sender.clone();
++            if let Err(why) = cb.add_completed_handler(Box::new(move |cb: &CommandBuffer| {
++                let failed = match cb.status() {
++                    CommandBufferStatus::Error => Some(cb.error().map_or("an error".to_string(), |e| format!("{e:?}"))),
++                    _ => None,
++                };
++                let _ = sender.send(Message::Done(batch, failed));
++            })) {
++                w.passes -= 1;
++                let why = format!("completion handler: {why}");
++                self.stop(s, why);
++                return 0;
++            }
++            s.batches.insert(batch, Batch {
++                number: s.batch_numbers,
++                opened: now,
++                passes: Vec::new(),
++                captured: HashSet::new(),
++            });
++        }
++        let number = s.batches[&batch].number;
++        let mut fields = format!("T P {window}.{index} cb{number} {}x{} s{}", size[0], size[1], size[2]);
++        let mut targets = Vec::new();
++        for (i, a) in colors.iter().enumerate() {
++            let Some(a) = a else { continue };
++            let id = w.texture(a.key, a.texture, a.kind, &mut lines);
++            fields += &format!(" c{i}=t{id}:l{}:sl{}:L{}S{}:{:.3},{:.3},{:.3},{:.3}", a.level, a.slice, a.load, a.store, a.clear[0],
++                               a.clear[1], a.clear[2], a.clear[3]);
++            targets.push(Target { texture: a.texture.clone(), key: a.key, id, level: a.level, slice: a.slice, load: a.load });
++        }
++        lines.push(fields);
++        let id = s.next_pass;
++        s.next_pass += 1;
++        s.counts.passes += 1;
++        s.batches.get_mut(&batch).expect("the batch").passes.push(id);
++        s.passes.insert(id, Pass {
++            cb: batch,
++            window,
++            index,
++            lines,
++            targets,
++            sampled: Vec::new(),
++            textures: [HashMap::new(), HashMap::new()],
++            samplers: [HashMap::new(), HashMap::new()],
++            bound: [HashMap::new(), HashMap::new()],
++            written: [HashMap::new(), HashMap::new()],
++            pipeline: 0,
++            viewport: None,
++            scissor: None,
++            blend: None,
++            draws: 0,
++            copies: Vec::new(),
++            ended: false,
++        });
++        id
++    }
++
++    /// Another encoder (blit or compute) of command buffer `batch`: copies taken in it so far may be stale.
++    pub fn other_encoder(&self, batch: u64) {
++        if let Some(b) = self.lock().batches.get_mut(&batch) {
++            b.captured.clear();
++        }
++    }
++
++    fn with_pass(&self, pass: u64, f: impl FnOnce(&mut Pass, &mut Window)) {
++        if pass == 0 {
++            return;
++        }
++        let mut guard = self.lock();
++        let s = &mut *guard;
++        let (Some(p), Some(w)) = (s.passes.get_mut(&pass), s.window.as_mut()) else { return };
++        if p.window == w.id && !p.ended {
++            f(p, w);
++        }
++    }
++
++    fn stage(stage: u32) -> Option<usize> {
++        match stage {
++            1 => Some(0),
++            2 => Some(1),
++            _ => None,
++        }
++    }
++
++    pub fn pipeline(&self, pass: u64, key: u64, line: &str) {
++        if pass == 0 {
++            return;
++        }
++        let mut guard = self.lock();
++        let s = &mut *guard;
++        let next = s.pipelines.len() as u64 + 1;
++        let Some(p) = s.passes.get_mut(&pass) else { return };
++        let id = *s.pipelines.entry((key, fnv(line.as_bytes()))).or_insert_with(|| {
++            p.lines.push(format!("T R {next} {line}"));
++            next
++        });
++        p.pipeline = id;
++    }
++
++    pub fn texture(&self, pass: u64, stage: u32, index: u32, texture: Option<(&Texture, u64, u64)>) {
++        let Some(k) = Self::stage(stage) else { return };
++        self.with_pass(pass, |p, w| match texture {
++            None => {
++                p.textures[k].remove(&index);
++            }
++            Some((t, key, kind)) => {
++                let id = w.texture(key, t, kind, &mut p.lines);
++                p.textures[k].insert(index, id);
++                if !p.sampled.iter().any(|(k, _, _)| *k == key) {
++                    p.sampled.push((key, id, t.clone()));
++                }
++            }
++        });
++    }
++
++    pub fn sampler(&self, pass: u64, stage: u32, index: u32, key: u64) {
++        let Some(k) = Self::stage(stage) else { return };
++        self.with_pass(pass, |p, w| {
++            if key == 0 {
++                p.samplers[k].remove(&index);
++            } else {
++                let id = Window::numbered(&mut w.samplers, key);
++                p.samplers[k].insert(index, id);
++            }
++        });
++    }
++
++    pub fn buffer(&self, pass: u64, stage: u32, index: u32, buffer: Option<(&Buffer, u64)>, offset: u64) {
++        let Some(k) = Self::stage(stage) else { return };
++        self.with_pass(pass, |p, _| match buffer {
++            None => {
++                p.bound[k].remove(&index);
++            }
++            Some((b, key)) => {
++                p.bound[k].insert(index, Bound::Buffer(b.clone(), key, offset));
++            }
++        });
++    }
++
++    pub fn offset(&self, pass: u64, stage: u32, index: u32, offset: u64) {
++        let Some(k) = Self::stage(stage) else { return };
++        self.with_pass(pass, |p, _| {
++            if let Some(Bound::Buffer(_, _, o)) = p.bound[k].get_mut(&index) {
++                *o = offset;
++            }
++        });
++    }
++
++    pub fn bytes(&self, pass: u64, stage: u32, index: u32, bytes: &[u8]) {
++        let Some(k) = Self::stage(stage) else { return };
++        self.with_pass(pass, |p, _| {
++            p.bound[k].insert(index, Bound::Bytes(bytes[..bytes.len().min(BINDING_BYTES)].to_vec(), bytes.len()));
++        });
++    }
++
++    /// `what`: 0 the viewport (x, y, width, height, near, far), 1 the scissor (x, y, width, height), 2 the blend colour.
++    pub fn state(&self, pass: u64, what: u32, v: [f64; 6]) {
++        self.with_pass(pass, |p, _| match what {
++            0 => p.viewport = Some(v),
++            1 => p.scissor = Some([v[0], v[1], v[2], v[3]]),
++            2 => p.blend = Some([v[0], v[1], v[2], v[3]]),
++            _ => {}
++        });
++    }
++
++    /// A draw: `v` the primitive, the first vertex (or the index count), the vertex count, instances, the first instance,
++    /// 0 or 1 + the index type, the index buffer's offset, and the base vertex (an i64's bits).
++    pub fn draw(&self, pass: u64, v: [u64; 8]) {
++        let mut drawn = false;
++        self.with_pass(pass, |p, w| {
++            p.draws += 1;
++            drawn = true;
++            let list = |m: &HashMap<u32, u64>, prefix: &str| {
++                let mut e: Vec<_> = m.iter().collect();
++                e.sort();
++                e.iter().map(|(i, id)| format!("{i}:{prefix}{id}")).collect::<Vec<_>>().join(",")
++            };
++            let counts = if v[5] == 0 {
++                format!("v{}+{}", v[1], v[2])
++            } else {
++                format!("x{}:{}@{} bv{}", v[5] - 1, v[1], v[6], v[7] as i64)
++            };
++            let numbers = |x: &[f64]| x.iter().map(|f| format!("{f}")).collect::<Vec<_>>().join(",");
++            let mut line = format!(
++                "T D {}.{}.{} r{} pr{} {} i{}+{} ft={} vt={} fs={}", p.window, p.index, p.draws, p.pipeline, v[0], counts, v[3], v[4],
++                list(&p.textures[1], "t"), list(&p.textures[0], "t"), list(&p.samplers[1], "s")
++            );
++            if let Some(x) = p.viewport {
++                line += &format!(" vp={}", numbers(&x));
++            }
++            if let Some(x) = p.scissor {
++                line += &format!(" sc={}", numbers(&x));
++            }
++            if let Some(x) = p.blend {
++                line += &format!(" bc={}", numbers(&x));
++            }
++            p.lines.push(line);
++            for (k, letter) in [(0usize, 'v'), (1, 'f')] {
++                let mut indices: Vec<u32> = p.bound[k].keys().chain(p.written[k].keys()).copied().collect();
++                indices.sort();
++                indices.dedup();
++                for i in indices {
++                    let content = match p.bound[k].get(&i) {
++                        None => "none".to_string(),
++                        Some(Bound::Bytes(b, n)) => format!("bytes l{n} {}", hex(b)),
++                        Some(Bound::Buffer(b, key, offset)) => {
++                            let id = Window::numbered(&mut w.buffers, *key);
++                            match b.contents() {
++                                Some(base) if *offset < b.length() => {
++                                    let n = (b.length() - offset).min(BINDING_BYTES as u64) as usize;
++                                    // SAFETY: the buffer's CPU mapping holds `length` bytes; `offset + n` is within it.
++                                    let bytes = unsafe { std::slice::from_raw_parts(base.as_ptr().add(*offset as usize), n) };
++                                    let kind = if b.storage_mode() == StorageMode::Managed { "managed" } else { "shared" };
++                                    format!("{kind} b{id} o{offset} l{n} {}", hex(bytes))
++                                }
++                                Some(_) => format!("shared b{id} o{offset} past-end"),
++                                None => format!("private b{id} o{offset}"),
++                            }
++                        }
++                    };
++                    if p.written[k].get(&i) != Some(&content) {
++                        p.lines.push(format!("T B {}.{}.{} {letter}{i} {content}", p.window, p.index, p.draws));
++                        p.written[k].insert(i, content);
++                    }
++                }
++            }
++        });
++        if drawn {
++            self.lock().counts.draws += 1;
++        }
++    }
++
++    /// Why a texture is not copied, if it is not.
++    fn refuse(t: &Texture, level: u64, slice: u64) -> Option<String> {
++        let format = t.pixel_format().as_raw();
++        if t.storage_mode() == StorageMode::Memoryless {
++            return Some("memoryless".into());
++        }
++        if t.framebuffer_only() {
++            return Some("framebuffer-only".into());
++        }
++        if t.sample_count() > 1 {
++            return Some("multisampled".into());
++        }
++        let ty = t.texture_type().as_raw();
++        let layers = match ty {
++            2 => 1,
++            3 => t.array_length(),
++            5 => 6,
++            6 => 6 * t.array_length(),
++            _ => return Some(format!("type {ty}")),
++        };
++        if texel_bytes(format).is_none() {
++            return Some(format!("format {format}"));
++        }
++        if level >= t.mipmap_level_count() || slice >= layers {
++            return Some(format!("level {level} slice {slice}"));
++        }
++        if (t.width() >> level) == 0 || (t.height() >> level) == 0 {
++            return Some("empty".into());
++        }
++        None
++    }
++
++    /// Encodes the pass's copies into `cb`: before it (`after` false), the attachments it loads; after it, its attachments
++    /// and the textures it sampled. Copies the command buffer already took since their last write are not taken again.
++    pub fn copies(&self, cb: &CommandBuffer, pass: u64, after: bool) {
++        if pass == 0 {
++            return;
++        }
++        let mut guard = self.lock();
++        let s = &mut *guard;
++        let Some(mut p) = s.passes.remove(&pass) else { return };
++        if p.ended {
++            s.passes.insert(pass, p);
++            return;
++        }
++        let mut wanted: Vec<(&'static str, Texture, u64, u64, u64, u64)> = Vec::new();
++        for t in &p.targets {
++            if after || t.load == 1 {
++                wanted.push((if after { "after" } else { "before" }, t.texture.clone(), t.key, t.id, t.level, t.slice));
++            }
++        }
++        if after {
++            for (key, id, t) in &p.sampled {
++                if !p.targets.iter().any(|a| a.key == *key) {
++                    wanted.push(("in", t.clone(), *key, *id, 0, 0));
++                }
++            }
++        }
++        let mut blit: Option<BlitCommandEncoder> = None;
++        let mut failed = None;
++        for (when, texture, key, id, level, slice) in wanted {
++            let captured = s.batches.get(&p.cb).is_some_and(|b| b.captured.contains(&key));
++            // After a pass its own attachments are new; a texture it only sampled, or one loaded before it, is as the
++            // command buffer last copied it.
++            if captured && when != "after" {
++                continue;
++            }
++            if let Some(why) = Self::refuse(&texture, level, slice) {
++                p.lines.push(format!("T S {}.{} {when} t{id} {why}", p.window, p.index));
++                s.counts.skipped += 1;
++                continue;
++            }
++            let format = texture.pixel_format().as_raw();
++            let (width, height) = (texture.width() >> level, texture.height() >> level);
++            let row = width * texel_bytes(format).expect("a measured format");
++            let length = row * height;
++            let over = s.window.as_ref().is_some_and(|w| w.id == p.window && w.bytes + length > self.settings.bytes);
++            if over {
++                p.lines.push(format!("T S {}.{} {when} t{id} cap", p.window, p.index));
++                s.counts.skipped += 1;
++                continue;
++            }
++            let buffer = match self.device.new_buffer(length, ResourceOptions::shared()) {
++                Ok(b) => b,
++                Err(why) => {
++                    failed = Some(format!("{when} t{id}: buffer of {length}: {why}"));
++                    break;
++                }
++            };
++            if blit.is_none() {
++                match cb.blit_command_encoder() {
++                    Ok(b) => blit = Some(b),
++                    Err(why) => {
++                        failed = Some(format!("blit encoder: {why}"));
++                        break;
++                    }
++                }
++            }
++            let encoder = blit.as_mut().expect("a blit encoder");
++            if let Err(why) = encoder.copy_from_texture_to_buffer(&texture, slice, level, Origin::new(0, 0, 0),
++                                                                  Size::new(width, height, 1), &buffer, 0, row, length,
++                                                                  BlitOption::None) {
++                failed = Some(format!("{when} t{id}: {why}"));
++                break;
++            }
++            if let Some(w) = s.window.as_mut().filter(|w| w.id == p.window) {
++                w.bytes += length;
++            }
++            s.counts.copies += 1;
++            s.counts.bytes += length;
++            if let Some(b) = s.batches.get_mut(&p.cb) {
++                b.captured.insert(key);
++            }
++            p.copies.push(Copy { when, texture: id, format, width, height, row, buffer });
++        }
++        if let Some(b) = blit {
++            if let Err(why) = b.end_encoding() {
++                failed.get_or_insert(format!("blit end: {why}"));
++            }
++        }
++        if after {
++            p.ended = true;
++        }
++        if let Some(why) = failed {
++            p.lines.push(format!("T E {}.{} {why}", p.window, p.index));
++            self.stop(s, why);
++        }
++        s.passes.insert(pass, p);
++    }
++
++    fn write(&self, passes: Vec<Pass>, failed: Option<String>, abandoned: bool, sink: &dyn Fn(&str)) {
++        let mut out: Vec<String> = Vec::new();
++        for p in passes {
++            out.extend(p.lines);
++            if let Some(why) = &failed {
++                out.push(format!("T E {}.{} command buffer failed: {why}", p.window, p.index));
++            } else if abandoned {
++                out.push(format!("T X {}.{} command buffer not completed", p.window, p.index));
++            } else {
++                if !p.ended {
++                    out.push(format!("T X {}.{} not ended", p.window, p.index));
++                }
++                for c in &p.copies {
++                    let text = match c.buffer.contents() {
++                        Some(base) => {
++                            // SAFETY: the copy's buffer holds `row * height` bytes, written by its completed command buffer.
++                            let bytes = unsafe { std::slice::from_raw_parts(base.as_ptr(), (c.row * c.height) as usize) }.to_vec();
++                            measure(c.format, &bytes, c.width, c.height, c.row).map_or("unmeasured".to_string(), |s| stats_text(&s))
++                        }
++                        None => "no contents".to_string(),
++                    };
++                    out.push(format!("T C {}.{} {} t{} f{} {}x{} {text}", p.window, p.index, c.when, c.texture, c.format, c.width,
++                                     c.height));
++                }
++            }
++        }
++        if !out.is_empty() {
++            let text = out.join("\n");
++            sink(&text);
++            self.written.fetch_add(text.len() as u64 + 1, Ordering::Relaxed);
++        }
++    }
++
++    /// Takes a command buffer's passes to be written; `written` ends each.
++    fn take(s: &mut State, batch: u64) -> Option<Vec<Pass>> {
++        let b = s.batches.remove(&batch)?;
++        let mut passes: Vec<Pass> = b.passes.iter().filter_map(|id| s.passes.remove(id)).collect();
++        passes.sort_by_key(|p| (p.window, p.index));
++        s.writing += 1;
++        Some(passes)
++    }
++
++    fn written(&self) {
++        let mut s = self.lock();
++        s.writing = s.writing.saturating_sub(1);
++    }
++
++    fn finish(&self, batch: u64, failed: Option<String>, sink: &dyn Fn(&str)) {
++        let passes = {
++            let mut guard = self.lock();
++            let s = &mut *guard;
++            let Some(passes) = Self::take(s, batch) else { return };
++            if let Some(why) = &failed {
++                self.stop(s, format!("command buffer failed: {why}"));
++            }
++            passes
++        };
++        self.write(passes, failed, false, sink);
++        self.written();
++        self.sweep(sink);
++    }
++
++    /// Writes command buffers not completed `Settings::abandon` after their window opened, and closes a window past its time.
++    fn sweep(&self, sink: &dyn Fn(&str)) {
++        let now = Instant::now();
++        let gone: Vec<Vec<Pass>> = {
++            let mut guard = self.lock();
++            let s = &mut *guard;
++            if let Some(w) = s.window.as_mut() {
++                if !w.closed && now.saturating_duration_since(w.opened) > self.settings.window {
++                    w.closed = true;
++                }
++            }
++            let old: Vec<u64> = s.batches.iter()
++                .filter(|(_, b)| now.saturating_duration_since(b.opened) > self.settings.abandon)
++                .map(|(k, _)| *k)
++                .collect();
++            let gone = old.into_iter().filter_map(|k| Self::take(s, k)).collect();
++            self.regate(s);
++            gone
++        };
++        for passes in gone {
++            self.write(passes, None, true, sink);
++            self.written();
++        }
++    }
++
++    /// Nothing waits to be written, and nothing is being written (for the host test).
++    #[allow(dead_code)]
++    pub fn idle(&self) -> bool {
++        let s = self.lock();
++        s.batches.is_empty() && s.passes.is_empty() && s.writing == 0
++    }
++
++    /// The state (`WAITING`..`STOPPED`), windows opened, passes, draws, copies, bytes copied, copies skipped; and the last error.
++    pub fn progress(&self) -> ([u64; 7], String) {
++        let s = self.lock();
++        let open = s.window.as_ref().is_some_and(|w| !w.closed);
++        let state = if s.stopped {
++            STOPPED
++        } else if s.windows >= self.settings.windows && !open && s.batches.is_empty() && s.writing == 0 {
++            DONE
++        } else if s.windows == 0 && !open {
++            WAITING
++        } else {
++            TRACING
++        };
++        let c = &s.counts;
++        ([state, u64::from(s.windows), c.passes, c.draws, c.copies, c.bytes, c.skipped], s.why.clone())
++    }
++}
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-15 11:33:15.488636134 +0800
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-15 12:58:26.184957970 +0800
+@@ -378,6 +378,30 @@
+                                 const uint64_t size[3], NmbBuffer *destination, uint64_t offset, uint64_t bytes_per_row,
+                                 uint64_t bytes_per_image);
+ bool nmb_blit_generate_mipmaps(NmbEncoder *, NmbTexture *);
++/* kebab hj-0026: the frame trace, in a build with --gpu-frame-trace: started once a process; from 90 s on, every 10 s, a
++   window of the render passes begun in 40 ms (at most 64 passes and 96 MB of copies), 60 windows, written through `write`
++   into the pipeline journal (NativeFrameTrace.rs states the lines). `serial` and `keys` are the frontend's numbers for a
++   command buffer and textures, never reused; a pass's keys and kinds are its colour attachments', then their resolve
++   textures'; stage 1 vertex, 2 fragment. */
++bool nmb_frame_trace_start(const NmbDevice *, void (*write)(const char *, size_t));
++bool nmb_frame_trace_due(void);
++uint64_t nmb_frame_trace_pass(const NmbCommandBuffer *, uint64_t serial, const struct NmbRenderPassDescriptor *,
++                              const uint64_t keys[16], const uint64_t kinds[16]);
++void nmb_frame_trace_copies(const NmbCommandBuffer *, uint64_t pass, bool after);
++void nmb_frame_trace_other_encoder(uint64_t serial);
++void nmb_frame_trace_pipeline(uint64_t pass, uint64_t key, const char *line);
++void nmb_frame_trace_texture(uint64_t pass, uint32_t stage, uint32_t index, const NmbTexture *, uint64_t key, uint64_t kind);
++void nmb_frame_trace_sampler(uint64_t pass, uint32_t stage, uint32_t index, uint64_t key);
++void nmb_frame_trace_buffer(uint64_t pass, uint32_t stage, uint32_t index, const NmbBuffer *, uint64_t offset);
++void nmb_frame_trace_offset(uint64_t pass, uint32_t stage, uint32_t index, uint64_t offset);
++void nmb_frame_trace_bytes(uint64_t pass, uint32_t stage, uint32_t index, const void *bytes, size_t length);
++/* what: 0 viewport (x, y, width, height, near, far), 1 scissor (x, y, width, height), 2 blend colour; 6 doubles */
++void nmb_frame_trace_state(uint64_t pass, uint32_t what, const double values[6]);
++/* primitive, first vertex or index count, vertex count, instances, first instance, 0 or 1 + index type, index buffer
++   offset, base vertex */
++void nmb_frame_trace_draw(uint64_t pass, const uint64_t values[8]);
++/* state (0 off, 1 waiting, 2 tracing, 3 done, 4 stopped), windows, passes, draws, copies, bytes copied, copies skipped */
++bool nmb_frame_trace_progress(uint64_t out[7], char *why, size_t size);
+ #ifdef __cplusplus
+ }
+ #endif
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-15 11:33:15.488396375 +0800
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-15 12:58:26.184608240 +0800
+@@ -42,6 +42,9 @@
+ // kebab hj-0025: the self-test, Quartz Core's pipelines drawn once and written for the host to compare.
+ #[path = "NativeSelfTest.rs"]
+ mod self_test;
++// kebab hj-0026: a trace of a few of the render server's frames, written into the pipeline journal.
++#[path = "NativeFrameTrace.rs"]
++mod frame_trace;
+ 
+ thread_local! {
+     static LAST: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+@@ -206,6 +209,250 @@
+         Ok(true)
+     })
+ }
++
++// ---- kebab hj-0026: the frame trace ----
++
++static FRAME_TRACE: std::sync::OnceLock<std::sync::Arc<frame_trace::FrameTrace>> = std::sync::OnceLock::new();
++
++/// kebab hj-0026: starts the frame trace once in this process (`frame_trace::Settings::PHONE`), its lines written through
++/// `write` (the bytes and their length, no NUL, one call a command buffer). False if it was started before or `write` is null.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_frame_trace_start(device: *const NmbDevice, write: Option<extern "C" fn(*const c_char, usize)>) -> bool {
++    guard(false, || {
++        let write = write.ok_or("null frame-trace writer")?;
++        let device = get(device)?.0.clone();
++        let mut started = false;
++        FRAME_TRACE.get_or_init(|| {
++            started = true;
++            frame_trace::FrameTrace::start(device, frame_trace::Settings::PHONE, Box::new(move |text: &str| {
++                write(text.as_ptr() as *const c_char, text.len())
++            }))
++        });
++        Ok(started)
++    })
++}
++
++/// kebab hj-0026: whether a render pass begun now may be traced (a load and a compare).
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_frame_trace_due() -> bool {
++    FRAME_TRACE.get().is_some_and(|t| t.due())
++}
++
++/// kebab hj-0026: a render pass about to be encoded in `command_buffer`, `serial` the frontend's number for it (never
++/// reused); `keys` and `kinds`, 16 words each, the numbers (never reused) and kinds of its colour attachments' textures, then
++/// of their resolve textures. The pass's id, 0 if it is not traced. A resolve texture is the trace's attachment 8 + its
++/// colour attachment's, loaded DontCare (the resolve writes it whole) and stored.
++///
++/// # Safety
++/// `keys` and `kinds` hold 16 words each.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_frame_trace_pass(command_buffer: *const NmbCommandBuffer, serial: u64,
++                                               descriptor: *const NmbRenderPassDescriptor, keys: *const u64,
++                                               kinds: *const u64) -> u64 {
++    guard(0, || {
++        let Some(t) = FRAME_TRACE.get() else { return Ok(0) };
++        if !t.due() {
++            return Ok(0);
++        }
++        if keys.is_null() || kinds.is_null() {
++            return Err("null frame-trace keys".into());
++        }
++        let cb = &get(command_buffer)?.0;
++        let d = get(descriptor)?;
++        // SAFETY: the caller's 16 words each.
++        let (keys, kinds) = unsafe { (std::slice::from_raw_parts(keys, 16), std::slice::from_raw_parts(kinds, 16)) };
++        let mut colors = Vec::with_capacity(16);
++        for (i, a) in d.colors.iter().enumerate() {
++            colors.push(if a.texture.is_null() {
++                None
++            } else {
++                Some(frame_trace::Attachment {
++                    texture: &get(a.texture)?.0,
++                    key: keys[i],
++                    kind: kinds[i],
++                    level: a.level,
++                    slice: a.slice,
++                    load: a.load,
++                    store: a.store,
++                    clear: a.clear,
++                })
++            });
++        }
++        for (i, a) in d.colors.iter().enumerate() {
++            colors.push(if a.resolve_texture.is_null() {
++                None
++            } else {
++                Some(frame_trace::Attachment {
++                    texture: &get(a.resolve_texture)?.0,
++                    key: keys[8 + i],
++                    kind: kinds[8 + i],
++                    level: a.resolve_level,
++                    slice: a.resolve_slice,
++                    load: 0,
++                    store: 1,
++                    clear: [0.0; 4],
++                })
++            });
++        }
++        let first = colors.iter().flatten().next();
++        let (width, height) = match first {
++            Some(a) if d.width == 0 || d.height == 0 => (a.texture.width() >> a.level, a.texture.height() >> a.level),
++            _ => (d.width, d.height),
++        };
++        let samples = first.map_or(d.samples, |a| a.texture.sample_count());
++        Ok(t.pass(cb, serial, [width, height, samples], &colors))
++    })
++}
++
++/// kebab hj-0026: the copies of pass `pass` encoded into `command_buffer`: before it (`after` false) or after it.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_frame_trace_copies(command_buffer: *const NmbCommandBuffer, pass: u64, after: bool) {
++    guard((), || {
++        if let (Some(t), true) = (FRAME_TRACE.get(), pass != 0) {
++            t.copies(&get(command_buffer)?.0, pass, after);
++        }
++        Ok(())
++    })
++}
++
++/// kebab hj-0026: a blit or compute encoder begun in the command buffer numbered `serial`.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_frame_trace_other_encoder(serial: u64) {
++    guard((), || {
++        if let Some(t) = FRAME_TRACE.get() {
++            t.other_encoder(serial);
++        }
++        Ok(())
++    })
++}
++
++/// kebab hj-0026: the render pipeline `key` set in pass `pass`, `line` its journal line.
++///
++/// # Safety
++/// `line` is a C string.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_frame_trace_pipeline(pass: u64, key: u64, line: *const c_char) {
++    guard((), || {
++        if let (Some(t), true, false) = (FRAME_TRACE.get(), pass != 0, line.is_null()) {
++            // SAFETY: the caller's contract.
++            let line = unsafe { CStr::from_ptr(line) }.to_string_lossy();
++            t.pipeline(pass, key, &line);
++        }
++        Ok(())
++    })
++}
++
++/// kebab hj-0026: a texture (null: none) bound at `index` of `stage` (1 vertex, 2 fragment) in pass `pass`; `key` its number
++/// (never reused), `kind` its kind.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_frame_trace_texture(pass: u64, stage: u32, index: u32, texture: *const NmbTexture, key: u64, kind: u64) {
++    guard((), || {
++        if let (Some(t), true) = (FRAME_TRACE.get(), pass != 0) {
++            let texture = if texture.is_null() { None } else { Some((&get(texture)?.0, key, kind)) };
++            t.texture(pass, stage, index, texture);
++        }
++        Ok(())
++    })
++}
++
++/// kebab hj-0026: a sampler (`key` its address; 0: none) bound at `index` of `stage` in pass `pass`.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_frame_trace_sampler(pass: u64, stage: u32, index: u32, key: u64) {
++    guard((), || {
++        if let (Some(t), true) = (FRAME_TRACE.get(), pass != 0) {
++            t.sampler(pass, stage, index, key);
++        }
++        Ok(())
++    })
++}
++
++/// kebab hj-0026: a buffer (null: none) bound at `index` of `stage` in pass `pass`, at `offset`.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_frame_trace_buffer(pass: u64, stage: u32, index: u32, buffer: *const NmbBuffer, offset: u64) {
++    guard((), || {
++        if let (Some(t), true) = (FRAME_TRACE.get(), pass != 0) {
++            let bound = if buffer.is_null() { None } else { Some((&get(buffer)?.0, buffer as u64)) };
++            t.buffer(pass, stage, index, bound, offset);
++        }
++        Ok(())
++    })
++}
++
++/// kebab hj-0026: the offset of the buffer bound at `index` of `stage` in pass `pass` changed.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_frame_trace_offset(pass: u64, stage: u32, index: u32, offset: u64) {
++    guard((), || {
++        if let (Some(t), true) = (FRAME_TRACE.get(), pass != 0) {
++            t.offset(pass, stage, index, offset);
++        }
++        Ok(())
++    })
++}
++
++/// kebab hj-0026: `length` bytes at `bytes` set at `index` of `stage` in pass `pass`.
++///
++/// # Safety
++/// `bytes` holds `length` bytes.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_frame_trace_bytes(pass: u64, stage: u32, index: u32, bytes: *const c_void, length: usize) {
++    guard((), || {
++        if let (Some(t), true, false) = (FRAME_TRACE.get(), pass != 0, bytes.is_null()) {
++            // SAFETY: the caller's contract.
++            t.bytes(pass, stage, index, unsafe { std::slice::from_raw_parts(bytes as *const u8, length) });
++        }
++        Ok(())
++    })
++}
++
++/// kebab hj-0026: pass `pass`'s viewport (`what` 0: x, y, width, height, near, far), scissor (1: x, y, width, height) or
++/// blend colour (2: red, green, blue, alpha), 6 doubles at `values`.
++///
++/// # Safety
++/// `values` holds 6 doubles.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_frame_trace_state(pass: u64, what: u32, values: *const f64) {
++    guard((), || {
++        if let (Some(t), true, false) = (FRAME_TRACE.get(), pass != 0, values.is_null()) {
++            // SAFETY: the caller's 6 doubles.
++            let v = unsafe { std::ptr::read_unaligned(values as *const [f64; 6]) };
++            t.state(pass, what, v);
++        }
++        Ok(())
++    })
++}
++
++/// kebab hj-0026: a draw in pass `pass`, 8 words at `values` (NativeFrameTrace.rs's `FrameTrace::draw`).
++///
++/// # Safety
++/// `values` holds 8 words.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_frame_trace_draw(pass: u64, values: *const u64) {
++    guard((), || {
++        if let (Some(t), true, false) = (FRAME_TRACE.get(), pass != 0, values.is_null()) {
++            // SAFETY: the caller's 8 words.
++            let v = unsafe { std::ptr::read_unaligned(values as *const [u64; 8]) };
++            t.draw(pass, v);
++        }
++        Ok(())
++    })
++}
++
++/// kebab hj-0026: the trace's state (0 off, 1 waiting, 2 tracing, 3 done, 4 stopped), windows, passes, draws, copies, bytes
++/// copied and copies skipped into the caller's 7 words; its last error into `why` (at most `size` - 1 bytes and a NUL).
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_frame_trace_progress(out: *mut u64, why: *mut c_char, size: usize) -> bool {
++    guard(false, || {
++        if out.is_null() {
++            return Err("null frame-trace progress".into());
++        }
++        // SAFETY: the header's 7 words.
++        let out = unsafe { std::slice::from_raw_parts_mut(out, 7) };
++        let (values, text) = FRAME_TRACE.get().map_or(([0; 7], String::new()), |t| t.progress());
++        out.copy_from_slice(&values);
++        copy_out(&text, why, size);
++        Ok(true)
++    })
++}
+ 
+ // ---- device ----
+ 
+diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-15 11:33:15.489335987 +0800
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-15 12:58:26.185427755 +0800
+@@ -41,6 +41,10 @@
+ #ifndef HOUJI_ENCODE_THREAD
+ #define HOUJI_ENCODE_THREAD 0
+ #endif
++// kebab hj-0026: build-metal.py --gpu-frame-trace sets 1 (a trace of a few of backboardd's frames into the journal, below).
++#ifndef HOUJI_GPU_FRAME_TRACE
++#define HOUJI_GPU_FRAME_TRACE 0
++#endif
+ 
+ static NmbDevice *gDevice;
+ static id gDeviceObject;
+@@ -187,6 +191,11 @@
+  std::lock_guard<std::mutex> lock(gJournalLock);
+  if(FILE *f=fopen(gJournalPath.c_str(),"a")){fwrite(line.data(),1,line.size(),f);fputc('\n',f);fclose(f);}
+ }
++#if HOUJI_GPU_FRAME_TRACE
++// kebab hj-0026: the frame trace (NativeFrameTrace.rs), started in backboardd; its lines go into the journal, one write a command buffer.
++static bool gFrameTrace;
++static void traceWrite(const char *text,size_t length) {journal(std::string(text,length));}
++#endif
+ 
+ // Metal's command encoder SPI exposes a stable uint64 trace identity. Poster
+ // frameworks call it without respondsToSelector:. Namespace by process and
+@@ -613,6 +622,9 @@
+ @end
+ @interface NBRenderPipeline : NBObject
+ @property(nonatomic) NmbRenderPipeline *handle;
++#if HOUJI_GPU_FRAME_TRACE
++@property(nonatomic,copy) NSString *journalLine;   // kebab hj-0026: its journal line, for the frame trace's R lines
++#endif
+ @end
+ @implementation NBRenderPipeline
+ - (void)dealloc {nmb_render_pipeline_release(_handle);}
+@@ -712,6 +724,9 @@
+ @interface NBEncoder : NBObject
+ @property(nonatomic) NmbEncoder *handle;
+ @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
++#if HOUJI_GPU_FRAME_TRACE
++@property(nonatomic) uint64_t tracePass;   // kebab hj-0026: the frame trace's id of this render pass, 0 if it is not traced
++#endif
+ - (void)declareResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages;
+ @end
+ // kebab hj-0021 queue begin
+@@ -856,6 +871,26 @@
+ #else
+ #define ENCODE(...) do{__VA_ARGS__;}while(0)
+ #endif
++// kebab hj-0026: a frame-trace call in a traced render pass (`tracePass`), on the caller's thread: it records what the call sets, and a
++// draw's bound bytes as the caller has them then. The copies, which are encoded, go through ENCODE.
++#if HOUJI_GPU_FRAME_TRACE
++#define FRAME_TRACE(...) do{if(const uint64_t tracePass=self.tracePass){__VA_ARGS__;}}while(0)
++// A texture's kind for the trace's K line: 1 IOSurface, 2 over a buffer, 4 that buffer's pages the caller's (no copy), 8 from a heap,
++// 16 a view, 32 made framebuffer-only, 64 a drawable.
++static uint64_t traceKind(NBTexture *t) {
++ uint64_t kind=0;
++ if(t.surface)kind|=1;
++ id buffer=t.buffer;   // nil for an IOSurface's texture
++ if([buffer isKindOfClass:[NBBuffer class]]){kind|=2;if([(NBBuffer *)buffer wrapped])kind|=4;}
++ if(t.parentHeap)kind|=8;
++ if(t.parent)kind|=16;
++ if(t.descriptor.framebuffer_only)kind|=32;
++ if(t.descriptor.is_drawable)kind|=64;
++ return kind;
++}
++#else
++#define FRAME_TRACE(...) do{}while(0)
++#endif
+ static void waitForResource(id resource) {
+  encode_thread::wait(nil);   // kebab hj-0021: every command buffer's uses recorded first
+  const uint64_t began=nowUs();
+@@ -894,6 +929,10 @@
+  ENCODE(NmbEncoder *handle=self->_handle;self->_handle=nullptr;
+         if(!handle)[self->_commandBuffer refuse:@"endEncoding twice"];
+         else [self check:nmb_encoder_end(handle) what:"endEncoding"]);
++#if HOUJI_GPU_FRAME_TRACE
++ // kebab hj-0026: a traced pass's copies after it, encoded after its end.
++ if(const uint64_t tracePass=_tracePass){_tracePass=0;NmbCommandBuffer *cb=_commandBuffer.handle;ENCODE(nmb_frame_trace_copies(cb,tracePass,true));}
++#endif
+  encode_thread::handOver(encode_thread::End);
+ }
+ - (void)insertDebugSignpost:(NSString *)s {(void)s;}
+@@ -904,6 +943,7 @@
+  houji_cpu_profile::Scope profile(houji_cpu_profile::Bind);
+  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
+  if(buffer)[_commandBuffer.resourceOwners addObject:buffer];
++ FRAME_TRACE(nmb_frame_trace_buffer(tracePass,stage,(uint32_t)index,buffer?[(NBBuffer *)buffer handle]:nullptr,offset));
+  ENCODE([self check:nmb_encoder_set_buffer(self->_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"]);
+ }
+ - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
+@@ -911,15 +951,19 @@
+  if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
+  if(texture)[_commandBuffer.resourceOwners addObject:texture];
+  if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
++ FRAME_TRACE(NBTexture *t=(NBTexture *)texture;
++             nmb_frame_trace_texture(tracePass,stage,(uint32_t)index,t?t.handle:nullptr,t?t.globalTraceObjectID:0,t?traceKind(t):0));
+  ENCODE([self check:nmb_encoder_set_texture(self->_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"]);
+ }
+ - (void)sampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index stage:(uint32_t)stage {
+  houji_cpu_profile::Scope profile(houji_cpu_profile::Bind);
+  if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
++ FRAME_TRACE(nmb_frame_trace_sampler(tracePass,stage,(uint32_t)index,sampler?[(NBSampler *)sampler globalTraceObjectID]:0));
+  ENCODE([self check:nmb_encoder_set_sampler(self->_handle,stage,sampler?[(NBSampler *)sampler handle]:nullptr,(uint32_t)index) what:"setSamplerState"]);
+ }
+ - (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {
+  houji_cpu_profile::Scope profile(houji_cpu_profile::Bind);
++ FRAME_TRACE(nmb_frame_trace_bytes(tracePass,stage,(uint32_t)index,bytes,length));
+  if(!encode_thread::on()){[self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];return;}
+  // kebab hj-0021: the caller's bytes are its own again once it returns. A null pointer stays null (refused, as before).
+  NSData *copy=bytes?[NSData dataWithBytes:bytes length:length]:nil;
+@@ -936,6 +980,7 @@
+ - (void)waitForFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:false];}
+ - (void)offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
+  houji_cpu_profile::Scope profile(houji_cpu_profile::Bind);
++ FRAME_TRACE(nmb_frame_trace_offset(tracePass,stage,(uint32_t)index,offset));
+  ENCODE([self check:nmb_encoder_set_buffer_offset(self->_handle,stage,offset,(uint32_t)index) what:"setBufferOffset"]);
+ }
+ @end
+@@ -988,6 +1033,7 @@
+ @implementation NBRenderEncoder
+ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
+  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
++ FRAME_TRACE(NBRenderPipeline *p=(NBRenderPipeline *)state;nmb_frame_trace_pipeline(tracePass,p.globalTraceObjectID,p.journalLine.UTF8String?:"-"));
+  ENCODE([self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"]);
+ }
+ - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:1];}
+@@ -1015,10 +1061,12 @@
+ }
+ - (void)setViewport:(MTLViewport)v {
+  const std::array<double,6> values={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
++ FRAME_TRACE(nmb_frame_trace_state(tracePass,0,values.data()));
+  ENCODE([self check:nmb_render_set_viewport(self.handle,values.data()) what:"setViewport"]);
+ }
+ - (void)setScissorRect:(MTLScissorRect)r {
+  const std::array<uint64_t,4> values={r.x,r.y,r.width,r.height};
++ FRAME_TRACE(const double v[6]={(double)r.x,(double)r.y,(double)r.width,(double)r.height,0,0};nmb_frame_trace_state(tracePass,1,v));
+  ENCODE([self check:nmb_render_set_scissor(self.handle,values.data()) what:"setScissorRect"]);
+ }
+ // The runtime takes cull mode, winding and fill mode together; this encoder keeps Metal's defaults until each is set.
+@@ -1053,12 +1101,15 @@
+  ENCODE([self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"]);
+ }
+ - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
+- const std::array<float,4> c={r,g,b,a};ENCODE([self check:nmb_render_set_blend_color(self.handle,c.data()) what:"setBlendColor"]);
++ const std::array<float,4> c={r,g,b,a};
++ FRAME_TRACE(const double v[6]={r,g,b,a,0,0};nmb_frame_trace_state(tracePass,2,v));
++ ENCODE([self check:nmb_render_set_blend_color(self.handle,c.data()) what:"setBlendColor"]);
+ }
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
+  houji_cpu_profile::Scope profile(houji_cpu_profile::Draw);
+  ScopedTimed measured(gTimeDraw,&self.commandBuffer->encodedWork.drawUs);
+  gDraws++;self.commandBuffer->encodedWork.draws++;
++ FRAME_TRACE(const uint64_t v[8]={(uint64_t)t,s,n,i,b,0,0,0};nmb_frame_trace_draw(tracePass,v));
+  ENCODE([self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"]);
+ }
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i {
+@@ -1074,6 +1125,7 @@
+  if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
+  [self.commandBuffer.resourceOwners addObject:b];
+  gDraws++;self.commandBuffer->encodedWork.draws++;
++ FRAME_TRACE(const uint64_t values[8]={(uint64_t)t,n,0,i,bi,1+(uint64_t)k,o,(uint64_t)(int64_t)v};nmb_frame_trace_draw(tracePass,values));
+  ENCODE([self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"]);
+ }
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
+@@ -1211,7 +1263,14 @@
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+  NmbCommandBuffer *handle=_handle;
++#if HOUJI_GPU_FRAME_TRACE
++ // kebab hj-0026: copies this command buffer's trace took may be stale after another encoder.
++ const uint64_t serial=gFrameTrace?self.globalTraceObjectID:0;
++ return [self encoder:[NBComputeEncoder new] make:^{if(serial)nmb_frame_trace_other_encoder(serial);return nmb_compute_encoder_new(handle);}
++                 what:@"computeCommandEncoder"];
++#else
+  return [self encoder:[NBComputeEncoder new] make:^{return nmb_compute_encoder_new(handle);} what:@"computeCommandEncoder"];
++#endif
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type {
+  if(type!=MTLDispatchTypeSerial){[self refuse:@"concurrent compute dispatch"];return nil;}
+@@ -1220,7 +1279,13 @@
+ - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+  gBlits++;encodedWork.blits++;
+  NmbCommandBuffer *handle=_handle;
++#if HOUJI_GPU_FRAME_TRACE
++ const uint64_t serial=gFrameTrace?self.globalTraceObjectID:0;   // kebab hj-0026, as for a compute encoder
++ return [self encoder:[NBBlitEncoder new] make:^{if(serial)nmb_frame_trace_other_encoder(serial);return nmb_blit_encoder_new(handle);}
++                 what:@"blitCommandEncoder"];
++#else
+  return [self encoder:[NBBlitEncoder new] make:^{return nmb_blit_encoder_new(handle);} what:@"blitCommandEncoder"];
++#endif
+ }
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+  houji_cpu_profile::Scope profile(houji_cpu_profile::Pass);
+@@ -1266,7 +1331,24 @@
+   pass.visibility=[(NBBuffer *)d.visibilityResultBuffer handle];
+  }
+  NmbCommandBuffer *handle=_handle;
++#if HOUJI_GPU_FRAME_TRACE
++ // kebab hj-0026: a pass the trace takes: its attachments' numbers and kinds, and the copies it loads, encoded before the pass.
++ uint64_t tracePass=0;
++ if(gFrameTrace && nmb_frame_trace_due()) {
++  uint64_t keys[16]={},kinds[16]={};   // the colour attachments, then their resolve textures (checked above: ours or nil)
++  for(unsigned i=0;i<8;i++) {
++   MTLRenderPassColorAttachmentDescriptor *c=d.colorAttachments[i];
++   if(NBTexture *t=(NBTexture *)c.texture){keys[i]=t.globalTraceObjectID;kinds[i]=traceKind(t);}
++   if(NBTexture *t=(NBTexture *)c.resolveTexture){keys[8+i]=t.globalTraceObjectID;kinds[8+i]=traceKind(t);}
++  }
++  tracePass=nmb_frame_trace_pass(handle,self.globalTraceObjectID,&pass,keys,kinds);
++ }
++ NBRenderEncoder *encoder=[NBRenderEncoder new];encoder.tracePass=tracePass;
++ return [self encoder:encoder make:^{if(tracePass)nmb_frame_trace_copies(handle,tracePass,false);return nmb_render_encoder_new(handle,&pass);}
++                 what:@"renderCommandEncoder"];
++#else
+  return [self encoder:[NBRenderEncoder new] make:^{return nmb_render_encoder_new(handle,&pass);} what:@"renderCommandEncoder"];
++#endif
+ }
+ - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
+ - (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
+@@ -1519,8 +1601,8 @@
+ };
+ // One journal line of a render pipeline creation begun at `began` (microseconds), `refused` its refusal or null. The label is the
+ // caller's name for the pipeline (QuartzCore's: its spec's encoded name).
+-static void journalRenderPipeline(MTLRenderPipelineDescriptor *d,uint64_t began,const char *refused,const std::string &cost) {
+- if(gJournalPath.empty())return;
++static std::string journalRenderPipeline(MTLRenderPipelineDescriptor *d,uint64_t began,const char *refused,const std::string &cost) {
++ if(gJournalPath.empty())return {};
+  const uint64_t ended=nowUs();uint64_t tid=0;pthread_threadid_np(nullptr,&tid);
+  char head[256];
+  snprintf(head,sizeof head,"R t=%llu tid=%llu main=%d us=%llu ok=%d samples=%lu topo=%lu ds=%lu/%lu",(unsigned long long)((began-gJournalBegan)/1000),
+@@ -1551,6 +1633,7 @@
+  line+=" | ";line+=quartzCoreCallers();
+  for(char &c:line)if(c=='\n')c=' ';
+  journal(line);
++ return line;
+ }
+ // A render pipeline descriptor in the bridge's form; false, with the error, for a function of another device.
+ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,NmbRenderPipelineDescriptor *p,NSError **error) {
+@@ -1932,10 +2015,16 @@
+  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
+  const uint64_t pipelineBegan=nowUs();const NBCost costBegan=NBCost::now();
+  NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);delete p;gTimePipeline.add(pipelineBegan);
+- journalRenderPipeline(d,pipelineBegan,handle?nullptr:nmb_last_error(),gJournalPath.empty()?std::string():NBCost::now().since(costBegan));
++ const std::string journalLine=journalRenderPipeline(d,pipelineBegan,handle?nullptr:nmb_last_error(),gJournalPath.empty()?std::string():NBCost::now().since(costBegan));
+  if(xr553 && !handle)gXr553Failures++;
+  if(!handle)return failWith<id<MTLRenderPipelineState>>(error,@"render pipeline",nil);
+- NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;gPipelines++;if(error)*error=nil;return (id<MTLRenderPipelineState>)state;
++ NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;gPipelines++;if(error)*error=nil;
++#if HOUJI_GPU_FRAME_TRACE
++ if(gFrameTrace)state.journalLine=[NSString stringWithUTF8String:journalLine.c_str()];
++#else
++ (void)journalLine;
++#endif
++ return (id<MTLRenderPipelineState>)state;
+ }
+ // Snapshot mutable descriptors before returning; retain functions and handlers
+ // in the queued blocks. Synchronous entry points keep their existing behavior.
+@@ -2089,6 +2178,10 @@
+  // kebab hj-0025: backboardd draws the built-in self-test once, 60 s on, into selftest.bin beside the journal.
+  if(cache && !strcmp(getprogname(),"backboardd"))nmb_self_test_start(gDevice,cache);
+ #endif
++#if HOUJI_GPU_FRAME_TRACE
++ // kebab hj-0026: backboardd traces a few of its frames, from 90 s on, into the journal.
++ if(cache && !strcmp(getprogname(),"backboardd"))gFrameTrace=nmb_frame_trace_start(gDevice,traceWrite);
++#endif
+  char name[128]={};nmb_device_name(gDevice,name,sizeof name);gName=[NSString stringWithUTF8String:name];gRegistryID=registryID;
+  // The target families supportsFamily: answers true, with the rows of Apple's tables the device does not meet in them (nmb_device_family_waivers).
+  {char waived[4096]={};nmb_device_family_waivers(gDevice,waived,sizeof waived);
+@@ -2277,6 +2370,15 @@
+    row("ST st%llu n%llu f%llu ms%llu b%lluk",(unsigned long long)st[0],(unsigned long long)st[1],(unsigned long long)st[2],
+     (unsigned long long)st[3],(unsigned long long)(st[4]>>10));
+    if(why[0])row("SE %.80s",why);}}
++#if HOUJI_GPU_FRAME_TRACE
++ // kebab hj-0026: the frame trace, once started: TR its state (1 waiting, 2 tracing, 3 done, 4 stopped), w windows, p passes, d draws,
++ // c copies, b megabytes copied, s copies skipped; TE its last error.
++ {uint64_t tr[7]={};char why[84]={};
++  if(nmb_frame_trace_progress(tr,why,sizeof why) && tr[0]){
++   row("TR st%llu w%llu p%llu d%llu c%llu b%llu s%llu",(unsigned long long)tr[0],(unsigned long long)tr[1],(unsigned long long)tr[2],
++    (unsigned long long)tr[3],(unsigned long long)tr[4],(unsigned long long)(tr[5]>>20),(unsigned long long)tr[6]);
++   if(why[0])row("TE %.80s",why);}}
++#endif
+  row("ANS hits=%llu misses=%llu entries=%llu",(unsigned long long)gAnswerHits.load(),
+      (unsigned long long)gAnswerMisses.load(),(unsigned long long)gAnswerEntries.load());
+  row("TU mode=%s flags=%s",houji_turnip::renderMode(),getenv("TU_DEBUG")?:"unset");
+diff -ruN a/tools/build-metal.py b/tools/build-metal.py
+--- a/tools/build-metal.py	2026-12-15 11:33:15.489646856 +0800
++++ b/tools/build-metal.py	2026-12-15 12:51:41.863125043 +0800
+@@ -84,6 +84,10 @@
+     parser.add_argument('--gpu-self-test', type=Path, metavar='PACK',
+                         help="kebab hj-0025, diagnostic only: backboardd draws the pack's Quartz Core pipelines once, 60 s after "
+                              'its device opens, into selftest.bin in its shader cache folder; default off')
++    parser.add_argument('--gpu-frame-trace', action='store_true',
++                        help='kebab hj-0026, diagnostic only: backboardd traces a few of its frames (passes, draws, bindings, '
++                             'and its attachments and sampled textures copied and measured), from 90 s after its device opens, '
++                             'into its pipeline journal; default off')
+     parser.add_argument('--diagnostic-fresh-pattern', choices=['green'],
+                         help='Diagnostic only: mark fresh optimized RGBA8/BGRA8 private texture patterns; not a rendering fix')
+     args = parser.parse_args()
+@@ -171,6 +175,7 @@
+               '-DHOUJI_GPU_CPU_PROFILE=' + str(int(args.gpu_cpu_profile)),
+               '-DHOUJI_ENCODE_THREAD=' + str(int(args.encode_thread)),
+               '-DHOUJI_GPU_SELF_TEST=' + str(int(bool(args.gpu_self_test))),
++              '-DHOUJI_GPU_FRAME_TRACE=' + str(int(args.gpu_frame_trace)),
+               '-I', str(ROOT / 'graphics/include'), '-I', str(args.mesa_include.resolve())]
+     pm4 = ['xcrun', 'clang', *common, '-c', str(ROOT / 'graphics/include/AdrenoPM4.c'), '-o', str(out / 'AdrenoPM4.o')]
+     archive = target / 'aarch64-apple-ios/release/libnative_metal_bridge.a'
+@@ -206,6 +211,9 @@
+                   encode_thread=args.encode_thread,
+                   gpu_self_test=(dict(process='backboardd', delay_seconds=60, pack_bytes=self_test_pack.stat().st_size,
+                                       pack_sha256=digest(self_test_pack)) if args.gpu_self_test else None),
++                  gpu_frame_trace=(dict(process='backboardd', start_seconds=90, interval_seconds=10, windows=60, window_ms=40,
++                                        passes=64, copy_bytes=96 << 20, journal_bytes=48 << 20)
++                                   if args.gpu_frame_trace else None),
+                   lto=dict(lto='fat', codegen_units=1) if args.lto else None,
+                   runtime_archive_sha256=digest(archive),
+                   plugin_sha256=digest(bundle / 'NativeAdrenoMetal'),

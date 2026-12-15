@@ -6179,6 +6179,47 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **An input is already purple, or pure magenta, at first sight:** its kind and where it comes from (an IOSurface from another process, a texture over host pages, a two-plane surface) are next.
     - **The traced frames are not purple and the others are:** the trace's copies hide it, which points to a shadow or surface not being brought up to date.
   - **Considered:** extending hj-0025's self-test with Quartz Core's kinds (buffer offsets, IOSurfaces, textures over buffers, several draws a pass). That needs no owner, but it tests guesses one at a time; it stays for the replay after the trace. The Mac harness that runs macOS's Quartz Core through the frontend (`carenderer_host.mm`) needs MoltenVK, a download, and macOS's Quartz Core is not iOS's.
+- **hj-0026 and the run 171 images built: a trace of backboardd's real frames** (owner: "Yes, build them", 2026-12-15). Nothing on the phone yet.
+  - **hj-0026** (`local-changes/hj-0026-plugin-frame-trace.patch`, 1,609 lines, 5 files):
+    - `bridge/NativeFrameTrace.rs` (new): the windows, caps, copies and statistics as planned (from 90 s, every 10 s, 60 windows of 40 ms; at most 64 passes and 96 MB of copies a window).
+      - Keys are the plug-in's never-reused object numbers (`globalTraceObjectID`): command buffers, textures, samplers, pipelines. A buffer is named by its address.
+      - Copies are texture-to-buffer blits in Quartz Core's own command buffer, through the encoding thread in call order: the copies before a pass inside its encoder's make block, the copies after it after the encoder's end. A compute or blit encoder in between marks the window's earlier copies as possibly stale.
+      - Each command buffer's copies are read in its completion handler's turn, on the trace's own thread, and its lines go into the journal in one write.
+      - A refused copy or a failed command buffer ends its window (`T E`); three of them stop the trace, as does the journal's 48 MB cap. A command buffer not completed 10 s after its window opened is written without its copies (`T X`).
+      - Line formats are at the top of the file: `T W` (window), `T K` (a texture's first sight: format, size, kind, storage, usage), `T R` (a pipeline's journal line, once), `T P` (a pass), `T D` (a draw), `T B` (bytes), `T C` (a copy's statistics), `T S` (a skipped copy), `T E` (a refused copy or a failed command buffer), `T X` (a pass not ended or a command buffer not completed in time).
+    - Differences from the plan:
+      - Resolve textures are traced as the pass's `c8`–`c15` (copied after the pass); a multisampled attachment itself is skipped.
+      - Framebuffer-only textures cannot be made by the runtime, so the host test covers memoryless ones for the skip; the frontend names framebuffer-only textures in their kind (32).
+    - `NativeMetalObjects.rs`/`.h`: 14 `nmb_frame_trace_*` functions.
+    - The frontend, under `#if HOUJI_GPU_FRAME_TRACE`: started in backboardd only, after the device and cache; hooks on the render pass, its bindings, state and draws, the pipeline's journal line kept on the pipeline object; compute and blit encoders mark the command buffer. `ACCEL?` shows `TR st w p d c b s` and `TE`.
+    - `build-metal.py --gpu-frame-trace` sets the define and records the trace's settings.
+  - **Host tests** (`tools/host-tests/hj-0026-frame-trace/`):
+    - `frame_trace_host.rs` + `test.sh`: the real `NativeFrameTrace.rs` through the runtime on lavapipe, 43 checks (statistics per format, `Load`/`Clear`, sampled textures, an array slice, a mip level, a blit between passes, the multisampled and memoryless skips, the pass, byte and journal caps, a refused copy, a command buffer in two windows, an abandoned one, three refusals stopping). Its lines read by `kebab-frame-trace.py`, then 18 mutants, each caught.
+    - `check.py`: the frontend's, bridge's and build script's wiring, 32 mutants, each caught: on by default, a hook outside the switch, started in every process or before the journal, the bytes hook after the inline return, the copies before made after the pass's encoder, the copies after taken before its end, textures or command buffers keyed by address, a blit encoder not told, a resolve loaded or keyed as its attachment, the switch not passed, …
+    - `analysis-test.py`: `kebab-frame-trace.py` on 8 synthetic windows, 23 checks, 13 mutants, each caught.
+  - **`tools/kebab-frame-trace.py JOURNAL [--window N] [--min-texels 16]`:** each window's passes; the first pass adding the signature with its draws, pipelines, bytes and inputs; textures first seen with the signature or magenta, by kind; a cleared-to-signature pass; a window cut by a cap.
+  - **Plug-in 25:** `metal-kebab25`, `--lto --gpu-frame-trace` (no self-test pack), against `m2v-hj0023`, in 108 s.
+    - 18,491,536 B; the same 369 imports; 262 exports (plug-in 24's 248 and the 14 `nmb_frame_trace_*`); no new warnings. A first build had two Rust warnings (a state constant and a test-only method unused), fixed before this one.
+    - The record differs from plug-in 24's only in `gpu_self_test` (none), `gpu_frame_trace` and the plug-in's and the runtime archive's hashes. The runtime identity (`83081656…`) is unchanged, so the shader cache on the phone stays valid. Turnip and the clients list are byte for byte 24's.
+    - cdhash `6b48d209…`, SHA-256 `b32b6bec…`. Record `build-records/metal-build-25.json`.
+  - **Owner module 25:** owner module 24 was rebuilt first and matched byte for byte. 68,588 B, `39c1bc69…`, ValidTrustCaches port passed; Apple's three modules unchanged. Record `build-records/trust-bundle-owner25.json`.
+  - **Overlay generation 26:** only the plug-in's binary changed.
+    - Files 35,770,195 B; manifest `9e1b6bc0…`; stage record `8ba8c1a2…`; blob 11,959,883 B (`e24ee074…`).
+    - On the phone: `/private/preboot/.hios-gpu-26`.
+    - 0072's host test: 591 passed.
+    - Record `build-records/gpu-overlay-26.json`.
+  - **ADTs** (`build-records/adt-gpu-overlay26.json`): normal `468aec89…` (36 bytes from generation 25's), staging `4df6c0a5…` (74 bytes).
+  - **Images (kernel 134 unchanged, unmuted `8c7f5206…`):**
+    - **171a, staging:** `out/kebab-p134g26stage.img` (`8eadce40…`, 87,457,792 B): 170a's arguments with the clock refreshed, blob at 0x4800000. Records `payload-p134g26stage.json`, `boot-tail-p134g26stage.json`.
+    - **171b, normal:** `out/kebab-p134g26l6d1c2b.img` (`85502db7…`, 74,199,040 B): 170b's 604-byte arguments, owner module 25, generation 26; it differs from 170b only in the device tree and the owner module. Record `payload-p134g26l6d1c2b.json`.
+    - Back: `out/kebab-p133g24l6d1c2b.img` (generation 24 stays on Preboot).
+  - **Run 171 (asked; the owner present, on the home network),** as planned:
+    1. 171a stages generation 26; 171b boots, and the owner unlocks.
+    2. `ACCEL?` until the `TR` row shows windows (from 90 s).
+    3. Safari's tab overview, moved a little every few seconds for about 40 s. Two `FBCOLOR?` readings.
+    4. The app switcher with a card pushed left, moved a little for about 40 s. Two `FBCOLOR?` readings.
+    5. The journal pulled from this boot's start (`kebab-log-pull.py --from`), then `tools/kebab-frame-trace.py`.
+    6. Back on `p133g24l6d1c2b`.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.

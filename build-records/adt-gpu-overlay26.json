@@ -1,0 +1,48 @@
+{
+  "note": "hj-0026: the device trees for GPU overlay generation 26 (plug-in 25: the frame trace, built with LTO). Staging from kernel.macho-gpu-metal1.adt as generation 25's; the normal image's from kernel.macho-gpu-overlay18-metal2-level6-ddr1-llcc2-boost.adt (run 161's base) with only hios-gpu-overlay replaced.",
+  "normal": {
+    "input_sha256": "0de1c6c478556b1d8b4eb45c327eff4ed8d5a9f2467cb32a22602ed2b3dfa8dd",
+    "output": "work/payload/kernel.macho-gpu-overlay26-metal2-level6-ddr1-llcc2-boost.adt",
+    "bytes": 4058332,
+    "sha256": "468aec893ef4158328941b89534c75b6c0396b5b76ae560e36543396a2985351",
+    "added": {},
+    "replaced": {
+      "hios-gpu-overlay": {
+        "old_bytes": 716,
+        "old_sha256": "889bb0784d1243d58369cc77d24f2b7dbfd0a7b1a7b6b3c971f568d33675ec74",
+        "bytes": 716,
+        "sha256": "9e1b6bc0a2602883a0f26893d37879a839f20e5d87589f3428c8fdf9a23a5993"
+      }
+    }
+  },
+  "staging": {
+    "input_sha256": "611b43048677c216ce47f6d0b3428d5b4f54719c3696278d3656cda49143801b",
+    "output": "work/payload/kernel.macho-gpu-overlay26-stage.adt",
+    "bytes": 4058232,
+    "sha256": "4df6c0a54f92931cc3b46c1e87132ecc4adc462c52bf9b5562012db6723d4518",
+    "added": {
+      "hios-gpu-overlay": {
+        "bytes": 716,
+        "sha256": "9e1b6bc0a2602883a0f26893d37879a839f20e5d87589f3428c8fdf9a23a5993"
+      },
+      "hios-gpu-overlay-stage": {
+        "bytes": 64,
+        "sha256": "8ba8c1a27e7112b8a59a0050701228a258422f5524ce6154c8969d0d6635b7c9"
+      }
+    },
+    "replaced": {
+      "hios-gpu-boot": {
+        "old_bytes": 4,
+        "old_sha256": "67abdd721024f0ff4e0b3f4c2fc13bc5bad42d0b7851d456d88d203d15aaa450",
+        "bytes": 4,
+        "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"
+      },
+      "hios-gpu-metal": {
+        "old_bytes": 4,
+        "old_sha256": "67abdd721024f0ff4e0b3f4c2fc13bc5bad42d0b7851d456d88d203d15aaa450",
+        "bytes": 4,
+        "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"
+      }
+    }
+  }
+}
