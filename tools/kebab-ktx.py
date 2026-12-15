@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """What an ASTC KTX file holds (kebab 0105: SplashBoard's launch images, sent by SNAPGET).
 
+SplashBoard's launch images turned out (run 177) not to be KTX but Apple's chunked container: 'AAPL\r\n\x1a\n', then
+chunks of [uint32 length][4-character tag][length bytes]: HEAD (84 bytes: a KTX 1.1-like run of uint32s, the GL
+internal format at 16, width and height at 24 and 28, then fields not known, printed as they are), FILL (padding),
+LZFS ([uint32 stream length][an LZFSE stream from 'bvx2' to 'bvx$']), END. Those are read too: every LZFS chunk's
+stream decoded in order. A chunk of another tag is named, and its blocks not guessed at.
+
 For each file: the KTX header (KTX 1.1 or 2.0: format, size, levels), the key-value entries (each key with its
 value's length; a value is shown only when it is short printable text), then level 0's data. ImageIO writes "KTX
 with LZFSE compressed ASTC data": a stream from 'bvx2' (or another 'bvx' block) to 'bvx$', decoded here with the
@@ -23,6 +29,7 @@ import tempfile
 
 KTX1 = b'\xabKTX 11\xbb\r\n\x1a\n'
 KTX2 = b'\xabKTX 20\xbb\r\n\x1a\n'
+AAPL = b'AAPL\r\n\x1a\n'
 ASTC_GL = {}
 for base, srgb in ((0x93B0, False), (0x93D0, True)):
     for i, dims in enumerate(((4, 4), (5, 4), (5, 5), (6, 5), (6, 6), (8, 5), (8, 6), (8, 8), (10, 5), (10, 6),
@@ -87,7 +94,45 @@ def header(data):
                 'array_elements': layers, 'faces': faces, 'levels': levels, 'supercompression': scheme,
                 'key_values': key_values(data[kvd_off:kvd_off + kvd_len]), 'astc': ASTC_VK.get(vk),
                 'level0_offset': offset, 'level0_bytes': length, 'level0_uncompressed_bytes': plain}
+    if data.startswith(AAPL):
+        return aapl(data)
     raise Bad('not a KTX file (its first bytes are not a KTX identifier)')
+
+
+def aapl(data):
+    """Apple's chunked container (see the top): HEAD's fields and the LZFS streams' places"""
+    at, chunks, head, streams = len(AAPL), [], None, []
+    while True:
+        if at + 8 > len(data):
+            raise Bad('the chunks run past the file\'s end at %d (no END chunk)' % at)
+        n, tag = struct.unpack_from('<I4s', data, at)
+        name = tag.decode('ascii', 'replace')
+        if at + 8 + n > len(data):
+            raise Bad('chunk %r at %d says %d bytes; the file has %d' % (name, at, n, len(data)))
+        body = data[at + 8:at + 8 + n]
+        chunks.append({'tag': name, 'offset': at, 'bytes': n})
+        if tag == b'HEAD':
+            if n < 32:
+                raise Bad('a HEAD chunk of %d bytes' % n)
+            head = struct.unpack_from('<%dI' % (n // 4), body)
+        elif tag == b'LZFS':
+            if n < 8 or struct.unpack_from('<I', body)[0] != n - 4 or body[4:7] != b'bvx' or body[-4:] != b'bvx$':
+                raise Bad('an LZFS chunk at %d that is not [length][bvx... bvx$]' % at)
+            streams.append((at + 12, n - 4))
+        elif tag == b'END ':
+            if at + 8 + n != len(data):
+                chunks[-1]['bytes_after'] = len(data) - (at + 8 + n)
+            break
+        elif tag != b'FILL':
+            raise Bad('a chunk %r at %d, not known' % (name, at))
+        at += 8 + n
+    if head is None:
+        raise Bad('no HEAD chunk')
+    if not streams:
+        raise Bad('no LZFS chunk')
+    return {'kind': 'AAPL', 'gl_internal_format': '0x%04x' % head[4], 'base_internal_format': '0x%04x' % head[5],
+            'width': head[6], 'height': head[7], 'depth': head[8], 'faces': head[10], 'levels': head[11],
+            'head': list(head), 'chunks': chunks, 'key_values': [], 'astc': ASTC_GL.get(head[4]), 'lzfs': streams}
 
 
 def lzfse(stream):
@@ -108,6 +153,10 @@ def lzfse(stream):
 def level0(data, h, expected):
     """level 0's ASTC blocks, and how they were stored: LZFSE if a 'bvx' block starts level 0 (or follows the
     header when level 0's size does not fit), else exactly level 0's bytes"""
+    if h['kind'] == 'AAPL':
+        blocks = b''.join(lzfse(data[o:o + n]) for o, n in h['lzfs'])
+        return blocks, {'stored': 'LZFSE', 'streams': len(h['lzfs']), 'stream_bytes': sum(n for _, n in h['lzfs']),
+                        'unpacked_bytes': len(blocks), 'stream_first': 'bvx2'}
     at, n = h['level0_offset'], h['level0_bytes']
     start = at if data[at:at + 3] == b'bvx' else -1
     if start < 0 and not (n == expected and at + n <= len(data)):
@@ -196,6 +245,9 @@ def main():
             r['file'], r['bytes'], h['kind'], h['width'], h['height'], bw, bh, ' sRGB' if srgb else '', fmt, h['levels'],
             lv['stored'], ' (%s, %d bytes to %d)' % (lv['stream_first'], lv['stream_bytes'], lv['unpacked_bytes'])
             if lv['stored'] == 'LZFSE' else ''))
+        if h['kind'] == 'AAPL':
+            print('  chunks %s; HEAD %s' % (' '.join('%s:%d' % (c['tag'], c['bytes']) for c in h['chunks']),
+                                            ' '.join(str(x) for x in h['head'])))
         for kv in h['key_values']:
             print('  key %r: %d bytes%s' % (kv['key'], kv['value_bytes'], ' = %r' % kv['value'] if kv['value'] else ''))
         if 'note' in lv:

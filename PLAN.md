@@ -6726,6 +6726,27 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - ADT `81d2474c…`, owner module `65b72fc6…` and the 604 bytes of arguments are 133g24's;
     - against `p135g24l6d1c2b-fat2`, the bytes that differ are all in the payload region, or the header's id.
   - **Run 177's console lines:** `SNAPLS`, then `SNAPGET com.apple.mobilesafari`.
+- **Run 177: Safari's launch images read; none is purple** (owner: "Yes, run 177", 2026-12-15; on the home network, the phone not touched; logs `p177a.log`, `p177b.log`, listing `logs/p177a-snapls1.txt`, files and decode `logs/p177-snapget/`).
+  - **177a** (`p137g24l6d1c2b`): generation 24 mounted, the GPU chain passed 21 steps, no panic.
+    - `SNAPLS` (18:07): Safari is still app 126, its new images in `Library/SplashBoard` and its old ones under `.kebab-old`, as run 176 left them.
+    - `SNAPGET com.apple.mobilesafari`: "one of 156 containers has its launch group"; 9 files sent, none refused, 2 other entries (the `downscaled` folders); no Wi-Fi name found in them. `kebab-snapget.py`: all 9 complete, sizes, line counts and crc32s matching.
+  - **177b:** back on `p133g24l6d1c2b`: generation 24 mounted, the chain passed.
+  - **The files are not KTX.** Each is Apple's chunked container: `AAPL\r\n\x1a\n`, then chunks of [uint32 length][tag][bytes]: `HEAD` (84 B: a KTX-like run of uint32s with `0x93B0`, ASTC 4×4, and the size), `FILL` (136 B of padding), `LZFS` ([length][`bvx2` … `bvx$`]), `END `. `kebab-ktx.py` now reads it; its test has 5 more made files of this kind (18 pass on the Mac, 14 here).
+  - **What they hold** (decoded on the Mac; every block of every file is a void-extent block, one colour):
+
+    | File | Made | Size | Colour |
+    |---|---|---|---|
+    | New launch image | 12-15 17:08:53 | 1125 × 2436 | white `ffffff` |
+    | New, downscaled | 12-15 17:12:27 | 788 × 1706 | white |
+    | Old (run 175's time) | 12-15 15:13:42 | 960 × 2079, and 672 × 1456 downscaled | white |
+    | Old (setup days), four | 12-06 21:50:39–42 | 1125 × 2436 twice, 2436 × 1125 twice (two pairs identical) | black `000000` |
+    | Old, downscaled | 12-07 18:21:31 | 788 × 1706 | black |
+
+    - No block has the signature. The HEAD field after the four `0x55555555` words is 3 in the setup days' images and 1 in today's (meaning not known); the last is 5 for full size, 1 for downscaled.
+  - **What this means:**
+    - The launch images are not the purple. Today's render writes plain white (Safari's light launch screen); the setup days' wrote plain black. So the plan's second outcome: the purple textures come from elsewhere. Run 175's reading (the stored images carry the setup day's purple) is wrong as to content.
+    - The purple textures are not these files uploaded: none of the files is 846 × 1827 (that is 0.752 × 1125 by 0.75 × 2436), and `f9c6f9` is grey 248 under 20 % magenta, not white. Their timing (made in the second each file was written, run 176) still ties them to SplashBoard's work at that moment, so most likely they are another image drawn then, sized for the screen's cards, not the file.
+  - **Next, to be asked:** find which image an 846 × 1827 texture is and where its pixels come from. One way: the plug-in's journal names, for each new texture of that size, the process that made it and how it was filled (an upload from memory, a copy, or a render), and checks the first upload's bytes for the signature before the GPU touches them. That is a plug-in build, so asked first. Scene snapshots stay unread.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.

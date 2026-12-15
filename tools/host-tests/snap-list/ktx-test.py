@@ -4,9 +4,10 @@
 usage: ktx-test.py KEBAB_KTX WORKDIR   (WORKDIR must not exist)
 
 Raw ASTC in KTX 1.1 and 2.0 (4x4, sRGB, 8x8), void-extent blocks of known colours (with and without the purple's
-signature, one HDR), other blocks, key-value entries, a file that is no KTX and a cut one. Where compression_tool is
-(the Mac), the same blocks as an LZFSE stream at level 0, as ImageIO writes them; elsewhere that case is skipped and
-said so.
+signature, one HDR), other blocks, key-value entries, a file that is no KTX and a cut one; Apple's chunked container
+(run 177's launch images) without an LZFS chunk, with an unknown chunk, and cut. Where compression_tool is (the Mac),
+the same blocks as an LZFSE stream at a KTX level 0, and in the container's LZFS chunks (one, and two in a row);
+elsewhere those cases are skipped and said so.
 """
 import json
 import os
@@ -50,6 +51,20 @@ def ktx2(vk, width, height, blocks):
     return head + struct.pack('<3Q', level_at, len(blocks), len(blocks)) + blocks
 
 
+def aapl(width, height, chunks, internal=0x93B0):
+    """Apple's container as run 177's files have it: HEAD (21 uint32s), FILL, the given chunks, END"""
+    head = struct.pack('<21I', 1, 0, 0, 0, internal, 0x1908, width, height, 1, 0, 1, 1, 0, 1, 1,
+                       0x55555555, 0x55555555, 0x55555555, 0x55555555, 1, 5)
+    out = b'AAPL\r\n\x1a\n' + struct.pack('<I', len(head)) + b'HEAD' + head + struct.pack('<I', 136) + b'FILL' + bytes(136)
+    for tag, body in chunks:
+        out += struct.pack('<I', len(body)) + tag + body
+    return out + struct.pack('<I', 0) + b'END '
+
+
+def lzfs(stream):
+    return (b'LZFS', struct.pack('<I', len(stream)) + stream)
+
+
 PURPLE, PURPLE2, GREY, WHITE = (0xf9, 0xc6, 0xf9), (0xb3, 0x4d, 0xb3), (0x80, 0x80, 0x80), (0xff, 0xff, 0xff)
 BLOCKS = void(*PURPLE) * 3 + void(*PURPLE2) + void(*GREY) + void(*WHITE) * 2 + other(1) + void(1, 2, 3, hdr=True)
 # 9 blocks: a 12x12 image in 4x4 blocks
@@ -66,6 +81,11 @@ CASES = [
     ('notktx.ktx', b'PNG not a ktx file at all' * 4, {'error': 'not a KTX file'}),
     ('cut.ktx', ktx1(0x93B0, 12, 12, BLOCKS)[:100], {'error': 'level 0 says'}),
     ('rgba.ktx', ktx1(0x8058, 12, 12, BLOCKS), {'error': 'not an ASTC format'}),
+    ('aapl-none.ktx', aapl(12, 12, []), {'error': 'no LZFS chunk'}),
+    ('aapl-other.ktx', aapl(12, 12, [(b'RAW ', BLOCKS)]), {'error': "a chunk 'RAW ' at 244, not known"}),
+    ('aapl-cut.ktx', aapl(12, 12, [lzfs(b'bvx2' + bytes(20) + b'bvx$')])[:250], {'error': 'run past'}),
+    ('aapl-short.ktx', aapl(12, 12, [lzfs(b'bvx2' + bytes(20) + b'bvx$')])[:270], {'error': 'says'}),
+    ('aapl-not-a-stream.ktx', aapl(12, 12, [lzfs(bytes(28))]), {'error': 'not [length][bvx... bvx$]'}),
 ]
 
 
@@ -83,7 +103,12 @@ def lzfse_case(d):
     return [('lzfse.ktx', ktx1(0x93B0, 120, 60, stream, level_bytes=len(BLOCKS) * 50),
              {'kind': 'KTX 1.1', 'stored': 'LZFSE', 'blocks': 450, 'void_ldr': 350, 'void_hdr': 50, 'other': 50,
               'sig': 200}),
-            ('lzfse-size.ktx', ktx1(0x93B0, 120, 60, stream), {'stored': 'LZFSE', 'blocks': 450, 'sig': 200})]
+            ('lzfse-size.ktx', ktx1(0x93B0, 120, 60, stream), {'stored': 'LZFSE', 'blocks': 450, 'sig': 200}),
+            ('aapl.ktx', aapl(120, 60, [lzfs(stream)]),
+             {'kind': 'AAPL', 'stored': 'LZFSE', 'blocks': 450, 'void_ldr': 350, 'void_hdr': 50, 'other': 50, 'sig': 200,
+              'top': 'f9c6f9ff'}),
+            ('aapl-two.ktx', aapl(120, 120, [lzfs(stream), lzfs(stream)]),
+             {'kind': 'AAPL', 'stored': 'LZFSE', 'blocks': 900, 'sig': 400})]
 
 
 def main():
