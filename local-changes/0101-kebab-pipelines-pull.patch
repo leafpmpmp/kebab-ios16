@@ -1,0 +1,33 @@
+diff -ruN a/bsd/dev/kebab_log_pull.c b/bsd/dev/kebab_log_pull.c
+--- a/bsd/dev/kebab_log_pull.c	2026-12-15 10:00:09.573311996 +0800
++++ b/bsd/dev/kebab_log_pull.c	2026-12-15 10:00:24.392522102 +0800
+@@ -20,6 +20,9 @@
+  * kebab 0099: LOGGET also sends hj-0019's CPU sampler file, cpu-profile.log, from the plug-in's cache folder:
+  * a path under /private/var/ ending in /m2v/cpu-profile.log or /m2v-houji-backboardd/cpu-profile.log, as the
+  * plug-in's PD telemetry rows name it. It is sent as it is, overwritten as any other file.
++ *
++ * kebab 0101: and the plug-in's pipeline journal, pipelines.log, from the same folders: a path under
++ * /private/var/ ending in /m2v/pipelines.log or /m2v-houji-backboardd/pipelines.log.
+  */
+ #include <sys/param.h>
+ #include <sys/types.h>
+@@ -62,7 +65,9 @@
+ 
+ /* kebab 0099: hj-0019's CPU sampler file, in backboardd's plug-in cache folder */
+ static const char profile_under[] = "/private/var/";
+-static const char *const profile_ends[] = { "/m2v/cpu-profile.log", "/m2v-houji-backboardd/cpu-profile.log" };
++static const char *const profile_ends[] = { "/m2v/cpu-profile.log", "/m2v-houji-backboardd/cpu-profile.log",
++    /* kebab 0101: the plug-in's pipeline journal */
++    "/m2v/pipelines.log", "/m2v-houji-backboardd/pipelines.log" };
+ 
+ static bool
+ profile_path(const char *path, size_t length)
+@@ -178,7 +183,7 @@
+ 	}
+ 	if (!under && !profile_path(path, path_length)) {
+ 		asked_wrong = "the path is not under /private/var/db/diagnostics/ or /private/var/db/uuidtext/, nor a "
+-		    "cpu-profile.log in an m2v folder under /private/var/";
++		    "cpu-profile.log or pipelines.log in an m2v folder under /private/var/";
+ 		return;
+ 	}
+ 	memcpy(asked_path, path, path_length);

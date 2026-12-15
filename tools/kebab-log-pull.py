@@ -13,10 +13,14 @@ missing ranges are printed with the request to send for each.
 
 The file goes to OUT/<its path under /private/var/db/diagnostics/ or /private/var/db/uuidtext/>, the
 layout of a .logarchive. The plug-in's CPU sampler file (kebab 0099: a path under /private/var/ ending in
-/m2v/cpu-profile.log or /m2v-houji-backboardd/cpu-profile.log) goes to OUT/cpu-profile.log. Nothing of its
-contents is printed.
+/m2v/cpu-profile.log or /m2v-houji-backboardd/cpu-profile.log) goes to OUT/cpu-profile.log, and its pipeline
+journal (kebab 0101: the same folders, pipelines.log) to OUT/pipelines.log. Nothing of their contents is printed.
 
-usage: kebab-log-pull.py LOG --path PATH --out DIR
+--from OFFSET writes only the file from that offset on (the journal is appended on every boot and never cut, so
+a run pulls only its own boot's part); OUT/<name> then starts at that offset, and the missing ranges counted
+are those after it. A size alone is asked for with "LOGGET 0 1 PATH" (a length of 0 means to the end).
+
+usage: kebab-log-pull.py LOG --path PATH --out DIR [--from OFFSET]
 """
 import argparse
 import base64
@@ -27,7 +31,8 @@ from pathlib import Path
 
 ROOTS = ('/private/var/db/diagnostics/', '/private/var/db/uuidtext/')
 PROFILE_UNDER = '/private/var/'                         # kebab 0099
-PROFILE_ENDS = ('/m2v/cpu-profile.log', '/m2v-houji-backboardd/cpu-profile.log')
+PROFILE_ENDS = ('/m2v/cpu-profile.log', '/m2v-houji-backboardd/cpu-profile.log',
+                '/m2v/pipelines.log', '/m2v-houji-backboardd/pipelines.log')     # kebab 0101
 START = re.compile(r'KEBAB LOG: (/\S+): file (\d+) bytes, ')
 END = re.compile(r'KEBAB LOG: end (/\S+): stream (\d+) bytes, sent (\d+)\.\.(\d+), (\d+) lines, crc32 ([0-9a-f]{8});(.*)$')
 DATA = re.compile(r'KEBAB LOG (\d+) ([A-Za-z0-9+/=]+)\s*$')
@@ -39,12 +44,15 @@ def main():
     parser.add_argument('log', type=Path)
     parser.add_argument('--path', required=True)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--from', dest='start', type=int, default=0)
     args = parser.parse_args()
     relative = next((args.path[len(r):] for r in ROOTS if args.path.startswith(r)), None)
     if relative is None and args.path.startswith(PROFILE_UNDER) and args.path.endswith(PROFILE_ENDS):
-        relative = 'cpu-profile.log'
+        relative = args.path.rsplit('/', 1)[1]
     if not relative or '..' in args.path.split('/'):
-        sys.exit(f'{args.path}: not under {" or ".join(ROOTS)}, nor the plug-in\'s cpu-profile.log')
+        sys.exit(f'{args.path}: not under {" or ".join(ROOTS)}, nor the plug-in\'s cpu-profile.log or pipelines.log')
+    if args.start < 0:
+        sys.exit('--from: a negative offset')
 
     pieces = {}             # stream offset -> bytes, from every request
     refusal = None          # the kernel's last refusal, shown if no request finished
@@ -102,9 +110,13 @@ def main():
 
     if total is None:
         sys.exit(f'{args.path}: no finished request in the log' + (f' (the kernel last said: {refusal})' if refusal else ''))
+    if args.start > total:
+        sys.exit(f'{args.path}: --from {args.start} is past the end ({total} bytes)')
     missing = []
-    at = 0
+    at = args.start
     for offset in sorted(pieces):
+        if offset + len(pieces[offset]) <= args.start:
+            continue
         if offset > at:
             missing.append((at, offset))
         at = max(at, offset + len(pieces[offset]))
@@ -115,13 +127,16 @@ def main():
         for low, high in missing:
             print(f'  LOGGET {low} {high - low} {args.path}')
         sys.exit(1)
-    data = bytearray(total)
+    data = bytearray(total - args.start)
     for offset, piece in pieces.items():
-        data[offset:offset + len(piece)] = piece
+        if offset + len(piece) <= args.start:
+            continue
+        cut = max(0, args.start - offset)
+        data[offset + cut - args.start:offset + len(piece) - args.start] = piece[cut:]
     target = args.out / relative
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(bytes(data))
-    print(f'{args.path}: {total} bytes -> {target}')
+    print(f'{args.path}: {total - args.start} bytes ({args.start}..{total}) -> {target}')
 
 
 if __name__ == '__main__':
