@@ -6747,6 +6747,65 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - The launch images are not the purple. Today's render writes plain white (Safari's light launch screen); the setup days' wrote plain black. So the plan's second outcome: the purple textures come from elsewhere. Run 175's reading (the stored images carry the setup day's purple) is wrong as to content.
     - The purple textures are not these files uploaded: none of the files is 846 × 1827 (that is 0.752 × 1125 by 0.75 × 2436), and `f9c6f9` is grey 248 under 20 % magenta, not white. Their timing (made in the second each file was written, run 176) still ties them to SplashBoard's work at that moment, so most likely they are another image drawn then, sized for the screen's cards, not the file.
   - **Next, to be asked:** find which image an 846 × 1827 texture is and where its pixels come from. One way: the plug-in's journal names, for each new texture of that size, the process that made it and how it was filled (an upload from memory, a copy, or a render), and checks the first upload's bytes for the signature before the GPU touches them. That is a plug-in build, so asked first. Scene snapshots stay unread.
+- **Plan: hj-0029 and run 178, where the 846 × 1827 pictures come from** (owner: "Yes, plan it", 2026-12-15; read-only: run 176's console and journal, runs 175–177's listings, iOS 16.7.16's QuartzCore, SpringBoard, SpringBoardFoundation and ImageIO in the Mac's extracted shared cache, houji's frontend and frame trace). Nothing built.
+  - **What is known:**
+    - Every purple texture is an `ASTC_4x4_LDR` picture of 846 × 1827. Quartz Core in backboardd wraps it with `newTextureWithBytesNoCopy:` over memory that arrives already filled (runs 172–176). Its blocks are flat, opaque `f9c6f9` or `b34db3`.
+    - 846 × 1827 is the screen's 375 × 812 points at three quarters, rounded up to whole points (282 × 609), times 3: a picture sized for a card.
+    - Read another way, the two colours are what a black dimming layer gives at 20 % over grey 248 (`c6c6c6`) and at 40 % over grey 128 (`4d4d4d`) if its black comes out opaque magenta: (51, 0, 51) and (102, 0, 102) added. That is the same arithmetic as before; it says what to look for in a render: a dimming draw whose colour is magenta.
+    - Nothing in the SplashBoard folders points to them. The files small enough to be flat pictures are launch images and their downscaled copies (run 177 read Safari's: 1125 × 2436 and 788 × 1706). Safari's scene snapshots are 68 to 101 KB, pictures with content (not read).
+    - **Not our CPU scaler.** In run 176 SpringBoard made 11 scaler transfers (the kernel's `KEBAB SCALER COLOUR` lines, 0085): 1125 × 2436 to 282 × 609, 94 × 203 and 787 × 1705. None went to 846 × 1827 and none has the signature: the wallpaper `73abfe`, greys and near-blacks.
+    - **Who can draw them.** Only backboardd gets a GPU device on our port (`NativeAdrenoMetal.clients`). So a card picture is drawn either by backboardd's render server for another process (a snapshot render through our plug-in) or on the CPU in that process. iOS has both paths:
+      - QuartzCore offers `CARenderServerSnapshot`, and SpringBoard has `createIOSurfaceWithContextIds:count:frame:`.
+      - SpringBoardFoundation renders materials and dimmed wallpapers (`renderTreatedWallpaperImage:needsLuminanceTreatment:needsDimmingTreatment:…`) through a `CARenderer` over `MTLCreateSystemDefaultDevice()`, which is nil outside backboardd here.
+      - QuartzCore also carries a software renderer (`CA::OGL::SWContext`), which real iPhones do not need for this. Its sampler for an incomplete texture writes opaque white, not magenta (read on the Mac).
+    - The plug-in runs only in backboardd, so it cannot name the process that encoded a picture. It can say whether the bytes reached backboardd from another process, and whether backboardd's GPU drew something of that size just before.
+  - **hj-0029 (plug-in, a diagnostic build: `build-metal.py --gpu-source-trace`, `HOUJI_GPU_SOURCE_TRACE`; needs the frame trace, the ASTC trace and the ASTC check; backboardd only; nothing in it changes a result):**
+    - **`Q` lines: how each ASTC texture's bytes arrived.** One for each of the first 64 textures made over memory, after their `A new` and `A check` lines:
+      - the memory's region, from `mach_vm_region_recurse_64` on backboardd's own task: its start and size, the texture's offset in it, the allocator's tag (ImageIO, Core Animation, malloc, …), the share mode (private, copy-on-write, shared), how many maps reference its object, and whether a file backs it;
+      - for a file-backed region, its path masked as `SNAPLS` masks names (UUID, HEX, `?`), with an app container named only as such;
+      - the call stack at `newTextureWithBytesNoCopy:`: up to 32 frames, each as an image name and offset (`backtrace`, `dladdr`). The frames are named on the Mac against the extracted shared cache, whose QuartzCore keeps its local symbols (14,993).
+    - **`S` lines: surfaces of the watched size.** One for each IOSurface texture made at 846 × 1827: its IOSurface ID (the number the kernel's scaler lines use), pixel format code, planes, row bytes and allocation size, and the call stack.
+    - **`G` lines: what backboardd's GPU did just before.**
+      - A ring keeps the last 4,096 encoders (render, blit, compute). Each entry has its time and command buffer; its colour attachments (object number, size, format, kind, IOSurface ID) with their load and store actions; the first 8 textures it sampled (number, size, format); and for a blit, each copy's source and destination.
+      - The ring's entries from the 5 s before go into the journal when an ASTC texture is made at 846 × 1827, or when its check finds the signature in most of its void-extent blocks.
+      - Each entry is written at most once; at most 32 dumps and 40,000 lines.
+    - **Trace windows on the watched size:** a render pass whose colour attachment is 846 × 1827 opens a frame-trace window at once, at most 16 windows. The window uses hj-0026's machinery: the pass's draws, pipelines, bytes and sampled textures, and copies before and after it with their colour statistics. The time-armed windows are off in this build.
+    - **`ACCEL?`:** a row `SQ q<Q lines> s<S lines> g<dumps>/<G lines> w<windows> r<ring entries>`.
+    - Only sizes, formats, object numbers, counts, mean colours and offsets into Apple's libraries leave the phone; no picture.
+  - **Host tests:**
+    - **The region and stack reader, on the Mac** (the same C++ helper in a macOS test program), with mutants:
+      - memory tagged as ImageIO's or Core Animation's is named so;
+      - a memory entry mapped twice reads as shared with two references, and a copy-on-write copy reads so;
+      - a mapped file reads as file-backed, its path masked (a UUID-named folder);
+      - the stack names the test's own functions, checked with `nm`.
+    - **The ring and the windows** (Rust, `bridge/NativeSourceTrace.rs`, through the runtime on lavapipe as hj-0026's were), with mutants:
+      - entries kept, and overwritten after 4,096; the 5-second cut; no entry written twice; the caps;
+      - a pass into an 846 × 1827 texture opens a window when none is due, and no window opens by time.
+    - **`check.py`,** with mutants:
+      - off by default; refuses to build without the other three switches; backboardd only;
+      - hooks at texture creation (after the existing ones), encoder creation, sampling and blits; the caps;
+      - no Apple function patched or interposed.
+    - **`tools/kebab-source-trace.py JOURNAL --dsc DIR`** (run on the Mac), with its own test on a made journal. For each purple texture it prints:
+      - how its bytes arrived, and its stack with symbols;
+      - the GPU work in the seconds before (renders of the watched size first);
+      - any window's verdict from `kebab-frame-trace.py`.
+  - **Build:**
+    - plug-in 28 (`--lto --gpu-frame-trace --gpu-astc-trace --gpu-astc-check --gpu-source-trace`, against `m2v-hj0023`), owner module 28, overlay generation 29, ADTs;
+    - images 178a (staging) and 178b on kernel 137, so `SNAPLS` is there;
+    - the image script is written whole, and its stage record is checked against the overlay's (run 172's lesson).
+  - **Run 178 (asked; the owner present, on the home network):**
+    1. 178a stages generation 29; 178b boots, and the owner unlocks. `SNAPLS`.
+    2. In Safari: a plain page. Then the app switcher with Safari's card pushed left (leaving Safari takes a new snapshot, as at 17:12:32 in run 176). Then Safari's tab overview. A `FBCOLOR?` reading in each.
+    3. `SNAPLS` and `ACCEL?` (`SQ`, `AK`, `TR`). Then the journal from this boot's start (its size taken before leaving the base image), and back on `p133g24l6d1c2b`.
+  - **What each answer leads to:**
+    - **backboardd drew an 846 × 1827 picture with the signature:** the window names the draw that adds it and its inputs. Next, that draw is replayed on the phone's self-test, lavapipe and Apple's GPU, then fixed.
+    - **It drew one clean, yet the ASTC picture made from it is purple:** the picture is read wrongly between our GPU and the process that encodes it (before the GPU finished, or as another format). Next is that hand-over: the surface's readiness, as 0085 checked for the scaler, and its format.
+    - **No render of that size came before, and the bytes came from another process:** the picture was drawn on the CPU in a process without a device. Next:
+      - a kernel lookup naming the process that shares the memory (a new kind of read, asked separately);
+      - that process's renderer, read on the Mac (QuartzCore's software renderer, SpringBoardFoundation's `CARenderer` without a device).
+    - **The bytes come from a file that backboardd maps:** the masked path names where the purple is stored. Next is moving it aside, as run 176 did for Safari's launch images.
+  - **Considered:** giving SpringBoard a device by adding it to `NativeAdrenoMetal.clients`. That would show whether the CPU path is the cause, but it changes the code under study and puts our plug-in in a second process. It is kept for after this run, if the CPU path is the answer.
+  - **Risk:** low. It is the same kind of diagnostic build as runs 171–173 (copies, checks and journal lines in backboardd); reading the region facts and stacks touches only backboardd's own memory. A fault would end backboardd, which iOS restarts (run 174), or panic, after which the phone boots the same image.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
