@@ -32,9 +32,11 @@ def method(m, head):
 
 
 def switched(m):
-    """Spans of `#if HOUJI_GPU_ASTC_TRACE` to its `#endif`: (start, end, bad), bad if unclosed or with #else or #if inside."""
+    """Spans of `#if HOUJI_GPU_ASTC_TRACE` to its `#endif`: (start, end, bad), bad if unclosed or with #else or #if inside.
+    kebab hj-0028: also `#if HOUJI_GPU_ASTC_CHECK`, where the check cannot be built without the trace (its #error)."""
     spans = []
-    for x in re.finditer(r'^#if HOUJI_GPU_ASTC_TRACE\n', m, re.M):
+    head = r'^#if HOUJI_GPU_ASTC_(TRACE|CHECK)\n' if '#if HOUJI_GPU_ASTC_CHECK && !HOUJI_GPU_ASTC_TRACE\n#error ' in m else r'^#if HOUJI_GPU_ASTC_TRACE\n'
+    for x in re.finditer(head, m, re.M):
         end = re.compile(r'^#endif\b', re.M).search(m, x.end())
         stop = end.start() if end else len(m)
         inner = re.compile(r'^#(if|else|elif)', re.M).search(m, x.end(), stop)

@@ -1,0 +1,905 @@
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/astc_read.ll b/graphics/metal/AdrenoMetal/bridge/astc_read.ll
+--- a/graphics/metal/AdrenoMetal/bridge/astc_read.ll	1970-01-01 08:00:00.000000000 +0800
++++ b/graphics/metal/AdrenoMetal/bridge/astc_read.ll	2026-12-15 14:26:52.777513908 +0800
+@@ -0,0 +1,60 @@
++; kebab hj-0028: the ASTC check's reader (NativeAstcCheck.rs). Each thread of the grid reads texel origin + gid * step of
++; texture 0, each axis clamped to last, and stores it into buffer 0 as a float4, in rows of the grid. Buffer 1 holds six
++; words: origin x, origin y, step x, step y, last x, last y.
++; The runtime's own read (metal2vulkan-runtime src/tests/ycbcr_device.rs, READ), with an origin, a step and a clamp; AIR
++; text for llvm-as, assembled by the build into NMB_ASTC_READ_AIR.
++source_filename = "astc_read.metal"
++
++define void @read_grid(ptr addrspace(1) %t, ptr addrspace(1) noalias %out, ptr addrspace(1) noalias %p, <2 x i32> %gid, <2 x i32> %size) {
++entry:
++  %ox = load i32, ptr addrspace(1) %p, align 4
++  %p1 = getelementptr inbounds i32, ptr addrspace(1) %p, i64 1
++  %oy = load i32, ptr addrspace(1) %p1, align 4
++  %p2 = getelementptr inbounds i32, ptr addrspace(1) %p, i64 2
++  %sx = load i32, ptr addrspace(1) %p2, align 4
++  %p3 = getelementptr inbounds i32, ptr addrspace(1) %p, i64 3
++  %sy = load i32, ptr addrspace(1) %p3, align 4
++  %p4 = getelementptr inbounds i32, ptr addrspace(1) %p, i64 4
++  %mx = load i32, ptr addrspace(1) %p4, align 4
++  %p5 = getelementptr inbounds i32, ptr addrspace(1) %p, i64 5
++  %my = load i32, ptr addrspace(1) %p5, align 4
++  %x = extractelement <2 x i32> %gid, i64 0
++  %y = extractelement <2 x i32> %gid, i64 1
++  %x1 = mul i32 %x, %sx
++  %x2 = add i32 %x1, %ox
++  %xc = icmp ult i32 %x2, %mx
++  %x3 = select i1 %xc, i32 %x2, i32 %mx
++  %y1 = mul i32 %y, %sy
++  %y2 = add i32 %y1, %oy
++  %yc = icmp ult i32 %y2, %my
++  %y3 = select i1 %yc, i32 %y2, i32 %my
++  %c0 = insertelement <2 x i32> zeroinitializer, i32 %x3, i64 0
++  %c = insertelement <2 x i32> %c0, i32 %y3, i64 1
++  %s = tail call ptr addrspace(2) @air.get_read_sampler()
++  %r = tail call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x i32> %c, <2 x i32> zeroinitializer, i32 0, i32 1)
++  %v = extractvalue { <4 x float>, i8 } %r, 0
++  %w = extractelement <2 x i32> %size, i64 0
++  %row = mul i32 %y, %w
++  %i = add i32 %row, %x
++  %j = zext i32 %i to i64
++  %q = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i64 %j
++  store <4 x float> %v, ptr addrspace(1) %q, align 16
++  ret void
++}
++
++declare ptr addrspace(2) @air.get_read_sampler()
++declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
++
++!air.kernel = !{!0}
++!air.version = !{!30}
++!air.language_version = !{!31}
++!0 = !{ptr @read_grid, !1, !2}
++!1 = !{}
++!2 = !{!3, !4, !5, !6, !7}
++!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<float, read>", !"air.arg_name", !"t"}
++!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
++!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"p"}
++!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}
++!7 = !{i32 4, !"air.threads_per_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"size"}
++!30 = !{i32 2, i32 8, i32 0}
++!31 = !{!"Metal", i32 4, i32 0, i32 0}
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeAstcBlocks.rs b/graphics/metal/AdrenoMetal/bridge/NativeAstcBlocks.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeAstcBlocks.rs	1970-01-01 08:00:00.000000000 +0800
++++ b/graphics/metal/AdrenoMetal/bridge/NativeAstcBlocks.rs	2026-12-15 14:23:25.637308573 +0800
+@@ -0,0 +1,291 @@
++// SPDX-License-Identifier: MIT
++//! kebab hj-0028: ASTC 4x4 blocks classed as a decoder of the LDR profile must class them, without decoding their texels,
++//! and the statistics of the ASTC check (NativeAstcCheck.rs). The rules are the Khronos Data Format Specification's ASTC
++//! chapter (the 2D block modes, void-extent blocks and illegal encodings), as the reference codec astcenc reads them
++//! (`decode_block_mode_2d`, `physical_to_symbolic`). No GPU and no runtime here, so the host test runs this file alone.
++
++/// What a block is, to a decoder of the LDR profile.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Class {
++    /// A void-extent block of the LDR form: one colour, its four UNORM16 channels stated in the block.
++    VoidLdr = 0,
++    /// A void-extent block of the HDR form (FP16 channels): the error colour in the LDR profile.
++    VoidHdr = 1,
++    /// A void-extent block whose reserved bits are not both 1, or with an extent whose low end is not below its high end.
++    VoidBad = 2,
++    /// A reserved block mode (an all-zero block is one).
++    Reserved = 3,
++    /// A block mode the 4 x 4 block cannot hold, or fields the specification calls illegal.
++    Invalid = 4,
++    /// A well-formed block with an HDR endpoint mode: the error colour in the LDR profile.
++    Hdr = 5,
++    /// A well-formed LDR block.
++    Valid = 6,
++}
++
++pub const CLASSES: usize = 7;
++
++impl Class {
++    /// Whether a decoder of the LDR profile decodes the block to the error colour.
++    pub fn error(self) -> bool {
++        !matches!(self, Class::VoidLdr | Class::Valid)
++    }
++}
++
++/// `count` bits of the block from bit `start`, the block read as a little-endian 128-bit number.
++fn bits(block: &[u8; 16], start: u32, count: u32) -> u32 {
++    if count == 0 {
++        return 0;
++    }
++    ((u128::from_le_bytes(*block) >> start) & ((1u128 << count) - 1)) as u32
++}
++
++/// The bits an integer sequence of `count` values takes at quantisation method `method`: 0 to 11 the weights' (2, 3, 4, 5,
++/// 6, 8, 10, 12, 16, 20, 24 and 32 levels), 12 to 20 the colours' further ones (40 to 256 levels).
++fn sequence_bits(count: u32, method: usize) -> u32 {
++    // (bits, a trit, a quint) of each method
++    const METHODS: [(u32, bool, bool); 21] = [
++        (1, false, false), (0, true, false), (2, false, false), (0, false, true), (1, true, false), (3, false, false),
++        (1, false, true), (2, true, false), (4, false, false), (2, false, true), (3, true, false), (5, false, false),
++        (3, false, true), (4, true, false), (6, false, false), (4, false, true), (5, true, false), (7, false, false),
++        (5, false, true), (6, true, false), (8, false, false),
++    ];
++    let (b, trit, quint) = METHODS[method];
++    count * b + if trit { (8 * count + 4) / 5 } else if quint { (7 * count + 2) / 3 } else { 0 }
++}
++
++/// A 2D block mode's weight grid: (columns, rows, two planes, the weights' quantisation method), or None for a reserved
++/// mode. The void-extent mode is the caller's.
++fn weight_grid(mode: u32) -> Option<(u32, u32, bool, usize)> {
++    let mut range = (mode >> 4) & 1;
++    let mut high = (mode >> 9) & 1;
++    let mut dual = (mode >> 10) & 1;
++    let a = (mode >> 5) & 3;
++    let (columns, rows);
++    if mode & 3 != 0 {
++        range |= (mode & 3) << 1;
++        let b = (mode >> 7) & 3;
++        match (mode >> 2) & 3 {
++            0 => (columns, rows) = (b + 4, a + 2),
++            1 => (columns, rows) = (b + 8, a + 2),
++            2 => (columns, rows) = (a + 2, b + 8),
++            _ if mode & 0x100 != 0 => (columns, rows) = ((b & 1) + 2, a + 2),
++            _ => (columns, rows) = (a + 2, (b & 1) + 6),
++        }
++    } else {
++        if (mode >> 2) & 3 == 0 {
++            return None;
++        }
++        range |= ((mode >> 2) & 3) << 1;
++        let b = (mode >> 9) & 3;
++        match (mode >> 7) & 3 {
++            0 => (columns, rows) = (12, a + 2),
++            1 => (columns, rows) = (a + 2, 12),
++            2 => {
++                (columns, rows) = (a + 6, b + 6);
++                (dual, high) = (0, 0);
++            }
++            _ => match a {
++                0 => (columns, rows) = (6, 10),
++                1 => (columns, rows) = (10, 6),
++                _ => return None,
++            },
++        }
++    }
++    Some((columns, rows, dual != 0, (range - 2 + 6 * high) as usize))
++}
++
++/// The block's class.
++pub fn classify(block: &[u8; 16]) -> Class {
++    let mode = bits(block, 0, 11);
++    if mode & 0x1ff == 0x1fc {
++        if bits(block, 10, 2) != 3 {
++            return Class::VoidBad;
++        }
++        let (s0, s1, t0, t1) = (bits(block, 12, 13), bits(block, 25, 13), bits(block, 38, 13), bits(block, 51, 13));
++        let everywhere = s0 == 0x1fff && s1 == 0x1fff && t0 == 0x1fff && t1 == 0x1fff;
++        if !everywhere && (s0 >= s1 || t0 >= t1) {
++            return Class::VoidBad;
++        }
++        return if mode & 0x200 != 0 { Class::VoidHdr } else { Class::VoidLdr };
++    }
++    let Some((columns, rows, dual, method)) = weight_grid(mode) else {
++        return Class::Reserved;
++    };
++    let weights = columns * rows * if dual { 2 } else { 1 };
++    if columns > 4 || rows > 4 || weights > 64 {
++        return Class::Invalid;
++    }
++    let weight_bits = sequence_bits(weights, method);
++    if !(24..=96).contains(&weight_bits) {
++        return Class::Invalid;
++    }
++    let partitions = bits(block, 11, 2) + 1;
++    if dual && partitions == 4 {
++        return Class::Invalid;
++    }
++    // Below the weights (which fill the block from its top bit down): the CEMs' high bits, then a dual plane's 2 bits.
++    let mut below = 128 - weight_bits;
++    let mut modes = [0u32; 4];
++    let header;
++    if partitions == 1 {
++        modes[0] = bits(block, 13, 4);
++        header = 17;
++    } else {
++        header = 29;
++        let low = bits(block, 23, 6);
++        let selector = low & 3;
++        if selector == 0 {
++            modes = [low >> 2; 4];
++        } else {
++            let extra = 3 * partitions - 4;
++            below -= extra;
++            let all = low | (bits(block, below, extra) << 6);
++            for i in 0..partitions {
++                let class = selector - 1 + ((all >> (2 + i)) & 1);
++                modes[i as usize] = class * 4 + ((all >> (2 + partitions + 2 * i)) & 3);
++            }
++        }
++    }
++    if dual {
++        below -= 2;
++    }
++    let modes = &modes[..partitions as usize];
++    let values: u32 = modes.iter().map(|m| 2 * ((m >> 2) + 1)).sum();
++    if values > 18 {
++        return Class::Invalid;
++    }
++    // The colours need at least the bits of the 6-level method (13 bits for 5 values).
++    if sequence_bits(values, 4) > below.saturating_sub(header) {
++        return Class::Invalid;
++    }
++    if modes.iter().any(|m| matches!(m, 2 | 3 | 7 | 11 | 14 | 15)) {
++        return Class::Hdr;
++    }
++    Class::Valid
++}
++
++/// A void-extent block's colour as 8-bit codes: each UNORM16 channel's nearest code.
++pub fn void_colour(block: &[u8; 16]) -> [u8; 4] {
++    let mut c = [0u8; 4];
++    for (i, code) in c.iter_mut().enumerate() {
++        let v = u32::from(u16::from_le_bytes([block[8 + 2 * i], block[9 + 2 * i]]));
++        *code = ((v * 255 + 32767) / 65535) as u8;
++    }
++    c
++}
++
++/// A decoded float to its nearest 8-bit code.
++pub fn code(v: f32) -> u8 {
++    (v.clamp(0.0, 1.0) * 255.0).round() as u8
++}
++
++/// An 8-bit sRGB code as the linear code a read of an sRGB texture gives.
++fn linear(c: u8) -> u8 {
++    let v = f32::from(c) / 255.0;
++    code(if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) })
++}
++
++/// The purple tint's signature (FBCOLOR?'s): red and blue both at least 10 codes above green, within 10 of each other.
++pub fn signature(c: [u8; 4]) -> bool {
++    let (r, g, b) = (i32::from(c[0]), i32::from(c[1]), i32::from(c[2]));
++    r >= g + 10 && b >= g + 10 && (r - b).abs() <= 10
++}
++
++/// The error colour: opaque magenta.
++pub fn magenta(c: [u8; 4]) -> bool {
++    c == [255, 0, 255, 255]
++}
++
++fn near(a: [u8; 4], b: [u8; 4]) -> bool {
++    a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1)
++}
++
++/// One texture's check, as the frontend reads it (NativeMetalObjects.h mirrors it). Colours are 8-bit codes summed.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct NmbAstcCheck {
++    /// Blocks by `Class`.
++    pub classes: [u64; CLASSES],
++    /// Blocks copied through an image of the device's that came back other than the memory holds them.
++    pub differ: u64,
++    /// The first block row with such a block (u64::MAX: none), and the last.
++    pub differ_first: u64,
++    pub differ_last: u64,
++    /// The void-extent LDR blocks' own colours (the stored picture), and how many have the signature.
++    pub stored: [u64; 4],
++    pub stored_signature: u64,
++    /// Their centres as the GPU read them, how many have the signature, and how many are not their colour.
++    pub at_void: [u64; 4],
++    pub at_void_signature: u64,
++    pub void_mismatch: u64,
++    /// The valid LDR blocks' centres as the GPU read them, how many have the signature, and how many are opaque magenta.
++    pub at_valid: [u64; 4],
++    pub at_valid_signature: u64,
++    pub valid_magenta: u64,
++    /// Blocks the LDR profile decodes to the error colour whose centre is not opaque magenta, and all centres that are.
++    pub error_other: u64,
++    pub magenta: u64,
++    /// Microseconds: the GPU's work (submitted to completed), and the CPU's classing.
++    pub gpu_us: u64,
++    pub cpu_us: u64,
++}
++
++fn add(sum: &mut [u64; 4], c: [u8; 4]) {
++    for (s, v) in sum.iter_mut().zip(c) {
++        *s += u64::from(v);
++    }
++}
++
++/// Tally `across` x `rows` blocks of `memory` (rows `row` bytes apart) into `out`, with `back` (the same blocks copied
++/// through the device's image, rows `across` x 16 bytes apart; None: not copied) and `centres` (each block's centre texel
++/// as the GPU read it, four floats a block, in rows of `across`). `srgb`: the texture reads its colours as sRGB.
++pub fn tally(out: &mut NmbAstcCheck, memory: &[u8], row: usize, across: usize, rows: usize, back: Option<&[u8]>, centres: &[f32], srgb: bool) {
++    out.differ_first = u64::MAX;
++    for y in 0..rows {
++        for x in 0..across {
++            let at = y * row + x * 16;
++            let block: &[u8; 16] = memory[at..at + 16].try_into().unwrap();
++            if let Some(back) = back {
++                let to = (y * across + x) * 16;
++                if back[to..to + 16] != block[..] {
++                    out.differ += 1;
++                    out.differ_first = out.differ_first.min(y as u64);
++                    out.differ_last = y as u64;
++                }
++            }
++            let class = classify(block);
++            out.classes[class as usize] += 1;
++            let i = (y * across + x) * 4;
++            let read = [code(centres[i]), code(centres[i + 1]), code(centres[i + 2]), code(centres[i + 3])];
++            if magenta(read) {
++                out.magenta += 1;
++            }
++            match class {
++                Class::VoidLdr => {
++                    let stored = void_colour(block);
++                    add(&mut out.stored, stored);
++                    out.stored_signature += u64::from(signature(stored));
++                    add(&mut out.at_void, read);
++                    out.at_void_signature += u64::from(signature(read));
++                    let want = if srgb { [linear(stored[0]), linear(stored[1]), linear(stored[2]), stored[3]] } else { stored };
++                    out.void_mismatch += u64::from(!near(read, want));
++                }
++                Class::Valid => {
++                    add(&mut out.at_valid, read);
++                    out.at_valid_signature += u64::from(signature(read));
++                    out.valid_magenta += u64::from(magenta(read));
++                }
++                _ => out.error_other += u64::from(!magenta(read)),
++            }
++        }
++    }
++}
++
++/// A sum of `count` colours as their mean, `rrggbbaa`, or `-` for none.
++pub fn mean(sum: [u64; 4], count: u64) -> String {
++    if count == 0 {
++        return "-".into();
++    }
++    sum.iter().map(|s| format!("{:02x}", (s + count / 2) / count)).collect()
++}
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeAstcCheck.rs b/graphics/metal/AdrenoMetal/bridge/NativeAstcCheck.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeAstcCheck.rs	1970-01-01 08:00:00.000000000 +0800
++++ b/graphics/metal/AdrenoMetal/bridge/NativeAstcCheck.rs	2026-12-15 14:26:37.484763462 +0800
+@@ -0,0 +1,301 @@
++// SPDX-License-Identifier: MIT
++//! kebab hj-0028: the ASTC check (the frontend calls it only under `HOUJI_GPU_ASTC_CHECK`, in backboardd). A texture
++//! checked is read back on a command buffer of the check's own, two ways: its blocks copied through an image of the
++//! device's into a buffer (the runtime's copy of the block rows, a partial last row included), and each block's centre texel
++//! read by a kernel through the texture's decoder (`astc_read.ll`'s `read_grid`, built in from `NMB_ASTC_READ_AIR`). On the
++//! CPU its blocks are classed (NativeAstcBlocks.rs). Only counts and mean colours leave it.
++//!
++//! The startup check does the same over known blocks at the snapshots' sizes (void-extent blocks of known colours, and
++//! zero blocks, which read as the error colour), and also reads every texel of the first and the last block rows.
++
++use super::{dcache_flush, e, get, get_mut, guard, NmbDevice, NmbTexture};
++use metal2vulkan::metal::{PixelFormat, TextureUsage};
++use metal2vulkan_runtime::{
++    BlitOption, Buffer, CommandBuffer, CommandBufferStatus, CommandQueue, ComputePipelineState, Device, Origin, PipelineOptions, ResourceOptions,
++    Size, Texture, TextureDescriptor,
++};
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
++
++#[path = "NativeAstcBlocks.rs"]
++pub mod blocks;
++use blocks::NmbAstcCheck;
++
++/// The reader kernel, AIR (empty in a build without the check).
++static READ_AIR: &[u8] = include_bytes!(env!("NMB_ASTC_READ_AIR"));
++
++struct Reader {
++    queue: CommandQueue,
++    grid: ComputePipelineState,
++}
++
++/// Made at the first check; a failure is kept, so later checks give it at once.
++static READER: Mutex<Option<Result<Reader, String>>> = Mutex::new(None);
++
++fn reader(device: &Device) -> Result<Reader, String> {
++    if READ_AIR.is_empty() {
++        return Err("no ASTC read kernel in this build".into());
++    }
++    let library = device.new_library_with_compile_library(metal2vulkan::library::Library::from_air(READ_AIR).map_err(e("ASTC read AIR"))?);
++    let function = library.new_function_with_name("read_grid").map_err(e("ASTC read function"))?;
++    let grid = device.new_compute_pipeline_state_with_function(&function, &PipelineOptions::default()).map_err(e("ASTC read pipeline"))?;
++    Ok(Reader { queue: device.new_command_queue().map_err(e("ASTC queue"))?, grid })
++}
++
++fn finish(command_buffer: &CommandBuffer) -> Result<(), String> {
++    command_buffer.commit().map_err(e("ASTC commit"))?;
++    command_buffer.wait_until_completed_for(Duration::from_secs(10)).map_err(|_| "ASTC check: no completion in 10 s".to_string())?;
++    match command_buffer.status() {
++        CommandBufferStatus::Completed => Ok(()),
++        status => Err(format!("ASTC check: {status:?} {:?}", command_buffer.error())),
++    }
++}
++
++/// A kernel read: the texels `origin + gid * step`, each axis clamped to `last`, over a grid of `size` threads.
++#[derive(Clone, Copy)]
++pub struct Grid {
++    pub origin: [u32; 2],
++    pub step: [u32; 2],
++    pub last: [u32; 2],
++    pub size: [u32; 2],
++}
++
++/// What one read gives: the blocks copied through an image (rows of `across` x 16 bytes; None: not asked), the grids'
++/// texels (four floats each, in rows of the grid), and the GPU's time from commit to completion, in microseconds.
++pub struct Read {
++    pub back: Option<Vec<u8>>,
++    pub grids: Vec<Vec<f32>>,
++    pub gpu_us: u64,
++}
++
++fn bytes(buffer: &Buffer, length: u64) -> Result<&[u8], String> {
++    let contents = buffer.contents().ok_or("ASTC check: a buffer without contents")?;
++    // SAFETY: the buffer holds `length` bytes (made so here) and its command buffer completed.
++    let bytes = unsafe { std::slice::from_raw_parts(contents.as_ptr(), length as usize) };
++    dcache_flush(bytes);
++    Ok(bytes)
++}
++
++/// Read `texture` (`across` x `rows` blocks) back: its blocks through an image where `copy`, and each of `grids`.
++pub fn read(device: &Device, texture: &Texture, across: u64, rows: u64, grids: &[Grid], copy: bool) -> Result<Read, String> {
++    let mut held = READER.lock().map_err(|_| "ASTC reader poisoned".to_string())?;
++    let reader = match held.get_or_insert_with(|| reader(device)) {
++        Ok(reader) => reader,
++        Err(why) => return Err(why.clone()),
++    };
++    let (width, height) = (texture.width(), texture.height());
++    let packed = across * 16;
++    let copied = if copy {
++        let mut d = TextureDescriptor::texture_2d(texture.pixel_format(), width, height, false);
++        d.usage = TextureUsage::SHADER_READ;
++        d.resource_options = ResourceOptions::private();
++        let image = device.new_texture(&d).map_err(e("ASTC image"))?;
++        let back = device.new_buffer(packed * rows, ResourceOptions::shared()).map_err(e("ASTC copy buffer"))?;
++        Some((image, back))
++    } else {
++        None
++    };
++    let lengths: Vec<u64> = grids.iter().map(|g| u64::from(g.size[0]) * u64::from(g.size[1]) * 16).collect();
++    let outs = lengths.iter().map(|l| device.new_buffer(*l, ResourceOptions::shared())).collect::<Result<Vec<_>, _>>().map_err(e("ASTC read buffer"))?;
++    let cb = reader.queue.command_buffer().map_err(e("ASTC command buffer"))?;
++    if let Some((image, back)) = &copied {
++        let mut blit = cb.blit_command_encoder().map_err(e("ASTC blit"))?;
++        let whole = Size::new(width, height, 1);
++        blit.copy_from_texture_to_texture(texture, 0, 0, Origin::new(0, 0, 0), whole, image, 0, 0, Origin::new(0, 0, 0)).map_err(e("ASTC copy to image"))?;
++        blit.copy_from_texture_to_buffer(image, 0, 0, Origin::new(0, 0, 0), whole, back, 0, packed, packed * rows, BlitOption::None).map_err(e("ASTC copy back"))?;
++        blit.end_encoding().map_err(e("ASTC blit end"))?;
++    }
++    let mut compute = cb.compute_command_encoder().map_err(e("ASTC compute"))?;
++    compute.set_compute_pipeline_state(&reader.grid).map_err(e("ASTC set pipeline"))?;
++    compute.set_texture(Some(texture), 0).map_err(e("ASTC set texture"))?;
++    for (g, out) in grids.iter().zip(&outs) {
++        let words: Vec<u8> = [g.origin[0], g.origin[1], g.step[0], g.step[1], g.last[0], g.last[1]].iter().flat_map(|w| w.to_le_bytes()).collect();
++        compute.set_buffer(Some(out), 0, 0).map_err(e("ASTC set buffer"))?;
++        compute.set_bytes(&words, 1).map_err(e("ASTC set bytes"))?;
++        compute.dispatch_threads(Size::new(u64::from(g.size[0]), u64::from(g.size[1]), 1), Size::new(16, 16, 1)).map_err(e("ASTC dispatch"))?;
++    }
++    compute.end_encoding().map_err(e("ASTC compute end"))?;
++    let began = Instant::now();
++    finish(&cb)?;
++    let gpu_us = began.elapsed().as_micros() as u64;
++    let back = match &copied {
++        Some((_, back)) => Some(bytes(back, packed * rows)?.to_vec()),
++        None => None,
++    };
++    let mut texels = Vec::with_capacity(outs.len());
++    for (out, length) in outs.iter().zip(&lengths) {
++        texels.push(bytes(out, *length)?.as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect());
++    }
++    Ok(Read { back, grids: texels, gpu_us })
++}
++
++/// The grid of every block's centre texel (clamped into a partial last block).
++fn centres(width: u64, height: u64, across: u64, rows: u64) -> Grid {
++    Grid { origin: [2, 2], step: [4, 4], last: [width as u32 - 1, height as u32 - 1], size: [across as u32, rows as u32] }
++}
++
++/// Check `texture` (`across` x `rows` blocks over `memory`, rows `row` bytes apart) into `out`.
++pub fn check(device: &Device, texture: &Texture, memory: &[u8], across: u64, rows: u64, row: u64, out: &mut NmbAstcCheck) -> Result<(), String> {
++    let (width, height) = (texture.width(), texture.height());
++    if width.div_ceil(4) != across || height.div_ceil(4) != rows || row < across * 16 || (memory.len() as u64) < row * rows {
++        return Err("ASTC check: the texture is not its blocks'".into());
++    }
++    let read = read(device, texture, across, rows, &[centres(width, height, across, rows)], true)?;
++    let began = Instant::now();
++    *out = NmbAstcCheck::default();
++    let srgb = texture.pixel_format() == PixelFormat::ASTC4x4SRGB;
++    blocks::tally(out, memory, row as usize, across as usize, rows as usize, read.back.as_deref(), &read.grids[0], srgb);
++    out.gpu_us = read.gpu_us;
++    out.cpu_us = began.elapsed().as_micros() as u64;
++    Ok(())
++}
++
++/// One of the startup check's sizes, as the frontend reads it (NativeMetalObjects.h mirrors it).
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub struct NmbAstcStart {
++    pub width: u64,
++    pub height: u64,
++    /// Its blocks' check, as a snapshot's.
++    pub check: NmbAstcCheck,
++    /// The zero blocks among them, and the first one's centre as read, 0xrrggbbaa.
++    pub zero: u64,
++    pub zero_colour: u64,
++    /// Texels of the first and the last block rows read, those not their block's colour (the error colour for a zero
++    /// block), and of those, the ones in the last block row.
++    pub edge: u64,
++    pub edge_wrong: u64,
++    pub edge_wrong_last: u64,
++}
++
++/// The snapshots' sizes, and an odd one (hj-0027's).
++pub const SIZES: [(u64, u64); 3] = [(846, 1827), (1125, 2436), (217, 215)];
++
++/// The startup check's block at (`bx`, `by`): a void-extent block of this colour, or None for a zero block.
++pub fn known(bx: u64, by: u64) -> Option<[u8; 4]> {
++    if (bx + 3 * by) % 23 == 7 {
++        return None;
++    }
++    Some([(bx * 7 + by * 3) as u8, (bx * 5 + by * 11) as u8, (bx * 13 + by * 17 + 0x40) as u8, [0xff, 0xc0, 0x80, 0x40][((bx + by) % 4) as usize]])
++}
++
++/// The LDR void-extent block of `colour`, with no extent: everywhere that colour.
++pub fn void_block(colour: [u8; 4]) -> [u8; 16] {
++    let mut b = [0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0];
++    for (i, c) in colour.iter().enumerate() {
++        b[8 + 2 * i..10 + 2 * i].copy_from_slice(&(u16::from(*c) * 257).to_le_bytes());
++    }
++    b
++}
++
++fn texel(t: &[f32], i: usize) -> [u8; 4] {
++    [blocks::code(t[4 * i]), blocks::code(t[4 * i + 1]), blocks::code(t[4 * i + 2]), blocks::code(t[4 * i + 3])]
++}
++
++/// The startup check's blocks for a `width` x `height` texture, in rows of `across` x 16 bytes.
++pub fn known_blocks(width: u64, height: u64) -> Vec<u8> {
++    let (across, rows) = (width.div_ceil(4), height.div_ceil(4));
++    let mut memory = Vec::with_capacity((across * rows * 16) as usize);
++    for by in 0..rows {
++        for bx in 0..across {
++            memory.extend_from_slice(&known(bx, by).map_or([0; 16], void_block));
++        }
++    }
++    memory
++}
++
++/// The startup check at one size: known blocks in a buffer, the native raw texture over it, read back.
++pub fn start(device: &Device, width: u64, height: u64, out: &mut NmbAstcStart) -> Result<(), String> {
++    let blocks = known_blocks(width, height);
++    let buffer = device.new_buffer((blocks.len() as u64).next_multiple_of(16384), ResourceOptions::shared()).map_err(e("ASTC start buffer"))?;
++    let contents = buffer.contents().ok_or("ASTC start buffer not mapped")?;
++    // SAFETY: the buffer holds at least the blocks' bytes and no command buffer uses it yet.
++    let memory = unsafe { std::slice::from_raw_parts_mut(contents.as_ptr(), blocks.len()) };
++    memory.copy_from_slice(&blocks);
++    dcache_flush(memory);
++    let mut d = TextureDescriptor::texture_2d(PixelFormat::ASTC4x4LDR, width, height, false);
++    d.usage = TextureUsage::SHADER_READ;
++    d.resource_options = ResourceOptions::shared();
++    let texture = buffer.new_native_raw_astc4x4_texture(&d, width.div_ceil(4) * 16).map_err(e("ASTC start texture"))?;
++    start_read(device, &texture, &blocks, out)
++}
++
++/// Read back `texture`, which holds `known_blocks` of its size (`memory`), into `out`: the blocks' check, and every texel
++/// of the first and last block rows against its block's colour.
++pub fn start_read(device: &Device, texture: &Texture, memory: &[u8], out: &mut NmbAstcStart) -> Result<(), String> {
++    let (width, height) = (texture.width(), texture.height());
++    let (across, rows) = (width.div_ceil(4), height.div_ceil(4));
++    let last_row = (rows - 1) * 4;
++    let full = |y: u64, h: u64| Grid { origin: [0, y as u32], step: [1, 1], last: [width as u32 - 1, height as u32 - 1], size: [width as u32, h as u32] };
++    let grids = [centres(width, height, across, rows), full(0, 4.min(height)), full(last_row, height - last_row)];
++    let read = read(device, texture, across, rows, &grids, true)?;
++    *out = NmbAstcStart { width, height, ..Default::default() };
++    let began = Instant::now();
++    blocks::tally(&mut out.check, memory, (across * 16) as usize, across as usize, rows as usize, read.back.as_deref(), &read.grids[0], false);
++    out.check.gpu_us = read.gpu_us;
++    out.check.cpu_us = began.elapsed().as_micros() as u64;
++    for by in 0..rows {
++        for bx in 0..across {
++            if known(bx, by).is_none() {
++                if out.zero == 0 {
++                    out.zero_colour = u64::from(u32::from_be_bytes(texel(&read.grids[0], (by * across + bx) as usize)));
++                }
++                out.zero += 1;
++            }
++        }
++    }
++    for (g, texels, last) in [(grids[1], &read.grids[1], false), (grids[2], &read.grids[2], true)] {
++        for y in 0..u64::from(g.size[1]) {
++            for x in 0..width {
++                let got = texel(texels, (y * width + x) as usize);
++                let right = match known(x / 4, (u64::from(g.origin[1]) + y) / 4) {
++                    Some(c) => got.iter().zip(c).all(|(a, b)| a.abs_diff(b) <= 1),
++                    None => blocks::magenta(got),
++                };
++                out.edge += 1;
++                if !right {
++                    out.edge_wrong += 1;
++                    out.edge_wrong_last += u64::from(last);
++                }
++            }
++        }
++    }
++    Ok(())
++}
++
++/// kebab hj-0028: the startup check, at `SIZES` (the first `count`), into `out`. False where a read failed (the last
++/// error says why); a wrong texel is not a failure, it is in `out`.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_astc_start_check(device: *const NmbDevice, out: *mut NmbAstcStart, count: usize) -> bool {
++    guard(false, || {
++        let device = &get(device)?.0;
++        if out.is_null() {
++            return Err("ASTC start: no results".into());
++        }
++        for (i, (w, h)) in SIZES.iter().take(count).enumerate() {
++            // SAFETY: the caller's contract: `out` holds `count` results.
++            start(device, *w, *h, unsafe { &mut *out.add(i) })?;
++        }
++        Ok(true)
++    })
++}
++
++/// kebab hj-0028: check `texture`, a native raw ASTC texture over `memory` (`across` x `rows` blocks, rows `row` bytes
++/// apart), into `out`. False where it could not be read (the last error says why).
++///
++/// # Safety
++/// `memory` holds `rows` x `row` bytes, which nothing writes during the call.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_astc_check(device: *const NmbDevice, texture: *const NmbTexture, memory: *const u8, across: u64, rows: u64, row: u64,
++                                        out: *mut NmbAstcCheck) -> bool {
++    guard(false, || {
++        let (device, texture, out) = (&get(device)?.0, &get(texture)?.0, get_mut(out)?);
++        if memory.is_null() {
++            return Err("ASTC check: no memory".into());
++        }
++        // SAFETY: the caller's contract.
++        let memory = unsafe { std::slice::from_raw_parts(memory, (rows * row) as usize) };
++        check(device, texture, memory, across, rows, row, out)?;
++        Ok(true)
++    })
++}
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-15 13:00:36.000000000 +0800
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-15 14:29:03.093560087 +0800
+@@ -196,6 +196,29 @@
+                                        uint64_t chroma_bytes_per_row);
+ bool nmb_device_native_astc_copy_check(NmbDevice *);
+ NmbTexture *nmb_texture_new_native_astc4x4(NmbBuffer *, const NmbTextureDescriptor *, uint64_t bytes_per_row);
++/* kebab hj-0028: the ASTC check (NativeAstcCheck.rs, NativeAstcBlocks.rs; the frontend's HOUJI_GPU_ASTC_CHECK). Colours are
++   8-bit codes summed; classes by NativeAstcBlocks.rs's Class: void-extent LDR, void-extent HDR, void-extent bad, reserved,
++   invalid, HDR endpoints, valid. */
++typedef struct NmbAstcCheck {
++    uint64_t classes[7];
++    uint64_t differ, differ_first, differ_last;              /* blocks changed by a copy through an image; their rows */
++    uint64_t stored[4], stored_signature;                    /* void-extent LDR blocks' own colours */
++    uint64_t at_void[4], at_void_signature, void_mismatch;   /* those blocks' centres as read */
++    uint64_t at_valid[4], at_valid_signature, valid_magenta; /* valid blocks' centres as read */
++    uint64_t error_other, magenta;
++    uint64_t gpu_us, cpu_us;
++} NmbAstcCheck;
++typedef struct NmbAstcStart {
++    uint64_t width, height;
++    NmbAstcCheck check;
++    uint64_t zero, zero_colour;                              /* zero blocks; the first one's centre, 0xrrggbbaa */
++    uint64_t edge, edge_wrong, edge_wrong_last;              /* texels of the first and last block rows read; wrong */
++} NmbAstcStart;
++/* The startup check at its sizes (846x1827, 1125x2436, 217x215; the first count), into out[count]. */
++bool nmb_astc_start_check(const NmbDevice *, NmbAstcStart *out, size_t count);
++/* A native raw ASTC texture over memory (across x rows blocks, rows row bytes apart), checked into out. */
++bool nmb_astc_check(const NmbDevice *, const NmbTexture *, const uint8_t *memory, uint64_t across, uint64_t rows, uint64_t row,
++                    NmbAstcCheck *out);
+ NmbTexture *nmb_texture_new_linear(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, uint64_t bytes_per_image);
+ /* whole: a view of every level and slice as format; else levels and slices are {start, count} and kind the view's texture type. */
+ NmbTexture *nmb_texture_new_view(NmbTexture *, uint64_t format, uint64_t kind, const uint64_t levels[2], const uint64_t slices[2], bool whole);
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-15 13:00:36.000000000 +0800
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-15 14:26:58.214055423 +0800
+@@ -45,6 +45,9 @@
+ // kebab hj-0026: a trace of a few of the render server's frames, written into the pipeline journal.
+ #[path = "NativeFrameTrace.rs"]
+ mod frame_trace;
++// kebab hj-0028: the ASTC check (built in; the frontend calls it only under HOUJI_GPU_ASTC_CHECK).
++#[path = "NativeAstcCheck.rs"]
++pub mod astc_check;
+ 
+ thread_local! {
+     static LAST: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+@@ -96,6 +99,12 @@
+     }
+ }
+ 
++/// kebab hj-0028: clean and invalidate the data cache over bytes the CPU wrote for the GPU, or the GPU wrote for the CPU.
++fn dcache_flush(bytes: &[u8]) {
++    // SAFETY: the range is the slice's own.
++    unsafe { super::sys_dcache_flush(bytes.as_ptr() as *mut c_void, bytes.len()) }
++}
++
+ fn copy_out(text: &str, out: *mut c_char, size: usize) -> usize {
+     if !out.is_null() && size > 0 {
+         let n = text.len().min(size - 1);
+diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-15 13:49:15.000000000 +0800
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-15 14:33:02.631785019 +0800
+@@ -49,6 +49,9 @@
+ #ifndef HOUJI_GPU_ASTC_TRACE
+ #define HOUJI_GPU_ASTC_TRACE 0
+ #endif
++#ifndef HOUJI_GPU_ASTC_CHECK
++#define HOUJI_GPU_ASTC_CHECK 0
++#endif
+ 
+ static NmbDevice *gDevice;
+ static id gDeviceObject;
+@@ -345,6 +348,69 @@
+ }
+ }
+ #endif
++#if HOUJI_GPU_ASTC_CHECK && !HOUJI_GPU_ASTC_TRACE
++#error "HOUJI_GPU_ASTC_CHECK needs HOUJI_GPU_ASTC_TRACE: its journal and texture slots"
++#endif
++#if HOUJI_GPU_ASTC_CHECK
++// kebab hj-0028: the ASTC check (NativeAstcCheck.rs), in backboardd, the trace's process. At startup, known blocks at the
++// snapshots' sizes read back through the GPU (`A start` lines). Then the first 32 ASTC textures made over a layout's memory,
++// each read back before its maker gets it (`A check` lines): its blocks classed on the CPU, copied through an image of the
++// device's, and each block's centre read through the texture's decoder. Only counts and mean colours.
++namespace astc_check {
++static std::atomic<uint32_t> gTried;
++static std::atomic<uint64_t> gDone,gFailed,gVoid,gStoredSignature,gAtVoidSignature,gVoidMismatch,gValidMagenta,gErrorOther,gDiffer;
++static std::atomic<int> gStart;   // 0 not run, 1 every known block read right, 2 something read wrong, 3 the check failed
++typedef unsigned long long ull;
++// A sum of `count` colours as their mean, rrggbbaa, or - for none.
++static std::string mean(const uint64_t sum[4],uint64_t count) {
++ if(!count)return "-";
++ char text[12];
++ snprintf(text,sizeof text,"%02llx%02llx%02llx%02llx",(ull)((sum[0]+count/2)/count),(ull)((sum[1]+count/2)/count),(ull)((sum[2]+count/2)/count),
++  (ull)((sum[3]+count/2)/count));
++ return text;
++}
++// The blocks' classes, the copy through an image, and the colours stored and read.
++static std::string summary(const NmbAstcCheck &c) {
++ char text[360];
++ snprintf(text,sizeof text,"ve%llu veh%llu vex%llu rsv%llu inv%llu hdr%llu ok%llu cp%llu@%lld-%lld sv%s/%llu dv%s/%llu vx%llu dk%s/%llu km%llu eo%llu mag%llu g%llu c%llu",
++  (ull)c.classes[0],(ull)c.classes[1],(ull)c.classes[2],(ull)c.classes[3],(ull)c.classes[4],(ull)c.classes[5],(ull)c.classes[6],(ull)c.differ,
++  c.differ?(long long)c.differ_first:-1ll,c.differ?(long long)c.differ_last:-1ll,mean(c.stored,c.classes[0]).c_str(),(ull)c.stored_signature,
++  mean(c.at_void,c.classes[0]).c_str(),(ull)c.at_void_signature,(ull)c.void_mismatch,mean(c.at_valid,c.classes[6]).c_str(),(ull)c.at_valid_signature,
++  (ull)c.valid_magenta,(ull)c.error_other,(ull)c.magenta,(ull)(c.gpu_us/1000),(ull)(c.cpu_us/1000));
++ return text;
++}
++static void start() {
++ NmbAstcStart s[3]={};
++ if(!nmb_astc_start_check(gDevice,s,3)){gStart=3;journal(std::string("A start failed: ")+nmb_last_error());return;}
++ bool right=true;
++ for(const NmbAstcStart &r:s){
++  right=right && !r.check.void_mismatch && !r.check.error_other && !r.check.differ && !r.edge_wrong;
++  char text[480];
++  snprintf(text,sizeof text,"A start %llux%llu %s zero%llu zc%08llx edge%llu wrong%llu last%llu t%llu",(ull)r.width,(ull)r.height,summary(r.check).c_str(),
++   (ull)r.zero,(ull)r.zero_colour,(ull)r.edge,(ull)r.edge_wrong,(ull)r.edge_wrong_last,astc_trace::ms());
++  journal(text);
++ }
++ gStart=right?1:2;
++}
++// The texture in A new line #`slot`, made over `memory` with `d`: checked, at most 32 a process.
++static void check(uint32_t slot,const NmbTexture *texture,uint64_t format,const native_linear::BlockLayout &l,const void *memory,MTLTextureDescriptor *d) {
++ if(!astc_trace::gOn || gTried.fetch_add(1)>=32)return;
++ const MTLTextureSwizzleChannels sw=d.swizzle;
++ char head[120];
++ snprintf(head,sizeof head,"A check #%u f%llu %llux%llu sw%u%u%u%u u%llu",slot,(ull)format,(ull)l.width,(ull)l.height,(unsigned)sw.red,(unsigned)sw.green,
++  (unsigned)sw.blue,(unsigned)sw.alpha,(ull)d.usage);
++ NmbAstcCheck c={};
++ if(!nmb_astc_check(gDevice,texture,(const uint8_t *)memory,l.blocks.width,l.blocks.height,l.blocks.row,&c)){
++  gFailed++;
++  journal(std::string(head)+" failed: "+nmb_last_error()+" t"+std::to_string(astc_trace::ms()));
++  return;
++ }
++ gDone++;gVoid+=c.classes[0];gStoredSignature+=c.stored_signature;gAtVoidSignature+=c.at_void_signature;gVoidMismatch+=c.void_mismatch;
++ gValidMagenta+=c.valid_magenta;gErrorOther+=c.error_other;gDiffer+=c.differ;
++ journal(std::string(head)+" "+summary(c)+" t"+std::to_string(astc_trace::ms()));
++}
++}
++#endif
+ // AdrenoMetal 4d789e9: a retained wrapper alone does not mark the surface in use
+ // for IOSurface pools. Only the render server opts in; command resource owners
+ // already keep each texture/view until completion, including frontend failures.
+@@ -1985,6 +2051,10 @@
+ #if HOUJI_GPU_ASTC_TRACE
+  texture.astcTrace=astcSlot;
+ #endif
++#if HOUJI_GPU_ASTC_CHECK
++ // kebab hj-0028: checked here, made and before its maker gets it, over the memory its A new line counted.
++ if(astcSlot)astc_check::check(astcSlot,handle,layout->format,layout->block,bytes,d);
++#endif
+  static unsigned logged;if(logged++<4)NSLog(@"native-metal: raw linear texture ready fmt=%llu %llux%llu row=%llu bytes=%llu",layout->format,uint64_t(d.width),uint64_t(d.height),layout->linear.row,layout->linear.bytes);
+  return (id<MTLTexture>)texture;
+ }
+@@ -2266,6 +2336,10 @@
+   else NBLOG(@"native-metal: ASTC GPU copy check failed: %@",lastError());
+  }
+  if(cache){gJournalPath=std::string(cache)+"/pipelines.log";gJournalBegan=nowUs();}
++#if HOUJI_GPU_ASTC_CHECK
++ // kebab hj-0028: backboardd reads known ASTC blocks back through the GPU at the snapshots' sizes, into the journal.
++ if(cache && astc_trace::gOn)astc_check::start();
++#endif
+  houji_gpu_trace::start(cache);
+  houji_cpu_profile::start(cache);
+ #if HOUJI_GPU_SELF_TEST
+@@ -2484,6 +2558,16 @@
+    (unsigned long long)astc_trace::gRefusedSpan.load(),(unsigned long long)astc_trace::gOldRefused.load(),(unsigned long long)astc_trace::gMade.load(),
+    (unsigned long long)astc_trace::gMadeZero.load(),(unsigned long long)astc_trace::gBound.load(),(unsigned long long)astc_trace::gBoundZero.load());
+ #endif
++#if HOUJI_GPU_ASTC_CHECK
++ // kebab hj-0028: the ASTC check: st the startup check (0 not run, 1 right, 2 something read wrong, 3 failed); c textures
++ // checked, f failed; v void-extent blocks, vs of them stored with the signature, ds read with it, vx read other than
++ // stored; km valid blocks read magenta; eo error blocks read other than magenta; d blocks changed by the copy through an image.
++ if(astc_trace::gOn)
++  row("AK st%d c%llu f%llu v%llu vs%llu ds%llu vx%llu km%llu eo%llu d%llu",astc_check::gStart.load(),(unsigned long long)astc_check::gDone.load(),
++   (unsigned long long)astc_check::gFailed.load(),(unsigned long long)astc_check::gVoid.load(),(unsigned long long)astc_check::gStoredSignature.load(),
++   (unsigned long long)astc_check::gAtVoidSignature.load(),(unsigned long long)astc_check::gVoidMismatch.load(),
++   (unsigned long long)astc_check::gValidMagenta.load(),(unsigned long long)astc_check::gErrorOther.load(),(unsigned long long)astc_check::gDiffer.load());
++#endif
+  row("ANS hits=%llu misses=%llu entries=%llu",(unsigned long long)gAnswerHits.load(),
+      (unsigned long long)gAnswerMisses.load(),(unsigned long long)gAnswerEntries.load());
+  row("TU mode=%s flags=%s",houji_turnip::renderMode(),getenv("TU_DEBUG")?:"unset");
+diff -ruN a/tools/build-metal.py b/tools/build-metal.py
+--- a/tools/build-metal.py	2026-12-15 13:46:46.000000000 +0800
++++ b/tools/build-metal.py	2026-12-15 14:29:21.867942010 +0800
+@@ -92,11 +92,21 @@
+                         help="kebab hj-0027, diagnostic only: backboardd journals each copy through an ASTC texture layout "
+                              '(arguments and verdicts) and each ASTC texture made over such memory (its zero blocks, as made and '
+                              'at its first bind); default off')
++    parser.add_argument('--gpu-astc-check', action='store_true',
++                        help="kebab hj-0028, diagnostic only, with --gpu-astc-trace: backboardd reads known ASTC blocks back through "
++                             'the GPU at startup, and checks the first 32 ASTC textures made over a layout\'s memory (blocks classed, '
++                             'copied through an image, each block\'s centre read), into its journal; default off')
++    parser.add_argument('--astc-read-air', type=Path,
++                        help="kebab hj-0028: the ASTC check's reader kernel, AIR (bridge/astc_read.ll assembled by llvm-as)")
+     parser.add_argument('--diagnostic-fresh-pattern', choices=['green'],
+                         help='Diagnostic only: mark fresh optimized RGBA8/BGRA8 private texture patterns; not a rendering fix')
+     args = parser.parse_args()
+     if args.gpu_cpu_profile and not args.gpu_stage_trace:
+         parser.error('--gpu-cpu-profile requires --gpu-stage-trace for uptime correlation')
++    if args.gpu_astc_check and not (args.gpu_astc_trace and args.astc_read_air):
++        parser.error('--gpu-astc-check needs --gpu-astc-trace and --astc-read-air (kebab hj-0028)')
++    if args.astc_read_air and not args.gpu_astc_check:
++        parser.error('--astc-read-air without --gpu-astc-check')
+     if args.encode_thread and args.gpu_cpu_profile:
+         parser.error('--encode-thread with --gpu-cpu-profile: the sampler follows one thread (kebab hj-0021)')
+     runtime, out = args.runtime.resolve(), args.output.resolve()
+@@ -155,9 +165,16 @@
+         self_test_pack.write_bytes(b'')
+     elif not self_test_pack.read_bytes().startswith(b'kebab-self-test-pack 1 '):
+         parser.error('--gpu-self-test: not a kebab-self-test-pack 1 file')
++    # kebab hj-0028: the ASTC check's reader kernel, built into the bridge; an empty one in a build without the check.
++    astc_read = args.astc_read_air.resolve() if args.gpu_astc_check else out / 'astc-read-none.air'
++    if not args.gpu_astc_check:
++        astc_read.write_bytes(b'')
++    elif not astc_read.read_bytes().startswith(b'BC\xc0\xde'):
++        parser.error('--astc-read-air: not LLVM bitcode')
+     env = dict(os.environ, CARGO_INCREMENTAL='0', IPHONEOS_DEPLOYMENT_TARGET='16.0',
+                NMB_RUNTIME_ID=runtime_id, NMB_FIXTURE_AIR=str(args.fixture_air.resolve()),
+-               NMB_FC_AIR=str(args.function_constant_air.resolve()), NMB_SELF_TEST_PACK=str(self_test_pack))
++               NMB_FC_AIR=str(args.function_constant_air.resolve()), NMB_SELF_TEST_PACK=str(self_test_pack),
++               NMB_ASTC_READ_AIR=str(astc_read))
+     env.pop('DYLD_LIBRARY_PATH', None)
+     # kebab hj-0022: link-time optimization across metal2vulkan, its runtime and the bridge, through cargo's profile
+     # variables. No profile setting of the caller's environment reaches the build: a build without --lto is cargo's
+@@ -181,6 +198,7 @@
+               '-DHOUJI_GPU_SELF_TEST=' + str(int(bool(args.gpu_self_test))),
+               '-DHOUJI_GPU_FRAME_TRACE=' + str(int(args.gpu_frame_trace)),
+               '-DHOUJI_GPU_ASTC_TRACE=' + str(int(args.gpu_astc_trace)),
++              '-DHOUJI_GPU_ASTC_CHECK=' + str(int(args.gpu_astc_check)),
+               '-I', str(ROOT / 'graphics/include'), '-I', str(args.mesa_include.resolve())]
+     pm4 = ['xcrun', 'clang', *common, '-c', str(ROOT / 'graphics/include/AdrenoPM4.c'), '-o', str(out / 'AdrenoPM4.o')]
+     archive = target / 'aarch64-apple-ios/release/libnative_metal_bridge.a'
+@@ -220,6 +238,8 @@
+                                         passes=64, copy_bytes=96 << 20, journal_bytes=48 << 20)
+                                    if args.gpu_frame_trace else None),
+                   gpu_astc_trace=(dict(process='backboardd', copy_lines=256, texture_lines=256) if args.gpu_astc_trace else None),
++                  gpu_astc_check=(dict(process='backboardd', textures=32, start_sizes=['846x1827', '1125x2436', '217x215'],
++                                       read_air_sha256=digest(astc_read)) if args.gpu_astc_check else None),
+                   lto=dict(lto='fat', codegen_units=1) if args.lto else None,
+                   runtime_archive_sha256=digest(archive),
+                   plugin_sha256=digest(bundle / 'NativeAdrenoMetal'),

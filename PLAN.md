@@ -6378,6 +6378,68 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **Stored colours neutral, decoded ones at void-extent blocks wrong:** real snapshots sample differently from the known blocks. Their descriptors (swizzle, sRGB, view) and block classes are next.
     - **Valid blocks decoding to magenta, or many invalid ones:** the encoder's output and Turnip's decoder disagree; which blocks, set against Apple's decoder on the Mac.
     - **All clean:** the texture is innocent and the purple is made by the draw (run 171's pass 3.1: the `TimgA2Xhf_Ixrg` draw and the 86 × 86 `A8` mask after it). Next is a replay of those draws with a known texture on the phone's self-test.
+- **hj-0028 and the run 173 images built: the ASTC check** (owner: "Yes, build them", 2026-12-15). Nothing on the phone yet.
+  - **Apple's decoder, on the Mac** (`tools/host-tests/hj-0028-astc-check/apple-blocks.m`, run on the Mac Studio's M5 Max; answers in `apple-answers.bin`):
+    - `make-blocks.py` makes 22,388 blocks (seed 0x0028, reproducible): each block-mode family, the edge cases of each rule, void-extent LDR and HDR blocks with and without extents, random blocks, and 3,000 that fit the 4 × 4 grid. Apple's GPU decodes each in an `ASTC_4x4_LDR` texture; 9 bytes a block are kept (all 16 texels the error colour, all alike, the centre texel, the corner texel).
+    - Apple decodes 19,654 of them to opaque magenta. Every block the LDR profile calls an error is magenta at all 16 texels.
+    - Apple's GPU also decodes the HDR profile: 315 of the 593 blocks with HDR endpoints decode to a colour. The phone's decoder is LDR, so the test counts those blocks and does not judge them.
+  - **hj-0028** (`local-changes/hj-0028-plugin-astc-check.patch`, 905 lines, 7 files; on top of hj-0027, whose trace it needs):
+    - **The classifier** (`bridge/NativeAstcBlocks.rs`, plain Rust). Classes:
+      - void-extent: LDR, HDR, or malformed (reserved bits not 11, or an empty extent);
+      - reserved block modes;
+      - invalid by ASTC's other rules: a grid larger than 4 × 4, over 64 weights, weight bits outside 24–96, two planes with four partitions, over 18 colour values, too few colour bits;
+      - HDR endpoint modes, the error colour in the LDR profile;
+      - valid.
+    - **The tallies:**
+      - the stored void-extent colours: their mean, and how many carry the signature (red and blue at least 10 over green, within 10 of each other);
+      - the decoded centres at void-extent blocks: their mean, signature count, and how many are more than one 8-bit step from the stored colour (through the sRGB curve for an sRGB texture);
+      - the decoded centres at valid blocks: their mean, signature count, and how many are opaque magenta;
+      - error-class blocks not decoded to magenta;
+      - blocks that differ after the copy, with the first and last block rows that differ.
+    - **The reader** (`bridge/astc_read.ll`). This is a new kernel, `read_grid`, not the runtime's `read_texels` as planned. It reads a grid of texels at `origin + gid × step`, each axis clamped to `last`, through the texture's own decoder (`read`, no sampler filtering). One kernel serves both the block centres and whole block rows.
+      - Written in LLVM IR and assembled on this PC with `llvm-as` 23.1.5 (2,908 B, `03c79f72…`).
+      - Given to the build with `--astc-read-air` and built into the bridge (`NMB_ASTC_READ_AIR`). It becomes a pipeline at the first check, through `Library::from_air`; a failure to build it is kept and reported by every later check.
+    - **The check** (`bridge/NativeAstcCheck.rs`), on a command buffer of its own:
+      - the texture is copied to a private image of its own format, then to a buffer with packed rows. This exercises the runtime's block-row copy, the partial last row included;
+      - each block's centre is read;
+      - the call waits for completion, 10 s at most;
+      - on the CPU, the blocks copied back are compared with the memory, then classed and tallied.
+    - **The frontend** (`#if HOUJI_GPU_ASTC_CHECK`; `build-metal.py --gpu-astc-check`, which refuses to build without `--gpu-astc-trace` and the AIR; the frontend also has an `#error` for that case). It runs in backboardd only, where the trace is on, and writes into the journal:
+      - **At open, after the journal opens: the startup check.** Native raw textures at 846 × 1827, 1125 × 2436 and 217 × 215 over known blocks: void-extent blocks whose colour changes from block to block, and a zero block at every 23rd. One line per size: `A start WxH <the check's fields> zero<zero blocks> zc<a zero block's centre, rrggbbaa> edge<texels read in the first and last block rows> wrong<those not their block's colour> last<of them in the last block row> t<ms>`.
+      - **Each of the first 32 ASTC textures made over a layout's memory** (`newTextureWithBytesNoCopy:`), after its `A new` line: `A check #n f<format> WxH sw<swizzle> u<usage> ve<void LDR> veh<void HDR> vex<void malformed> rsv inv hdr ok cp<blocks differing>@<first>-<last row> sv<stored mean>/<signature> dv<decoded mean at void-extent>/<signature> vx<off the stored colour> dk<decoded mean at valid>/<signature> km<valid but magenta> eo<error class not magenta> mag<magenta> g<GPU ms> c<CPU ms> t<ms>`. A read that fails gives `A check #n … failed: <why>`.
+      - **`ACCEL?`:** `AK st<startup: 1 right, 2 something wrong, 3 failed> c<checked> f<failed> v<void-extent blocks> vs<stored signature> ds<decoded signature> vx km eo d<blocks differing>`.
+    - Only counts and mean colours leave the phone; no picture.
+  - **Host tests** (`tools/host-tests/hj-0028-astc-check/`, `bash test.sh HOUJI WS WORKDIR`; 39 s with the workspace already built, whose first build takes about 3 minutes):
+    - **`blocks_host.rs`** (rustc, no GPU): hand-made blocks, one or more per rule; Apple's answers for all 22,388 blocks; the tallies over hand-built reads. 22,442 checks pass.
+      - Each class against Apple: void LDR 903 (no error), void HDR 301 (all errors), void malformed 831 (all), reserved 1,454 (all), invalid 16,790 (all), HDR 593 (278 errors; counted, not judged), valid 1,516 (none).
+      - 20 mutants of the classifier and tallies, each caught. Among them: the void-extent marker, reserved bits, the extent comparison, the HDR bit, a grid case, the rows check, the weight-bit floor, two planes with four partitions, the extra CEM bits and their M bits, the 18-value limit, the colour-bit floor, the trit count, the HDR modes, the dual-plane bits, the void colour's rounding, the signature margin, the first differing row, sRGB, and magenta's alpha.
+    - **`astc_check_host.rs`, the check through the phone's runtime (m2v-hj0023) on lavapipe.** Lavapipe has no ASTC, so the runtime keeps such a texture as a carrier image of its blocks and a decoded `RGBA8` twin. The test therefore reads carrier textures written with `replace_region`, not native raw ones (which the runtime cannot make there, as hj-0027 found).
+      - The kernel's three grids over an `RGBA8` texture; the startup read at all three sizes; a snapshot-like 846 × 1827 texture (purple, neutral, valid and zero blocks) with one block changed in memory in row 456; the entry points and their refusals. 33 checks pass.
+      - 8 mutants of the check, each caught: the centre step, the last block row, the copy-back pitch, the zero colour's byte order, the size check, the grid's axes, sRGB forced on, the texel channels.
+      - On this PC the runtime's macOS-only dev-dependencies are dropped from the test copy (the offline vendor folder lacks them; the library does not use them).
+    - **`check.py`:** the wiring.
+      - Checks: the switch off by default, needing the trace, compiled out without it; backboardd only; the startup check after the journal opens; a texture checked after it is made and its slot kept, before its maker gets it, at most 32; every line into the journal; the blocks given in the bridge's order; the `AK` row.
+      - The header's two structs match the bridge's `#[repr(C)]` structs field for field. The entry points are declared alike and exported.
+      - The reader is the build's AIR, called by the kernel's name, its six words in the kernel's order. The build passes the switch and the AIR, and records what the frontend and bridge do.
+      - 29 mutants, each caught.
+    - hj-0027's `check.py` now also accepts the check's `#if HOUJI_GPU_ASTC_CHECK` blocks, but only where the `#error` ties them to the trace. It passes on the trees before and after, with its 21 mutants caught.
+  - **Plug-in 27:** `metal-kebab27`, `--lto --gpu-astc-trace --gpu-astc-check --astc-read-air`, against `m2v-hj0023`, built in 109 s.
+    - 18,524,544 B. One more import than plug-in 26 (`powf`, libSystem's, for the sRGB curve) and two more exports (`nmb_astc_check`, `nmb_astc_start_check`). The same linked libraries, Turnip and clients list, and the same two warnings.
+    - The reader is in the binary once, byte for byte.
+    - The record differs from plug-in 26's only in `gpu_astc_check` and the plug-in's and runtime archive's hashes. The runtime identity (`83081656…`) is unchanged, so the shader cache on the phone stays valid.
+    - cdhash `46cf23ee…`, SHA-256 `74c9d051…`. Record `build-records/metal-build-27.json`.
+  - **Owner module 27:** owner module 26 was rebuilt first and matched byte for byte. 68,588 B, `383e48f1…`, ValidTrustCaches port passed; Apple's three modules unchanged. Record `build-records/trust-bundle-owner27.json`.
+  - **Overlay generation 28:** only the plug-in's binary changed.
+    - Files 35,803,203 B; manifest `c4d64dde…`; stage record `b57e4b93…`; blob 11,977,384 B (`532f942d…`).
+    - On the phone: `/private/preboot/.hios-gpu-28`.
+    - 0072's host test: 591 passed.
+    - Record `build-records/gpu-overlay-28.json`.
+  - **ADTs** (`build-records/adt-gpu-overlay28.json`): normal `43850670…` (34 bytes from generation 27's), staging `6a12c423…` (70 bytes). The image script is written whole for this generation. Before building, it checked the overlay record's manifest, stage record and blob against their files; after building, it checked each tree against the record.
+  - **Images (kernel 134 unchanged, unmuted `8c7f5206…`):**
+    - **173a, staging:** `out/kebab-p134g28stage.img` (`a4d8684d…`, 87,478,272 B): 172a's arguments with the clock refreshed, blob at 0x4800000. Records `payload-p134g28stage.json`, `boot-tail-p134g28stage.json`.
+    - **173b, normal:** `out/kebab-p134g28l6d1c2b.img` (`ea2b4f67…`, 74,199,040 B): 172b's 604-byte arguments, owner module 27, generation 28. It differs from 172b only in the device tree and the owner module. Record `payload-p134g28l6d1c2b.json`.
+    - Back: `out/kebab-p133g24l6d1c2b.img` (generation 24 stays on Preboot).
+  - **Next: run 173**, as planned above.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
