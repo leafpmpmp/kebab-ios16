@@ -6514,6 +6514,35 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - The new 720 × 1560 copies have exactly the colour of an old 846 × 1827 image (`591459`). A flat image keeps its colour when it is scaled, so they were most likely scaled from a stored image, not drawn afresh. That says nothing either way about today's renders.
     - So whether today's build would draw these images purple is still open, and so is where they are kept.
   - **Next, to be asked:** find the files themselves, read-only: their names, sizes and modification dates under `Library/SplashBoard` (the system one and the apps' containers), and whatever else holds 846 × 1827 ASTC images. A date before run 167 (2026-12-14) would settle "stale". `LOGLS` lists only the diagnostics folders today, so this is a kernel change (names, sizes and dates only, no contents, UUIDs masked), asked first.
+- **Plan: 0103 and run 175, the stored snapshots' files listed with their dates** (owner: "Yes, plan it", 2026-12-15). Nothing built.
+  - **The question:** were the purple images written before run 167 (stale, made by the plug-in before hj-0023), or are they written now? Their files' dates answer it without reading them.
+  - **The reference date:** generation 24 was staged on Preboot in run 167a, the run that first booted hj-0023. The creation time of `/private/preboot/.hios-gpu-24` is that moment on the phone's own clock, so a file made before it was made under the old plug-in. The phone's clock follows real time (run 66's `LOGLS` had files from that same afternoon).
+  - **0103 (kernel 135 on 134): console `SNAPLS`.** Read-only, the same kind as `LOGLS`: folders are opened to list them; no file is opened or read.
+    - **Where:** `/private/var/mobile/Library/SplashBoard` (system apps), and `Library/SplashBoard` in each app's data container under `/private/var/mobile/Containers/Data/Application/`. Also the older `Library/Caches/Snapshots` in both places, counted when absent.
+    - **What:** every entry down to 5 levels below a root: file, folder or other; size; creation and modification time (seconds).
+      - First a header: the phone's time now, and the creation and modification times of each `.hios-gpu-<n>` folder on Preboot (nothing else from Preboot).
+      - Last, for each root: entries, files, bytes, the oldest and newest file.
+    - **Not printed:** a container is named only by its position ("app 7"), never by its folder's name; a UUID-shaped run in any name prints as `UUID`; a byte outside printable ASCII as `?`. Paths are relative to their root.
+    - **Limits:** links are never followed (each step is looked up without following, and only folders found that way are entered); 5 levels; 2,000 entries a root, 8,000 in all; a path that does not fit is reported, not cut.
+    - **Wiring** (`kebab_usb.c`): `SNAPLS\n` as command 134, run on the console's thread like `LOGLS`, then a flush. The console matches commands as text anywhere in what it receives: no existing command is part of `SNAPLS\n`, and none contains it.
+  - **Host test** (`tools/host-tests/snap-list/`):
+    - The walk, cut from the patched file, runs over a host folder tree through a small stand-in for the vnode calls (lookup without following, attributes, directory reads in Apple's `dirent` layout).
+    - The tree has the expected layout, a container without `SplashBoard`, a link to a folder outside (listed as other, not entered), a folder 7 levels deep, more entries than a limit, UUIDs in folder and file names, a name with control bytes, and a path too long.
+    - Mutants, each must fail: masking off; a 35-character UUID; links followed; one level more; either entry limit removed; a container's own name printed; the length check removed; `.` and `..` not skipped; the two times swapped.
+    - A wiring check: the command string appears once, neither contains nor is contained in another command, and is dispatched to `kebab_snap_list` and a flush.
+  - **`tools/kebab-snapls.py LOG`:** reads the last listing and prints each root's files with size, and whether each was made before or after generation 24; then the totals. Its own test on a made-up log.
+  - **Image:** `out/kebab-p135g24l6d1c2b.img`: `p133g24l6d1c2b` with kernel 135 in place of 133. The same arguments, the ADT for generation 24 (already on Preboot) and owner module 23, so no staging. Kernel 135 also carries 0102, run since run 170.
+  - **Run 175** (the owner is needed only for step 3; no `LOGGET`):
+    1. Flash, stop the previous console, boot. Generation 24 mounts and the GPU chain passes.
+    2. `SNAPLS`.
+    3. The owner opens Safari's tab overview and the app switcher, then `SNAPLS` again: whether showing them writes any file.
+    4. Back on `p133g24l6d1c2b`.
+  - **What each answer leads to:**
+    - **The purple's likely files predate run 167** (snapshot files made before `.hios-gpu-24`, beside files of today's new sizes from run 174): the images are stale, and the Display Zoom purge did not reach them. Next is removing them, a write planned and asked for separately.
+    - **Every file was made after run 167:** today's build writes the purple. Next is tracing that render (splashboardd's launch image or SpringBoard's downscale).
+    - **No snapshot files where the research says:** they are kept elsewhere, and the roots are widened.
+    - Which file holds which image cannot be told without reading it; size (a flat image compresses to very little), folder and date are the clues. If those do not settle it, a read of only the image header's width and height is the next step, asked separately.
+  - **Risk:** low. A folder listing with `LOGLS`'s calls, on the console's thread. A fault would panic, and the phone reboots into the same image.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
