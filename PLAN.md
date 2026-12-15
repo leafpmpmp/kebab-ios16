@@ -6563,6 +6563,12 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **Not yet tried on the phone:** run 175 is the first boot of a one-copy payload. If the firmware refused it, the phone would stop in the UEFI and need the buttons to reach fastboot.
   - **Image 175:** `out/kebab-p135g24l6d1c2b.img` (`a6da6635…`, 74,199,040 B): `p133g24l6d1c2b` with kernel 135 and the one-copy payload (`9d354e75…`); the same ADT (`81d2474c…`, generation 24), owner module 23 (`65b72fc6…`) and 604-byte arguments. Record `build-records/payload-p135g24l6d1c2b.json`.
   - **Run 175:** as planned, with the owner nearby for the first boot.
+- **Run 175: the image with kernel 135 and the one-copy payload never reached the kernel** (owner: "Yes, run 175", 2026-12-15, present; logs `p175a.log`, `p175b.log`).
+  - Flashed `p135g24l6d1c2b` (`a6da6635…`) at 15:54 and rebooted. In 240 s the console logged nothing from the phone, and the PC saw no phone on USB at all (neither the console nor fastboot).
+  - The owner held Power, then Volume Down and Power, and reached fastboot. Back on `p133g24l6d1c2b`: generation 24 mounted, the GPU chain passed 21 steps. Nothing but boot_b was written.
+  - **Checked since:** both images carry their payload whole at the same place (0x301070 in the image, the rest of the 0x4300000 region zero), so the packing is not at fault. UniXNU's own drivers parse no FAT; the firmware reads the payload through its FAT driver and a prebuilt `KebabRamDisk.efi` (`kebabPkg/Driver/KebabRamDiskPrebuilt`), not the source read before the build, so "why it should boot" above rested on code that is not what runs.
+  - **Two suspects left:** the firmware refused a FAT with one copy, or kernel 135 stops before its USB console (0103 adds a `kalloc_type` view, which the kernel registers at startup even though `SNAPLS` never ran). What the screen showed tells them apart: the arguments have `-v`, so a kernel that starts prints text.
+  - The one-copy change stays in `tools/kebab-payload.py` until this is settled; no image built since uses it.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
