@@ -6703,6 +6703,29 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **The new files are not purple** (a plain grey, say): the purple textures come from elsewhere. Next is finding which image the tab overview's background is.
     - **The old files decode to the purple colours:** this confirms run 175's dating with the files' own contents.
   - **Risk:** reading only. A new kind of read: launch-image files in an app's container, at most 16 files of 64 KiB.
+- **Built 0105, kernel 137 and the run 177 image** (owner: "Yes, build them", 2026-12-15). Not run.
+  - **0105** (`tools/patch-kebab-snap-get.py`, `local-changes/0105-kebab-snap-get.patch`; command 136) is as planned, with these details:
+    - files are numbered in the order read: `Library/SplashBoard`, `.kebab-old`, `.kebab-new`, in each the group folder, then `downscaled/`;
+    - each file gets a start line (number, root, masked path, size, times), `KEBAB LOG <offset>` lines from 0, and an end line with its bytes, lines, crc32 and the blanking counts; then a summary and `KEBAB SNAPGET: end`;
+    - the lines about one file leave out the bundle ID (it is in the path), so the longest fits in the console's 319-character line;
+    - a file whose size the filesystem does not give is named, not sent, as `LOGGET` refuses one;
+    - the request is cleared after use, so a move without its own `SNAPASIDE` line is refused.
+  - **Host tools:**
+    - `tools/kebab-snapget.py LOG --out DIR`: each complete file as `DIR/<n>.ktx`, and `files.json` with every file's root, masked path, times and state. Nothing of the files' contents is printed.
+    - `tools/kebab-ktx.py FILE...`: KTX 1.1 or 2.0 header, key-value entries (a value shown only if short text), level 0 raw or LZFSE (through `compression_tool`, so on the Mac), then the blocks: void-extent LDR and HDR, other, the void colours and how many carry the signature.
+  - **Host tests** (`tools/host-tests/snap-list`, now 0103 to 0105; the sending code and `file_read()` are cut from the patched file too):
+    - 18 `SNAPGET` cases (`get-test.py`): run 177's layout (new and old files, other entries, scene snapshots); only `.kebab-old`; 64 KiB and 64 KiB + 1; a link, a folder and an empty file named `.ktx`; a control byte in a name; no size given; more than 16 files; `downscaled` a link; `Library/SplashBoard` a link (alone, and beside a real `.kebab-old`); no app or two apps with the group; the line followed by more of the buffer; no network joined; a bad bundle ID; no end of line; nothing asked; asked twice; a move or a stale arming after it.
+    - Each case checks every line printed, the data lines, which files were read (never a scene snapshot or anything behind a link), the files put back by `kebab-snapget.py` against the tree's bytes with the network's name blanked, and the tree unchanged.
+    - `kebab-snapget.py` fails on a changed line, a lost line and a line given twice.
+    - 32 new mutants of the code (76 in all), each caught by what the code does.
+    - 11 new wiring mutants (31 in all): the number, the argument loop, the dispatch, and the section having no rename, write or following lookup. No other console command is found inside the line run 177 sends.
+    - `ktx-test.py`: 9 made KTX files (KTX 1.1 and 2.0, 4×4, sRGB, 8×8, a level of the wrong size, not KTX, cut, not ASTC); on the Mac, 2 more with LZFSE streams made by `compression_tool` (the level's size field compressed or not). All 11 pass there.
+  - **Kernel 137:** `kernel.macho` `255e7756…`, prelink `1cde3bd2…`, unmuted `1fcfa3bf…`. The new code's warnings are all on its allocation and free lines, the macros' usual ones; none in the wiring.
+  - **Image `out/kebab-p137g24l6d1c2b.img`** (`8e4bad61…`, 74,199,040 B):
+    - payload `6240502a…`, 67,608,576 B, two FAT copies, data from 0x102000, 469,504 B free (`build-records/payload-p137g24l6d1c2b.json`);
+    - ADT `81d2474c…`, owner module `65b72fc6…` and the 604 bytes of arguments are 133g24's;
+    - against `p135g24l6d1c2b-fat2`, the bytes that differ are all in the payload region, or the header's id.
+  - **Run 177's console lines:** `SNAPLS`, then `SNAPGET com.apple.mobilesafari`.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.

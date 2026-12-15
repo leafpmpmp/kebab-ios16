@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""kebab 0103 host test checks.
+"""kebab 0103 to 0105 host test checks.
 
 check.py OUT.txt EXPECT.json   the listing against what make-tree.py says it must be
-check.py --wiring TREE         SNAPLS's wiring (0103) and SNAPASIDE's and SNAPBACK's (0104) in the patched kebab_usb.c,
-                               kebab_log_pull.c and vfs_syscalls.c, then mutants of each
+check.py --wiring TREE         SNAPLS's wiring (0103), SNAPASIDE's and SNAPBACK's (0104) and SNAPGET's (0105) in the
+                               patched kebab_usb.c, kebab_log_pull.c and vfs_syscalls.c, then mutants of each
 """
 import json
 import re
@@ -194,17 +194,92 @@ VFS_MUTANTS_0104 = [
 ]
 
 
+GET_LOOP = ('\t\t/* kebab 0105: SNAPGET carries a bundle ID, copied out here before the buffer is re-armed */\n'
+            '\t\tfor (uint32_t i = 0; i + sizeof("SNAPGET ") - 1 <= received; i++) {\n'
+            '\t\t\tif (!memcmp(buf + i, "SNAPGET ", sizeof("SNAPGET ") - 1)) {\n'
+            '\t\t\t\tkebab_snap_get_arm(buf + i + sizeof("SNAPGET ") - 1,\n'
+            '\t\t\t\t    received - i - (uint32_t)(sizeof("SNAPGET ") - 1));\n'
+            '\t\t\t\treturn UD_SNAP_GET;\n'
+            '\t\t\t}\n'
+            '\t\t}\n')
+SENT_0105 = ['SNAPGET com.apple.mobilesafari\n']
+GET_START, GET_END = '/* ---- kebab 0105: one app', '/* ---- end of kebab 0105 ---- */'
+WRITES = ('kebab_snap_rename(', 'snap_rename_in(', 'kebab_snap_move(', 'UIO_WRITE', 'VNOP_WRITE', 'VNOP_REMOVE', 'VNOP_RENAME',
+          'vnode_setattr(', 'unlink', 'O_CREAT', 'O_TRUNC', 'FWRITE')
+
+
+def wiring_0105(usb, pull, vfs):
+    errors = []
+    defines = re.findall(r'#define (UD_\w+) (\d+)u', usb)
+    numbers = {}
+    for name, value in defines:
+        numbers.setdefault(value, []).append(name)
+    if ('UD_SNAP_GET', '136') not in defines or numbers.get('136') != ['UD_SNAP_GET']:
+        errors.append('UD_SNAP_GET is not 136 alone')
+    if usb.count(GET_LOOP) != 1 or usb.count('return UD_SNAP_GET;') != 1 or usb.count('kebab_snap_get_arm(') != 2:
+        errors.append('the SNAPGET loop, or UD_SNAP_GET returned or armed elsewhere')
+    if usb.count(GET_LOOP) == 1 and usb.index(GET_LOOP) < usb.find('return UD_SNAP_MOVE;'):
+        errors.append('the SNAPGET loop before the moves')
+    commands = re.findall(r'ud_command_seen\(buf, received, "([^"]*)"', usb) + re.findall(r'memcmp\(buf \+ i, "([^"]*)"', usb)
+    commands = [c.replace('\\n', '\n') for c in commands]
+    if commands.count('SNAPGET ') != 1:
+        errors.append('SNAPGET not once')
+    for c in commands:
+        if c != 'SNAPGET ' and any(c in s for s in SENT_0105):
+            errors.append('%r is found in a line run 177 sends' % c)
+        if c != 'SNAPGET ' and 'SNAPGET ' in c:
+            errors.append('%r holds SNAPGET' % c)
+    if usb.count('command == UD_SNAP_GET') != 1 or not re.search(
+            r'\} else if \(command == UD_SNAP_GET\) \{[^\n]*\n\t\tkebab_snap_get\(\);\n\t\tkebab_usb_log_flush\(\);\n\t\} else if', usb):
+        errors.append('the dispatch is not kebab_snap_get() and a flush')
+    for decl in ('extern void kebab_snap_get_arm(const char *text, uint32_t length);', 'extern void kebab_snap_get(void);'):
+        if usb.count(decl) != 1:
+            errors.append('no %s' % decl)
+    for head in ('void\nkebab_snap_get_arm(const char *text, uint32_t length)\n{', 'void\nkebab_snap_get(void)\n{'):
+        if pull.count('\n' + head) != 1 or pull.count('\n' + head.split('\n')[1] + '\n') != 1:
+            errors.append('%s is not defined once, not static' % head.split('(')[0].split('\n')[1])
+    if pull.count(GET_START) != 1 or pull.count(GET_END) != 1 or not pull.endswith(GET_END + '\n'):
+        errors.append('the 0105 section is not the end of kebab_log_pull.c')
+    else:
+        section = pull[pull.index(GET_START):]
+        for w in WRITES:
+            if w in section:
+                errors.append('the 0105 section has %s' % w)
+        if section.count('vnode_lookup(') != 1 or 'VNODE_LOOKUP_NOFOLLOW' not in section.split('vnode_lookup(')[1][:60]:
+            errors.append('a lookup in the 0105 section that may follow')
+    return errors
+
+
+USB_MUTANTS_0105 = [
+    ('0105 number shared', '#define UD_SNAP_GET 136u', '#define UD_SNAP_GET 135u'),
+    ('0105 a length off', 'received - i - (uint32_t)(sizeof("SNAPGET ") - 1));', 'received - i - (uint32_t)(sizeof("SNAPGET ")));'),
+    ('0105 armed as a move', 'kebab_snap_get_arm(buf + i', 'kebab_snap_move_arm(false, buf + i'),
+    ('0105 returns a move', 'return UD_SNAP_GET;', 'return UD_SNAP_MOVE;'),
+    ('0105 no flush', '\t\tkebab_snap_get();\n\t\tkebab_usb_log_flush();\n', '\t\tkebab_snap_get();\n'),
+    ('0105 wrong call', '\t\tkebab_snap_get();\n\t\tkebab_usb_log_flush();\n', '\t\tkebab_snap_move();\n\t\tkebab_usb_log_flush();\n'),
+    ('0105 a command inside the line', '"SNAPLS\\n", sizeof("SNAPLS\\n")', '"GET", sizeof("GET")'),
+]
+PULL_MUTANTS_0105 = [
+    ('0105 static get', '\nvoid\nkebab_snap_get(void)\n{', '\nstatic void\nkebab_snap_get(void)\n{'),
+    ('0105 a rename', '\tg->sent++;\n', '\tg->sent++;\n\t(void)kebab_snap_rename(w->context, w->path, w->path);\n'),
+    ('0105 a following lookup', 'if ((error = vnode_lookup(w->path, VNODE_LOOKUP_NOFOLLOW, &vp, w->context)) != 0) {\n\t\tsay("KEBAB SNAPGET',
+     'if ((error = vnode_lookup(w->path, 0, &vp, w->context)) != 0) {\n\t\tsay("KEBAB SNAPGET'),
+    ('0105 not last', GET_END + '\n', GET_END + '\n\nstatic int later;\n'),
+]
+
+
 def wiring_all(tree):
     usb = open(tree + '/bsd/dev/kebab_usb.c').read()
     pull = open(tree + '/bsd/dev/kebab_log_pull.c').read()
     vfs = open(tree + '/bsd/vfs/vfs_syscalls.c').read()
-    errors = wiring(usb, pull) + wiring_0104(usb, pull, vfs)
+    errors = wiring(usb, pull) + wiring_0104(usb, pull, vfs) + wiring_0105(usb, pull, vfs)
     if errors:
         print('wiring FAIL: ' + '; '.join(errors))
         return 1
     missed = 0
     groups = [(USB_MUTANTS, 'usb', wiring), (PULL_MUTANTS, 'pull', wiring), (USB_MUTANTS_0104, 'usb', wiring_0104),
-              (PULL_MUTANTS_0104, 'pull', wiring_0104), (VFS_MUTANTS_0104, 'vfs', wiring_0104)]
+              (PULL_MUTANTS_0104, 'pull', wiring_0104), (VFS_MUTANTS_0104, 'vfs', wiring_0104),
+              (USB_MUTANTS_0105, 'usb', wiring_0105), (PULL_MUTANTS_0105, 'pull', wiring_0105)]
     count = 0
     for mutants, where, check in groups:
         for name, old, new in mutants:

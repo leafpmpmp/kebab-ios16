@@ -1,5 +1,5 @@
 /*
- * kebab 0103 and 0104 host test: the kernel calls kebab_snap_list() and kebab_snap_move() make, done over a host folder tree by shim.c.
+ * kebab 0103 to 0105 host test: the kernel calls kebab_snap_list(), kebab_snap_move() and kebab_snap_get() make, done over a host folder tree by shim.c.
  * The tree is the folder SNAP_TREE names, standing for "/". A file's access time stands for its creation time
  * (the test sets both; nothing here opens a file, so neither changes).
  */
@@ -73,6 +73,17 @@ long shim_allocs(void);         /* allocated and not freed */
 /* kebab 0104: vfs_syscalls.c's renameat_internal(RENAME_EXCL | RENAME_NOFOLLOW_ANY) over SNAP_TREE: a link at
  * any step but the last refuses (ELOOP), a target that is there refuses (EEXIST); each call is told on stderr */
 int kebab_snap_rename(vfs_context_t context, const char *from, const char *to);
+/* kebab 0105: the file read LOGGET uses (each read told on stderr), the Wi-Fi blanking (the network's name stands as
+ * KEBABNET, its passphrase as KEBABPASS; SNAP_NO_WIFI set: no network joined) and the console's whole-line write */
+typedef char *caddr_t;
+typedef void *kauth_cred_t;
+kauth_cred_t vfs_context_ucred(vfs_context_t context);
+int vn_rdwr(int rw, vnode_t vp, caddr_t base, int len, off_t offset, int segflg, int ioflg, kauth_cred_t cred,
+    int *aresid, void *p);
+void *kebab_wifi_known_forms_make(unsigned *count);
+void kebab_wifi_known_forms_blank(const void *forms, unsigned count, uint8_t *data, uint32_t length, unsigned found[3]);
+void kebab_wifi_known_forms_free(void *forms);
+void kebab_usb_log_whole(const char *buf, size_t len);
 
 #define kalloc_data(size, flags)        shim_alloc((size), (flags))
 #define kfree_data(p, size)             shim_free((p), (size))

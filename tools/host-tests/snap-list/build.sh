@@ -1,18 +1,22 @@
 #!/bin/bash
-# kebab 0103 and 0104 host test: bash build.sh PATCHED_TREE WORKDIR (WORKDIR empty or absent). gcc, ASan/UBSan, python3.
+# kebab 0103 to 0105 host test: bash build.sh PATCHED_TREE WORKDIR (WORKDIR empty or absent). gcc, ASan/UBSan, python3.
 # Cuts the snapshot section from the patched kebab_log_pull.c and runs SNAPLS over a made folder tree (make-tree.py)
 # through kshim.h's stand-ins, checks what it prints (check.py), and runs SNAPASIDE and SNAPBACK over the trees of
-# move-test.py; then mutants of the section, each of which must fail one of them; then the wiring.
+# move-test.py, and SNAPGET over the trees of get-test.py (0105, with the sending helpers and file_read() cut too);
+# then mutants of the sections, each of which must fail one of them; then the wiring.
 set -u
 TREE="$1"; W="$2"; HERE="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$W" && [ -z "$(ls -A "$W")" ] || { echo "work dir not empty"; exit 1; }
-python3 -I - "$TREE/bsd/dev/kebab_log_pull.c" "$W/snap.inc" <<'PY' || exit 1
+python3 -I - "$TREE/bsd/dev/kebab_log_pull.c" "$W" <<'PY' || exit 1
 import sys
 t = open(sys.argv[1]).read()
-a = '/* ---- kebab 0103: the snapshot listing ---- */'
-b = '/* ---- what is sent'
-assert t.count(a) == 1 and t.count(b) == 1 and t.index(a) < t.index(b)
-open(sys.argv[2], 'w').write(t[t.index(a):t.index(b)])
+def cut(a, b, name, keep_b=False):
+    assert t.count(a) == 1 and t.count(b) == 1 and t.index(a) < t.index(b), name
+    open(sys.argv[2] + '/' + name, 'w').write(t[t.index(a):t.index(b) + (len(b) if keep_b else 0)])
+cut('/* ---- kebab 0103: the snapshot listing ---- */', '/* ---- what is sent', 'snap.inc')
+cut('/* ---- what is sent', '/* ---- the file ---- */', 'sent.inc')
+cut('static int\nfile_read(', '\treturn error != 0 ? error : residual != 0 ? EIO : 0;\n}\n', 'fileread.inc', True)
+cut('/* ---- kebab 0105: one app', '/* ---- end of kebab 0105 ---- */', 'get.inc')
 PY
 run() {  # run DIR: DIR/snap.inc built, run over a fresh tree, and checked
   gcc -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -Wno-type-limits -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -20,17 +24,19 @@ run() {  # run DIR: DIR/snap.inc built, run over a fresh tree, and checked
   python3 -I "$HERE/make-tree.py" "$1/tree" "$1/expect.json" || { echo "  tree failed"; return 1; }
   SNAP_TREE="$1/tree" "$1/test" > "$1/out.txt" 2> "$1/err.txt" || { echo "  run failed: $(head -n 2 "$1/err.txt")"; return 1; }
   python3 -I "$HERE/check.py" "$1/out.txt" "$1/expect.json" > "$1/check.log" 2>&1 || return 1
-  python3 -I "$HERE/move-test.py" "$1/test" "$1/mt" > "$1/move.log" 2>&1
+  python3 -I "$HERE/move-test.py" "$1/test" "$1/mt" > "$1/move.log" 2>&1 || return 1
+  python3 -I "$HERE/get-test.py" "$1/test" "$HERE/../../kebab-snapget.py" "$1/gt" > "$1/get.log" 2>&1
 }
-mkdir -p "$W/real" && cp "$W/snap.inc" "$W/real/"
-if run "$W/real"; then tail -n 1 "$W/real/check.log"; tail -n 1 "$W/real/move.log"; else
-  echo "FAIL"; cat "$W/real/check.log" "$W/real/move.log" 2>/dev/null | head -n 30; exit 1; fi
+INCS="snap.inc sent.inc fileread.inc get.inc"
+mkdir -p "$W/real" && for i in $INCS; do cp "$W/$i" "$W/real/"; done
+if run "$W/real"; then tail -n 1 "$W/real/check.log"; tail -n 1 "$W/real/move.log"; tail -n 1 "$W/real/get.log"; else
+  echo "FAIL"; cat "$W/real/check.log" "$W/real/move.log" "$W/real/get.log" 2>/dev/null | head -n 30; exit 1; fi
 missed=0; count=0
-mutant() {  # mutant NAME OLD NEW: OLD must appear once in snap.inc
-  local d="$W/m-$1"
+mutant() {  # mutant NAME OLD NEW [FILE]: OLD must appear once in FILE (snap.inc)
+  local d="$W/m-$1" f="${4:-snap.inc}"
   count=$((count + 1))
-  mkdir -p "$d" && cp "$W/snap.inc" "$d/"
-  python3 -I - "$d/snap.inc" "$2" "$3" <<'PY' || { echo "  mutant $1: not applied"; missed=1; return; }
+  mkdir -p "$d" && for i in $INCS; do cp "$W/$i" "$d/"; done
+  python3 -I - "$d/$f" "$2" "$3" <<'PY' || { echo "  mutant $1: not applied"; missed=1; return; }
 import sys
 t = open(sys.argv[1]).read()
 if t.count(sys.argv[2]) != 1:
@@ -38,7 +44,7 @@ if t.count(sys.argv[2]) != 1:
 open(sys.argv[1], 'w').write(t.replace(sys.argv[2], sys.argv[3]))
 PY
   if run "$d" > "$d/why.txt" 2>&1; then echo "  mutant $1: NOT caught"; missed=1; fi
-  rm -rf "$d/tree" "$d/mt"
+  rm -rf "$d/tree" "$d/mt" "$d/gt"
 }
 T=$'\t'; NL=$'\n'
 mutant uuid-off 'if (snap_uuid_at(in + i, n - i)) {' 'if (0 && snap_uuid_at(in + i, n - i)) {'
@@ -86,7 +92,43 @@ mutant asked-twice "snap_wrong = \"nothing asked\";${NL}${T}snap_bundle[0] = 0;"
 mutant asked-at-start 'static const char *snap_wrong = "nothing asked";' 'static const char *snap_wrong;'
 mutant move-put-missing "vnode_put(vp);${NL}${T}${T}if (!folder) {" "if (!folder) {"
 mutant found-not-freed 'kfree_data(w->found, MAXPATHLEN);' ';'
+# kebab 0105 (get.inc)
+G=get.inc
+mutant get-ktx-off 'memcmp(name + length - (sizeof(snapget_end) - 1), snapget_end, sizeof(snapget_end) - 1) != 0) {' '0) {' $G
+mutant get-ktx-bare 'if (length < sizeof(snapget_end) ||' 'if (length < sizeof(snapget_end) - 1 ||' $G
+mutant get-17-files 'if (g->files >= SNAPGET_FILES_MOST) {' 'if (g->files > SNAPGET_FILES_MOST) {' $G
+mutant get-stop-ignored "g->stopped = true;${NL}${T}${T}return 1;" "return 1;" $G
+mutant get-65537 '} else if (size > SNAPGET_FILE_MOST) {' '} else if (size > SNAPGET_FILE_MOST + 1) {' $G
+mutant get-65536-refused '} else if (size > SNAPGET_FILE_MOST) {' '} else if (size >= SNAPGET_FILE_MOST) {' $G
+mutant get-file-follows 'vnode_lookup(w->path, VNODE_LOOKUP_NOFOLLOW, &vp, w->context)) != 0) {' 'vnode_lookup(w->path, 0, &vp, w->context)) != 0) {' $G
+mutant get-not-regular-read "if (!file) {" "if (0) {" $G
+mutant get-size-unchecked '} else if (!sized) {' '} else if (0) {' $G
+mutant get-not-blanked 'kebab_wifi_known_forms_blank(g->forms, g->count, g->data, (uint32_t)size, found);' ';' $G
+mutant get-no-network-goes-on 'if ((g->forms = kebab_wifi_known_forms_make(&g->count)) == NULL) {' 'if ((g->forms = kebab_wifi_known_forms_make(&g->count)) == NULL && 0) {' $G
+mutant get-two-apps 'if (g->w.full || g->w.matches != 1) {' 'if (g->w.full || g->w.matches < 1) {' $G
+mutant get-find-unfollowed 'if (snap_folder_steps(w) == 0) {' 'if (snap_folder_steps(w) != ENOENT) {' $G
+mutant get-find-one-root "for (unsigned r = 0; r < SNAPGET_ROOTS; r++) {" "for (unsigned r = 0; r < 1; r++) {" $G
+mutant get-find-counted-twice "${T}${T}${T}break;${NL}" "" $G
+mutant get-downscaled-unread 'for (unsigned f = 0; f < SNAPGET_FOLDERS && !g->stopped; f++) {' 'for (unsigned f = 0; f < 1 && !g->stopped; f++) {' $G
+mutant get-steps-off "if (error == 0) {${NL}${T}${T}${T}${T}error = snap_read_folder" "if (1) {${NL}${T}${T}${T}${T}error = snap_read_folder" $G
+mutant get-missing-told '== ENOENT) {' '== -12345) {' $G
+mutant get-group-end 'snap_group_end, snapget_folders[f]);' '"", snapget_folders[f]);' $G
+mutant get-shown-shifted 'g->w.root_length = strlen(g->w.found) + 1 + strlen(g->root);' 'g->w.root_length = strlen(g->w.found) + strlen(g->root);' $G
+mutant get-crc-unset 'g->s.crc = 0xffffffffu;' ';' $G
+mutant get-nothing-printed 'g->s.to = ~0ull;' ';' $G
+mutant get-last-line-lost "if (g->s.used != 0) {" "if (0) {" $G
+mutant get-stream-carried 'memset(&g->s, 0, sizeof(g->s));' ';' $G
+mutant get-others-uncounted "g->others++;" ";" $G
+mutant get-refused-uncounted "g->refused++;${NL}${T}${T}return 0;${NL}${T}}${NL}${T}kebab_wifi" "return 0;${NL}${T}}${NL}${T}kebab_wifi" $G
+mutant get-no-put "vnode_put(vp);${NL}${T}w->path[at] = 0;${NL}${T}if (error != 0) {" "w->path[at] = 0;${NL}${T}if (error != 0) {" $G
+mutant get-path-kept "w->path[at] = 0;${NL}${T}if (error != 0) {" "if (error != 0) {" $G
+mutant get-forms-kept 'kebab_wifi_known_forms_free(g->forms);' ';' $G
+mutant get-asked-kept "${T}snapget_asked = false;${NL}" "" $G
+mutant get-wrong-kept "snapget_asked = false;${NL}${T}snap_wrong = \"nothing asked\";" "snapget_asked = false;" $G
+mutant get-arm-not-checked 'if (!snapget_asked || snap_wrong != NULL) {' 'if (!snapget_asked) {' $G
 [ "$missed" = 0 ] || { echo "FAIL: a mutant was missed"; exit 1; }
 echo "snap list host: $count mutants, each caught"
 python3 -I "$HERE/check.py" --wiring "$TREE" || exit 1
 python3 -I "$HERE/tool-test.py" "$HERE/../../kebab-snapls.py" || exit 1
+rm -rf "$W/ktx"
+python3 -I "$HERE/ktx-test.py" "$HERE/../../kebab-ktx.py" "$W/ktx" || exit 1

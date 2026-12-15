@@ -1,4 +1,4 @@
-/* kebab 0103 and 0104 host test: kshim.h's calls over the host folder tree SNAP_TREE (see kshim.h). */
+/* kebab 0103 to 0105 host test: kshim.h's calls over the host folder tree SNAP_TREE (see kshim.h). */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <fcntl.h>
@@ -67,6 +67,11 @@ vnode_getattr(vnode_t vp, struct vnode_attr *va, vfs_context_t context)
 	va->va_create_time = vp->st.st_atim;
 	va->va_modify_time = vp->st.st_mtim;
 	va->va_supported = va->va_active;
+	/* kebab 0105: SNAP_NO_SIZE=NAME: a file whose name ends so has no size given */
+	if (getenv("SNAP_NO_SIZE") != NULL && strlen(vp->host) >= strlen(getenv("SNAP_NO_SIZE")) &&
+	    strcmp(vp->host + strlen(vp->host) - strlen(getenv("SNAP_NO_SIZE")), getenv("SNAP_NO_SIZE")) == 0) {
+		va->va_supported &= ~(uint64_t)VNODE_ATTR_va_data_size;
+	}
 	return 0;
 }
 
@@ -234,3 +239,70 @@ kebab_snap_rename(vfs_context_t context, const char *from, const char *to)
 	fprintf(stderr, "rename %s -> %s: %d\n", from, to, error);
 	return error;
 }
+
+kauth_cred_t vfs_context_ucred(vfs_context_t context) { (void)context; return (kauth_cred_t)0x2; }
+
+int
+vn_rdwr(int rw, vnode_t vp, caddr_t base, int len, off_t offset, int segflg, int ioflg, kauth_cred_t cred,
+    int *aresid, void *p)
+{
+	FILE *f;
+	size_t got = 0;
+
+	(void)segflg;
+	(void)ioflg;
+	(void)cred;
+	(void)p;
+	if (rw != UIO_READ || len < 0 || !S_ISREG(vp->st.st_mode)) {
+		return EINVAL;
+	}
+	fprintf(stderr, "read %s %d\n", vp->host + strlen(tree()), len);
+	if ((f = fopen(vp->host, "rb")) == NULL) {
+		return errno;
+	}
+	if (fseeko(f, offset, SEEK_SET) == 0) {
+		got = fread(base, 1, (size_t)len, f);
+	}
+	fclose(f);
+	*aresid = len - (int)got;
+	return 0;
+}
+
+void *
+kebab_wifi_known_forms_make(unsigned *count)
+{
+	if (getenv("SNAP_NO_WIFI") != NULL) {
+		return NULL;
+	}
+	*count = 2;
+	return shim_alloc(16, Z_ZERO);
+}
+
+static unsigned
+blank_word(uint8_t *data, uint32_t length, const char *word)
+{
+	size_t n = strlen(word);
+	unsigned found = 0;
+
+	for (uint32_t i = 0; i + n <= length; i++) {
+		if (memcmp(data + i, word, n) == 0) {
+			memset(data + i, 0, n);
+			found++;
+		}
+	}
+	return found;
+}
+
+void
+kebab_wifi_known_forms_blank(const void *forms, unsigned count, uint8_t *data, uint32_t length, unsigned found[3])
+{
+	if (forms == NULL || count != 2) {
+		abort();
+	}
+	found[0] = blank_word(data, length, "KEBABNET");
+	found[1] = blank_word(data, length, "KEBABPASS");
+	found[2] = 0;
+}
+
+void kebab_wifi_known_forms_free(void *forms) { shim_free(forms, 16); }
+void kebab_usb_log_whole(const char *buf, size_t len) { fwrite(buf, 1, len, stdout); }
