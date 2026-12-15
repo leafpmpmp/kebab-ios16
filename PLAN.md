@@ -6497,6 +6497,23 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **The purple is gone, and the new 846 × 1827 images have no signature:** the cause was stored images from before hj-0023. Nothing more to fix; houji's open bug gets the explanation.
     - **New images are made, and are purple again:** today's renders still leave the magenta, so a path hj-0023 does not cover. Next is tracing the render that makes them.
     - **The images are not remade:** the purge did not trigger. Next is another way to drop them (an app's own snapshots go when it is updated or removed).
+- **Run 174: Display Zoom restarts backboardd cleanly, but drops none of the purple images** (owner: "Yes, run 174", 2026-12-15, present, on the home network; logs `p174a.log`, `p174c.log`, journal `logs/p174-pull1/`, `pull2/`).
+  - **Boot:** `p134g28l6d1c2b` (generation 28 already on Preboot): mounted (check 397 ms), the GPU chain passed 21 steps, and the startup check gave run 173's result (`st2`, zero blocks only). The journal started at 32,714,467 B.
+  - **Display Zoom changed (zoomed), then back.** Each change restarted SpringBoard and backboardd, not the kernel:
+    - the first backboardd (pid 57) exited with status 0, and SpringBoard was ended by RunningBoard ("backboardd respawn");
+    - each new backboardd (pids 412 and 473) opened the GPU, loaded our plug-in, ran the startup check again and drew normally. No panic, no GPU fault. This path works on our port.
+    - Afterwards the phone was very slow for some minutes ("extremely laggy", and more after the second change). About 60 processes relaunched together (widget and poster extensions, Photos, Spotlight, splashboardd), and the scheduler found no idle core 332,059 times. The little cores were 73 % busy at their lowest step; the touch boost and the A77 preference stayed on (neither depends on backboardd's process). The load was easing by 15:21.
+  - **The snapshots in each backboardd session** (all decoded exactly as stored, none differing from its memory):
+    - Before the change: four 1125 × 2436 at `74acff` (no signature).
+    - Zoomed: the same, one new **960 × 2079** (the zoomed screen in pixels; `74acff`, no signature); and old **846 × 1827** images, flat `591459` (a colour not seen before) and flat `b34db3`, both with the signature.
+    - Back to default: 1125 × 2436 and 960 × 2079 at `74acff`; two new **720 × 1560** (three quarters of the zoomed size), flat `591459`; and two old 846 × 1827, flat `f9c6f9`.
+  - **Tab overview (15:22):** unchanged from run 173 (`fbeefb`, `ebcbf3`, `e0bfe0`); its background drawn from the old 846 × 1827 `f9c6f9` images.
+  - **Back:** `p133g24l6d1c2b`: generation 24 mounted, the GPU chain passed.
+  - **What this means:**
+    - **No image was dropped:** old 846 × 1827 images were loaded while zoomed, and zoomed-size ones after going back. Either the screen-size purge did not run, or it does not cover these files.
+    - The new 720 × 1560 copies have exactly the colour of an old 846 × 1827 image (`591459`). A flat image keeps its colour when it is scaled, so they were most likely scaled from a stored image, not drawn afresh. That says nothing either way about today's renders.
+    - So whether today's build would draw these images purple is still open, and so is where they are kept.
+  - **Next, to be asked:** find the files themselves, read-only: their names, sizes and modification dates under `Library/SplashBoard` (the system one and the apps' containers), and whatever else holds 846 × 1827 ASTC images. A date before run 167 (2026-12-14) would settle "stale". `LOGLS` lists only the diagnostics folders today, so this is a kernel change (names, sizes and dates only, no contents, UUIDs masked), asked first.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
