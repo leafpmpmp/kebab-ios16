@@ -77,6 +77,12 @@ cases = [
         'totals: 3 files in 2 roots; 1 made before the reference, 2 after, 0 unknown'], []),
     ('no reference', run(log, '--reference', '30'), 0, [
         'no reference: generation 30\'s folder is not listed', 'totals: 3 files in 2 roots; 0 made before the reference, 0 after, 3 unknown'], []),
+    ('a reference given', run(log, '--at', '1765796000'), 0, [
+        'reference: 2025-12-15 10:53:20 (given)',
+        'totals: 3 files in 2 roots; 2 made before the reference, 1 after, 0 unknown'], ['reference: generation']),
+    ('an anchor from before the clock', run([l.replace('made 1765700000', 'made 43') for l in log]), 0, [
+        'no reference: generation 24\'s folder time, 43, was written before the clock was set (use --at)',
+        'totals: 3 files in 2 roots; 0 made before the reference, 0 after, 3 unknown'], ['reference: generation 24 made']),
     ('an unfinished listing', run(listing(FIRST, end=False)), 0, ['listing 1 of 1 (log lines 1-?), NOT FINISHED'], []),
     ('no listing', run(noise), 1, ['no SNAPLS listing in'], []),
     ('a listing out of range', run(log, '--listing', '3'), 1, ['there are 2 listings'], []),

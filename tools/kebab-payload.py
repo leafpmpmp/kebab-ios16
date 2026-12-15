@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pack the kebab boot payload: the 64 MiB FAT volume DarwinBoot reads.
+"""Pack the kebab boot payload: the FAT volume DarwinBoot reads, sized to the firmware's RAM disk.
 
 Layout and mtools settings follow UniXNU scripts/unixnu/payload.py (format 1)
 and the fork's scripts/pack-fat-payload.py:
@@ -27,7 +27,13 @@ from pathlib import Path
 
 EPOCH = 315532800          # 1980-01-01: reproducible FAT timestamps
 XNU_8796_ARGS_LIMIT = 608  # BOOT_LINE_LENGTH in xnu-8796; longer lines are cut silently
-SIZE_MIB = 64
+# 0x407A000 bytes (kernel 135; 64 MiB before, which kernel 135 no longer fitted): the disk KebabRamDisk registered
+# for every 64 MiB payload, so the firmware reads exactly the span it always has. KebabRamDisk sizes its disk from
+# the boot sector's bytes 454 to 461, where mformat writes a partition entry: the volume rounded up to whole
+# 1008-sector cylinders, which for this size is the volume itself. The volume ends at FD offset 0x437A000, inside
+# the payload region and the firmware's reserved "Kernel" memory.
+VOLUME_SECTORS = 0x407A000 // 512
+PAYLOAD_REGION = 0x4300000  # the FD's payload region (tools/kebab-bootimg.sh)
 # Two copies of the FAT, and no file below FIRMWARE_LIVE_END (run 175). The firmware sits at 0x9FC00000 and the
 # payload at FD offset 0x300000, so the payload starts at 0x9FF00000. fw10's SEC heap, MMU page tables, UEFI stack,
 # log buffer and info block lie in its first MiB, and the prebuilt KebabRamDisk serves its disk from that memory
@@ -35,7 +41,7 @@ SIZE_MIB = 64
 # cache and the ADT did, and DarwinBoot refused them as compromised.
 FAT_COPIES = 2
 FIRMWARE_LIVE_END = 0x100000
-# KebabRamDisk sizes its disk from the boot sector's bytes 454 to 461, which in mformat's superfloppy are boot code.
+# The partition entry's start and sector count, from which KebabRamDisk sizes its disk.
 FIRMWARE_DISK_FIELDS = (454, 458)
 LABEL = 'KEBABESP'
 
@@ -66,8 +72,11 @@ def check_layout(image):
     if copies != FAT_COPIES or data < FIRMWARE_LIVE_END:
         raise SystemExit(f'{copies} FAT copies, data from 0x{data:x}: files would lie in the firmware\'s memory '
                          f'below payload offset 0x{FIRMWARE_LIVE_END:x}')
-    if volume > disk:
-        raise SystemExit(f'the volume is 0x{volume:x} bytes but the firmware\'s disk only 0x{disk:x}')
+    if Path(image).stat().st_size != volume:
+        raise SystemExit(f'the image is {Path(image).stat().st_size} bytes but the volume says {volume}')
+    if not volume <= disk <= PAYLOAD_REGION:
+        raise SystemExit(f'the firmware\'s disk would be 0x{disk:x} bytes: it must hold the 0x{volume:x}-byte volume '
+                         f'and stay inside the 0x{PAYLOAD_REGION:x}-byte payload region')
     return {'fat_copies': copies, 'data_offset': data, 'volume_bytes': volume, 'firmware_disk_bytes': disk}
 
 
@@ -105,7 +114,7 @@ def main():
             os.utime(path, (EPOCH, EPOCH))
         image = Path(scratch) / 'payload.img'
         env = dict(os.environ, MTOOLS_SKIP_CHECK='1', TZ='UTC')
-        subprocess.run(['mformat', '-C', '-F', '-d', str(FAT_COPIES), '-T', str(SIZE_MIB * 2048), '-v', LABEL, '-N', '53484e47',
+        subprocess.run(['mformat', '-C', '-F', '-d', str(FAT_COPIES), '-T', str(VOLUME_SECTORS), '-v', LABEL, '-N', '53484e47',
                         '-i', str(image), '::'], env=env, check=True, capture_output=True)
         for entry in sorted(stage.iterdir()):
             subprocess.run(['mcopy', '-i', str(image), '-s', '-Q', '-m', str(entry), '::/'],

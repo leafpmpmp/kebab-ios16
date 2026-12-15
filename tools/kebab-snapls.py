@@ -6,9 +6,11 @@ in run 167a, the run that first booted hj-0023), then each root's files with the
 were made before or after the reference, size and modification date; then totals. With --diff, the files that
 differ between the listing before it and this one.
 
-usage: kebab-snapls.py LOG [--listing N] [--reference GEN] [--diff]
+usage: kebab-snapls.py LOG [--listing N] [--reference GEN | --at SECONDS] [--diff]
   --listing N     the Nth listing in the log (1 is the first; default: the last)
   --reference GEN the generation whose folder's creation time is the reference (default 24)
+  --at SECONDS    the reference as seconds since 1970 instead (run 175: the phone's overlay folders carry times
+                  from before its clock is set, 43 s after 1970, so a folder time before 2020 is not used)
   --diff          also compare with the listing before it
 """
 import argparse
@@ -21,6 +23,7 @@ ROOT = re.compile(r'^KEBAB SNAPLS root (system|app \d+) (\S+)$')
 SUMMARY = re.compile(r'^KEBAB SNAPLS root (system|app \d+) (\S+): (.*)$')
 FILE = re.compile(r'^KEBAB SNAPLS f (.*) size (\d+) made (-?\d+) modified (-?\d+)$')
 OTHER = re.compile(r'^KEBAB SNAPLS ([do]) (.*) made (-?\d+) modified (-?\d+)( \(.*\))?$')
+CLOCK_SET = 1577836800  # 2020-01-01: a folder time before this was written before the phone's clock was set
 ANCHOR = re.compile(r'^KEBAB SNAPLS anchor \.hios-gpu-(\d+) folder made (-?\d+) modified (-?\d+)$')
 
 
@@ -92,6 +95,7 @@ def main():
     a.add_argument('log')
     a.add_argument('--listing', type=int)
     a.add_argument('--reference', type=int, default=24)
+    a.add_argument('--at', type=int)
     a.add_argument('--diff', action='store_true')
     args = a.parse_args()
     found = listings(args.log)
@@ -107,11 +111,19 @@ def main():
         when(p['now'])))
     print('anchors: ' + (', '.join('generation %d made %s' % (g, when(t[0])) for g, t in sorted(p['anchors'].items()))
                          or 'none'))
-    reference = p['anchors'].get(args.reference, (-1, -1))[0]
-    if reference < 0:
-        print('no reference: generation %d\'s folder is not listed' % args.reference)
+    if args.at is not None:
+        reference = args.at
+        print('reference: %s (given)' % when(reference))
     else:
-        print('reference: generation %d made %s' % (args.reference, when(reference)))
+        reference = p['anchors'].get(args.reference, (-1, -1))[0]
+        if reference < 0:
+            print('no reference: generation %d\'s folder is not listed' % args.reference)
+        elif reference < CLOCK_SET:
+            print('no reference: generation %d\'s folder time, %d, was written before the clock was set (use --at)'
+                  % (args.reference, reference))
+            reference = -1
+        else:
+            print('reference: generation %d made %s' % (args.reference, when(reference)))
     before = after = unknown = 0
     for r in p['roots']:
         files = sorted(r['files'], key=lambda f: (f['made'], f['path']))
