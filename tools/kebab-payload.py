@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 from pathlib import Path
@@ -27,11 +28,15 @@ from pathlib import Path
 EPOCH = 315532800          # 1980-01-01: reproducible FAT timestamps
 XNU_8796_ARGS_LIMIT = 608  # BOOT_LINE_LENGTH in xnu-8796; longer lines are cut silently
 SIZE_MIB = 64
-# One copy of the FAT, not mformat's default two (kebab 0103, kernel 135): at 64 MiB FAT32 needs 512-byte clusters,
-# so each copy is about 508 KB, and with two the payload of kernel 133 had 1,536 bytes free; kernel 135 is 4 KB
-# bigger. EDK2's FAT driver takes the count from the volume (it refuses only 0), and the bytes KebabRamDisk sizes
-# its disk from (boot code at 446) are the same either way.
-FAT_COPIES = 1
+# Two copies of the FAT, and no file below FIRMWARE_LIVE_END (run 175). The firmware sits at 0x9FC00000 and the
+# payload at FD offset 0x300000, so the payload starts at 0x9FF00000. fw10's SEC heap, MMU page tables, UEFI stack,
+# log buffer and info block lie in its first MiB, and the prebuilt KebabRamDisk serves its disk from that memory
+# live, without a copy. With two copies the second one is what lies under them; with one copy (run 175) the trust
+# cache and the ADT did, and DarwinBoot refused them as compromised.
+FAT_COPIES = 2
+FIRMWARE_LIVE_END = 0x100000
+# KebabRamDisk sizes its disk from the boot sector's bytes 454 to 461, which in mformat's superfloppy are boot code.
+FIRMWARE_DISK_FIELDS = (454, 458)
 LABEL = 'KEBABESP'
 
 
@@ -46,6 +51,24 @@ def check_args(line):
     if len(line) >= XNU_8796_ARGS_LIMIT:
         raise SystemExit(f'kernel arguments are {len(line)} bytes; xnu-8796 keeps fewer than {XNU_8796_ARGS_LIMIT}')
     return line
+
+
+def check_layout(image):
+    """Refuse a volume the firmware would read wrongly; return its layout."""
+    boot = Path(image).read_bytes()[:512]
+    sector, per_cluster, reserved, copies = struct.unpack_from('<HBHB', boot, 11)
+    total, fat_sectors = struct.unpack_from('<II', boot, 32)
+    data = (reserved + copies * fat_sectors) * sector
+    disk = sum(struct.unpack_from('<I', boot, at)[0] for at in FIRMWARE_DISK_FIELDS) * 512
+    volume = total * sector
+    if boot[510:512] != b'\x55\xaa':
+        raise SystemExit('the boot sector has no 0x55AA signature; KebabRamDisk would register nothing')
+    if copies != FAT_COPIES or data < FIRMWARE_LIVE_END:
+        raise SystemExit(f'{copies} FAT copies, data from 0x{data:x}: files would lie in the firmware\'s memory '
+                         f'below payload offset 0x{FIRMWARE_LIVE_END:x}')
+    if volume > disk:
+        raise SystemExit(f'the volume is 0x{volume:x} bytes but the firmware\'s disk only 0x{disk:x}')
+    return {'fat_copies': copies, 'data_offset': data, 'volume_bytes': volume, 'firmware_disk_bytes': disk}
 
 
 def main():
@@ -89,11 +112,12 @@ def main():
                            env=env, check=True, capture_output=True)
         listing = subprocess.run(['mdir', '-i', str(image), '-/', '-b', '::'], env=env,
                                  check=True, capture_output=True, text=True).stdout.split()
+        layout = check_layout(image)
         a.out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(image, a.out)
 
     report = {'payload': str(a.out), 'bytes': a.out.stat().st_size, 'sha256': sha256(a.out), 'label': LABEL,
-              'menu_timeout': a.timeout, 'fat_copies': FAT_COPIES,
+              'menu_timeout': a.timeout, **layout,
               'files': listing, 'kernel_args': line, 'kernel_args_bytes': len(line),
               'kernel_sha256': sha256(a.kernel), 'adt_sha256': sha256(a.adt),
               'trust_cache_sha256': sha256(a.trust_cache), 'hardware_tested': False}
