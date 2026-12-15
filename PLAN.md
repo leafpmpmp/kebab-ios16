@@ -6467,6 +6467,36 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - Our ASTC path did not make them: Quartz Core receives their blocks already written, at exactly the layout's size. Their maker is whoever writes those blocks (an encoder on the CPU, from a render or a stored file).
     - Unknown: whether they are made in this boot (and if so, whose render they come from and whether that render went through our GPU) or read from files saved in an earlier boot. Run 171's trace saw no render into an 846 × 1827 target in its windows.
   - **Next, to be asked:** research (read-only) which iOS component makes three-quarter-scale ASTC snapshots of a blank surface, where it keeps them, whether they survive a reboot, and what render they come from; then a way to tell a stale file from a fresh render on the phone.
+- **Research: where the flat purple snapshots come from** (owner: "Yes, research it", 2026-12-15; read-only: the extracted iOS 16.7.16 shared cache on the Mac (SplashBoard, SpringBoard, FrontBoard, UIKitCore), PLAN's hj-0023 research, runs 167 and 171–173).
+  - **Who makes them: SplashBoard and SpringBoard.**
+    - SplashBoard (`XBApplicationSnapshot`, `XBApplicationSnapshotManifest`) keeps every app's snapshots and **launch images** (images rendered from an app's launch storyboard, which for most apps is a plain background).
+    - Launch images are made by a daemon, splashboardd ("Request to splashboardd has timed out"). The launch storyboard's layer tree is written to a Core Animation archive first (`CAEncodeLayerTreeToFile`, `XBLaunchCaptureInformationCaarPath`).
+    - SpringBoard makes **downscaled variants** for the app switcher (`createDownscaledVariantForSnapshot:sceneHandle:scaleFactor:didSaveImage:`, "creating downscaled default snapshot request for default app layout"). That is the three-quarter scale: 846 × 1827.
+    - SplashBoard encodes them with ImageIO from an IOSurface (`CGImageCreateFromIOSurface`, `CGImageDestinationAddImage`): ASTC 4 × 4 compressed with LZFSE (`kCGImagePropertyASTCEncoder`, `ASTCBlockSize`, `ASTCUseLZFSE`), or 4:2:0 YCbCr, or JPEG.
+  - **Where they are kept, and how long:**
+    - As files with a manifest, under `Library/SplashBoard` (the app's container, or `/private/var/mobile/Library/SplashBoard` for system apps). MobileBackup names that path.
+    - Each carries its scale, light or dark style (`XBApplicationSnapshotUserInterfaceStyleKey`, "Light"/"Dark") and a required OS version.
+    - They are not remade at boot. SplashBoard drops them only when they are invalid (file missing, no launch interface), after an OS migration (`XBCaptureLaunchImagesPostMigration`), when an app is updated or removed, or **when the screen size changes**. `-[XBApplicationController deleteAllSnapshotsIfScreenSizeChanged]` compares the screen's `bounds` (points) as a string with the stored `XBRecentScreenSize`; if they differ it calls `_removeAllGeneratedLaunchImagesAndSnapshots`, then stores the new size.
+    - So the 846 × 1827 images handed over in run 173, already filled and exactly the layout's size, are files read back, not renders of this boot.
+  - **Their colour is exactly Metal's old fresh pattern under a translucent layer:**
+    - `f9c6f9` is grey 248 (`f8f8f8`) mixed with opaque magenta at exactly 20 %: red − green = 51 = 0.2 × 255, green = 0.8 × 248 = 198.
+    - `b34db3` is grey 128 (`808080`) mixed with magenta at exactly 40 %: red − green = 102 = 0.4 × 255, green = 0.6 × 128 = 77.
+    - Opaque magenta (1, 0, 1, 1) is what metal2vulkan gave every new compressible `Private` texture before hj-0023 (Metal's fresh pattern on an Apple M-series GPU; an iPhone X reads zero). A layer drawn at 80 % or 60 % opacity over such a texture, never cleared, gives exactly these colours.
+    - hj-0023 zeroed that pattern from run 167 on, and the purple stayed (owner: "It's still there"). Stored images explain why: they were made before run 167 and are read back every boot.
+    - **The owner in run 173: the tab tiles are normal "all the time".** They are fresh snapshots that Safari makes in this boot, so this boot's renders are clean. Only the stored backgrounds and cards are purple.
+    - When the owner switched to light mode before run 172, the purple changed to a lighter one. That fits SplashBoard keeping one image per style, both made before run 167.
+  - **Not established:**
+    - Which render made them in those old boots (splashboardd's launch-image render or SpringBoard's downscale through the render server), and why it left the target uncleared. That cannot be checked any more: the build that made them is gone.
+    - Whether splashboardd renders through backboardd's GPU or on the CPU: its binary lives in the IPSW's system image, not in the extracted shared cache.
+  - **The test (no build; owner action only), proposed as run 174:**
+    1. Boot `p134g28l6d1c2b` again (plug-in 27 and the ASTC check; generation 28 is already on Preboot, so no staging).
+    2. The owner changes Display Zoom (Settings, Display & Brightness, Display Zoom) to the other view and lets iOS restart the phone's software. The screen's size in points changes, so SplashBoard deletes every generated launch image and snapshot. Then the owner changes it back, which purges them again, so every image is remade under today's build.
+       - Risk: iOS restarts its software to change Display Zoom, a path our port has not run. If backboardd or SpringBoard does not come back, the phone reboots into the same image; nothing is lost.
+    3. The tab overview and the app switcher, as in run 173, with `FBCOLOR?`, `ACCEL?` and the journal.
+  - **What each answer leads to:**
+    - **The purple is gone, and the new 846 × 1827 images have no signature:** the cause was stored images from before hj-0023. Nothing more to fix; houji's open bug gets the explanation.
+    - **New images are made, and are purple again:** today's renders still leave the magenta, so a path hj-0023 does not cover. Next is tracing the render that makes them.
+    - **The images are not remade:** the purge did not trigger. Next is another way to drop them (an app's own snapshots go when it is updated or removed).
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
