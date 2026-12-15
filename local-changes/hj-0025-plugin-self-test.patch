@@ -1,0 +1,652 @@
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-15 11:17:47.887851916 +0800
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-15 11:33:15.488636134 +0800
+@@ -45,6 +45,12 @@
+ void nmb_pattern_probe_stats(uint64_t out[2]);
+ /* kebab hj-0023: new textures started at zero in place of Metal's fresh pattern, and their level 0's texels. */
+ bool nmb_device_fresh_zeroed(const NmbDevice *, uint64_t out[2]);
++/* kebab hj-0025: the self-test, in a build with --gpu-self-test: started once a process, 60 s on, on a thread of its own;
++   the built-in pack's Quartz Core pipelines drawn on the device, their targets written to <folder>/selftest.bin. */
++bool nmb_self_test_start(const NmbDevice *, const char *folder);
++/* kebab hj-0025: state (0 off, 1 waiting, 2 drawing, 3 done, 4 no pack, 5 no library, 6 no file, 7 no thread, 8 stopped,
++   9 bad pack), cases written, failed, ms, bytes written; and its first failure's or its stop's reason. */
++bool nmb_self_test_state(uint64_t out[5], char *why, size_t size);
+ /* Checked/remapped ranges, identity queries/unknowns, total/max query us. */
+ bool nmb_no_copy_remaps(uint64_t out[6]);
+ /* Artifact lookups and driver pipeline records are separate cache layers. */
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-15 11:17:47.742852341 +0800
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-15 11:33:15.488396375 +0800
+@@ -39,6 +39,9 @@
+ // kebab hj-0014: the linear texture alignment answered, Turnip's.
+ #[path = "NativeLinearAlignment.rs"]
+ mod linear_alignment;
++// kebab hj-0025: the self-test, Quartz Core's pipelines drawn once and written for the host to compare.
++#[path = "NativeSelfTest.rs"]
++mod self_test;
+ 
+ thread_local! {
+     static LAST: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+@@ -150,6 +153,60 @@
+     FUNCTION_CONSTANT_AIR.as_ptr() as *const c_void
+ }
+ 
++/// kebab hj-0025: the self-test's cases (kebab's tools/kebab-self-test-pack.py), built in from NMB_SELF_TEST_PACK; empty in a
++/// build without build-metal.py --gpu-self-test.
++static SELF_TEST_PACK: &[u8] = include_bytes!(env!("NMB_SELF_TEST_PACK"));
++static SELF_TEST: self_test::Progress = self_test::Progress::new();
++
++/// kebab hj-0025: starts the self-test once in this process, 60 s from now, on a thread of its own: the built-in pack's
++/// pipelines drawn on `device`, their colour targets written to `<folder>/selftest.bin`. False if it was started before, the
++/// build has no pack, or the thread did not start (nmb_self_test_state says which).
++///
++/// # Safety
++/// `folder` is a C string.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_self_test_start(device: *const NmbDevice, folder: *const c_char) -> bool {
++    guard(false, || {
++        if folder.is_null() {
++            return Err("null self-test folder".into());
++        }
++        // SAFETY: the caller's contract.
++        let folder = PathBuf::from(unsafe { CStr::from_ptr(folder) }.to_string_lossy().into_owned());
++        let device = get(device)?.0.clone();
++        Ok(self_test::start(device, folder, SELF_TEST_PACK, Duration::from_secs(60), &SELF_TEST))
++    })
++}
++
++/// kebab hj-0025: the self-test's state, cases written, cases failed, milliseconds and bytes written, into the caller's 5
++/// words; its first failure's or its stop's reason into `why` (at most `size` - 1 bytes and a NUL).
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_self_test_state(out: *mut u64, why: *mut c_char, size: usize) -> bool {
++    guard(false, || {
++        if out.is_null() {
++            return Err("null self-test state".into());
++        }
++        // SAFETY: the header's 5 words.
++        let out = unsafe { std::slice::from_raw_parts_mut(out, 5) };
++        let s = &SELF_TEST;
++        out.copy_from_slice(&[
++            s.state.load(std::sync::atomic::Ordering::Acquire) as u64,
++            s.cases.load(std::sync::atomic::Ordering::Relaxed),
++            s.failed.load(std::sync::atomic::Ordering::Relaxed),
++            s.millis.load(std::sync::atomic::Ordering::Relaxed),
++            s.bytes.load(std::sync::atomic::Ordering::Relaxed),
++        ]);
++        if !why.is_null() && size > 0 {
++            let text = s.why.lock().map(|w| w.clone()).unwrap_or_default();
++            let n = text.len().min(size - 1);
++            // SAFETY: the caller's `size` bytes at `why`.
++            let dest = unsafe { std::slice::from_raw_parts_mut(why as *mut u8, size) };
++            dest[..n].copy_from_slice(&text.as_bytes()[..n]);
++            dest[n] = 0;
++        }
++        Ok(true)
++    })
++}
++
+ // ---- device ----
+ 
+ pub struct NmbDevice(Device, std::sync::OnceLock<PrivateProperties>, std::sync::Mutex<NoCopyPages>);
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeSelfTest.rs b/graphics/metal/AdrenoMetal/bridge/NativeSelfTest.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeSelfTest.rs	1970-01-01 08:00:00.000000000 +0800
++++ b/graphics/metal/AdrenoMetal/bridge/NativeSelfTest.rs	2026-12-15 11:19:01.963629687 +0800
+@@ -0,0 +1,483 @@
++// SPDX-License-Identifier: MIT
++//! kebab hj-0025: the plug-in's self-test. Quartz Core's own render pipelines, as a boot's pipeline journal recorded them
++//! (functions, function constants, vertex layout, colour attachments and blending), each drawn once on the plug-in's own
++//! device over fixed inputs, and every colour target's bytes written to `selftest.bin` in the runtime's cache folder. The
++//! host draws the same cases through Apple's Metal and compares (kebab's `tools/kebab-self-test-pack.py` makes the cases).
++//!
++//! The pack, built in by NativeMetalObjects.rs from `NMB_SELF_TEST_PACK` (empty: no self-test):
++//!   `kebab-self-test-pack 1 TEXT DATA\n`, then TEXT bytes of directives, one a line, then DATA bytes that every
++//!   binding's bytes point into. A case's directives, after `case NAME LABEL`: `vertex`/`fragment NAME`,
++//!   `vconst`/`fconst NAME TYPE HEX`, `attr INDEX FORMAT OFFSET BUFFER`, `layout BUFFER STRIDE STEP RATE`,
++//!   `color INDEX FORMAT MASK BLEND SRCRGB DSTRGB RGBOP SRCA DSTA AOP`, `clear INDEX R G B A`, `seed INDEX OFFSET`
++//!   (the attachment starts as those bytes, loaded), `target WIDTH HEIGHT`, `vbuf`/`fbuf INDEX OFFSET LENGTH`,
++//!   `ftex INDEX FORMAT WIDTH HEIGHT OFFSET`, `sampler INDEX FILTER MIPFILTER ADDRESS`, `draw VERTICES`.
++//!
++//! `selftest.bin`: text lines, a drawn case's line followed by its bytes.
++//!   `kebab-self-test 1` / `device NAME` / `pack CRC32 BYTES` / `library CRC32 BYTES`
++//!   `case NAME BYTES` and BYTES bytes: its colour targets in attachment order, rows top down
++//!   `case NAME failed: WHY`
++//!   `end CASES FAILED MILLISECONDS` (or `stopped: WHY`)
++
++use metal2vulkan::bind::SamplerDescriptor;
++use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
++use metal2vulkan::metal::{
++    BlendFactor, BlendOperation, ColorWriteMask, DataType, PixelFormat, PrimitiveType, SamplerAddressMode,
++    SamplerMinMagFilter, SamplerMipFilter, TextureUsage, VertexFormat, VertexStepFunction,
++};
++use metal2vulkan::pipeline::{
++    ColorAttachmentDescriptor, RenderPipelineDescriptor, StageSource, VertexAttributeDescriptor,
++    VertexBufferLayoutDescriptor, VertexDescriptor,
++};
++use metal2vulkan_runtime::{
++    BlitOption, Buffer, ClearColor, CommandBufferStatus, CommandQueue, Device, Library, LoadAction, Origin,
++    PipelineOptions, Region, RenderPassDescriptor, ResourceOptions, Size, StoreAction, TextureDescriptor, Viewport,
++};
++use std::io::Write;
++use std::path::PathBuf;
++use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
++
++/// Quartz Core's shader library, the file Quartz Core itself loads.
++pub const LIBRARY: &str = "/System/Library/Frameworks/QuartzCore.framework/default.metallib";
++/// How long a case's command buffer may take before the test stops (nothing more is sent to the GPU).
++const WAIT: Duration = Duration::from_secs(10);
++/// The pause between cases, for the compositor's frames.
++const PAUSE: Duration = Duration::from_millis(10);
++
++/// Where the test is (the telemetry's ST row).
++pub const OFF: u32 = 0;
++pub const WAITING: u32 = 1;
++pub const DRAWING: u32 = 2;
++pub const DONE: u32 = 3;
++pub const NO_PACK: u32 = 4;
++pub const NO_LIBRARY: u32 = 5;
++pub const NO_FILE: u32 = 6;
++pub const NO_THREAD: u32 = 7;
++pub const STOPPED: u32 = 8;
++pub const BAD_PACK: u32 = 9;
++
++pub struct Progress {
++    pub state: AtomicU32,
++    pub cases: AtomicU64,
++    pub failed: AtomicU64,
++    pub millis: AtomicU64,
++    pub bytes: AtomicU64,
++    /// The first failure's or the stop's reason, cut to 80 bytes.
++    pub why: Mutex<String>,
++}
++
++impl Progress {
++    pub const fn new() -> Progress {
++        Progress {
++            state: AtomicU32::new(OFF),
++            cases: AtomicU64::new(0),
++            failed: AtomicU64::new(0),
++            millis: AtomicU64::new(0),
++            bytes: AtomicU64::new(0),
++            why: Mutex::new(String::new()),
++        }
++    }
++
++    fn note(&self, why: &str) {
++        if let Ok(mut w) = self.why.lock() {
++            if w.is_empty() {
++                *w = why.chars().filter(|c| !c.is_control()).take(80).collect();
++            }
++        }
++    }
++}
++
++impl Default for Progress {
++    fn default() -> Progress {
++        Progress::new()
++    }
++}
++
++type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
++
++#[derive(Default)]
++struct Case {
++    name: String,
++    vertex: String,
++    fragment: String,
++    vconst: Vec<(String, u32, Vec<u8>)>,
++    fconst: Vec<(String, u32, Vec<u8>)>,
++    attrs: Vec<(u32, u32, u32, u32)>,
++    layouts: Vec<(u32, u32, u32, u32)>,
++    colors: Vec<(u32, Vec<u32>)>,
++    clears: Vec<(u32, [f64; 4])>,
++    side: (u64, u64),
++    vbufs: Vec<(u32, usize, usize)>,
++    fbufs: Vec<(u32, usize, usize)>,
++    ftexs: Vec<(u32, u32, u64, u64, usize)>,
++    samplers: Vec<(u32, u32, u32, u32)>,
++    seeds: Vec<(u32, usize)>,
++    count: u64,
++}
++
++fn unhex(s: &str) -> Vec<u8> {
++    (0..s.len() / 2).map(|i| u8::from_str_radix(s.get(i * 2..i * 2 + 2).unwrap_or("00"), 16).unwrap_or(0)).collect()
++}
++
++fn parse(text: &str) -> Vec<Case> {
++    let mut cases: Vec<Case> = Vec::new();
++    for line in text.lines() {
++        let w: Vec<&str> = line.split(' ').collect();
++        let word = |i: usize| -> &str { w.get(i).copied().unwrap_or("") };
++        let n = |i: usize| -> u32 { word(i).parse().unwrap_or(0) };
++        let z = |i: usize| -> usize { word(i).parse().unwrap_or(0) };
++        if word(0) == "case" {
++            cases.push(Case { name: word(1).to_string(), ..Default::default() });
++            continue;
++        }
++        let Some(c) = cases.last_mut() else { continue };
++        match word(0) {
++            "vertex" => c.vertex = word(1).to_string(),
++            "fragment" => c.fragment = word(1).to_string(),
++            "vconst" => c.vconst.push((word(1).to_string(), n(2), unhex(word(3)))),
++            "fconst" => c.fconst.push((word(1).to_string(), n(2), unhex(word(3)))),
++            "attr" => c.attrs.push((n(1), n(2), n(3), n(4))),
++            "layout" => c.layouts.push((n(1), n(2), n(3), n(4))),
++            "color" => c.colors.push((n(1), w.iter().skip(2).map(|v| v.parse().unwrap_or(0)).collect())),
++            "clear" => c.clears.push((n(1), [2, 3, 4, 5].map(|i| word(i).parse().unwrap_or(0.0)))),
++            "target" => c.side = (n(1) as u64, n(2) as u64),
++            "vbuf" => c.vbufs.push((n(1), z(2), z(3))),
++            "fbuf" => c.fbufs.push((n(1), z(2), z(3))),
++            "ftex" => c.ftexs.push((n(1), n(2), n(3) as u64, n(4) as u64, z(5))),
++            "sampler" => c.samplers.push((n(1), n(2), n(3), n(4))),
++            "seed" => c.seeds.push((n(1), z(2))),
++            "draw" => c.count = n(1) as u64,
++            _ => {}
++        }
++    }
++    cases
++}
++
++/// The pack's directives and data.
++pub fn unpack(pack: &[u8]) -> std::result::Result<(&str, &[u8]), String> {
++    let nl = pack.iter().position(|b| *b == b'\n').ok_or("the pack has no header line")?;
++    let head = std::str::from_utf8(&pack[..nl]).map_err(|_| "the pack's header is not text")?;
++    let w: Vec<&str> = head.split(' ').collect();
++    if w.len() != 4 || w[0] != "kebab-self-test-pack" || w[1] != "1" {
++        return Err("the pack's header is not kebab-self-test-pack 1".into());
++    }
++    let text: usize = w[2].parse().map_err(|_| "the pack's text length")?;
++    let data: usize = w[3].parse().map_err(|_| "the pack's data length")?;
++    let body = &pack[nl + 1..];
++    if text.checked_add(data) != Some(body.len()) {
++        return Err(format!("the pack holds {} bytes after its header, not {text} + {data}", body.len()));
++    }
++    let directives = std::str::from_utf8(&body[..text]).map_err(|_| "the pack's directives are not text")?;
++    Ok((directives, &body[text..]))
++}
++
++/// CRC-32 (IEEE), as zlib's.
++pub fn crc32(bytes: &[u8]) -> u32 {
++    let mut c = !0u32;
++    for &b in bytes {
++        c ^= b as u32;
++        for _ in 0..8 {
++            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
++        }
++    }
++    !c
++}
++
++fn bytes_per_pixel(format: PixelFormat) -> u64 {
++    match format {
++        PixelFormat::RGBA16Float => 8,
++        PixelFormat::A8Unorm | PixelFormat::R8Unorm => 1,
++        PixelFormat::RG8Unorm => 2,
++        _ => 4,
++    }
++}
++
++/// `data[offset..offset + length]`, or why not.
++fn slice(data: &[u8], offset: usize, length: usize) -> Result<&[u8]> {
++    offset.checked_add(length).and_then(|end| data.get(offset..end)).ok_or_else(|| {
++        format!("bytes {offset}+{length} are past the pack's {} bytes of data", data.len()).into()
++    })
++}
++
++fn constants(list: &[(String, u32, Vec<u8>)]) -> Result<FunctionConstantValues> {
++    let mut k = FunctionConstantValues::defaults();
++    for (name, t, v) in list {
++        let t = DataType::try_from(*t).map_err(|_| format!("constant {name}: data type {t}"))?;
++        k = k.with_name(name.clone(), FunctionConstantValue::new(t, v.clone()));
++    }
++    Ok(k)
++}
++
++/// A case's outcome: its bytes, a failure of its own (the test goes on), or a reason to stop.
++enum Drawn {
++    Bytes(Vec<u8>),
++    Failed(String),
++    Stop(String),
++}
++
++fn contents(buffer: &Buffer) -> Result<Vec<u8>> {
++    let contents = buffer.contents().ok_or("a read-back buffer has no contents")?;
++    // SAFETY: `contents` holds the buffer's `length` bytes, and its command buffer has completed.
++    Ok(unsafe { std::slice::from_raw_parts(contents.as_ptr(), buffer.length() as usize) }.to_vec())
++}
++
++fn draw(device: &Device, queue: &CommandQueue, library: &Library, c: &Case, data: &[u8]) -> Drawn {
++    let mut stop = None;
++    let result = (|| -> Result<Vec<u8>> {
++        let vk = constants(&c.vconst)?;
++        let fk = constants(&c.fconst)?;
++        let v = library.new_function_with_name_constant_values(&c.vertex, &vk)?;
++        let f = library.new_function_with_name_constant_values(&c.fragment, &fk)?;
++        let mut d = RenderPipelineDescriptor::new(StageSource::Function(v.function_descriptor()));
++        d.fragment = Some(StageSource::Function(f.function_descriptor()));
++        if !c.attrs.is_empty() {
++            let mut vd = VertexDescriptor::new();
++            for &(i, fmt, off, buf) in &c.attrs {
++                let fmt = VertexFormat::try_from(fmt).map_err(|_| format!("vertex format {fmt}"))?;
++                vd.attributes.insert(i, VertexAttributeDescriptor::new(fmt, off, buf));
++            }
++            for &(buf, stride, step, rate) in &c.layouts {
++                let mut l = VertexBufferLayoutDescriptor::new(Some(stride));
++                l.step_function = VertexStepFunction::try_from(step).map_err(|_| format!("step function {step}"))?;
++                l.step_rate = rate;
++                vd.layouts.insert(buf, l);
++            }
++            d.vertex_descriptor = Some(vd);
++        }
++        let mut formats = Vec::new();
++        for (i, v) in &c.colors {
++            if v.len() < 9 {
++                return Err(format!("colour attachment {i}: {} values, not 9", v.len()).into());
++            }
++            let slot = d.color_attachments.get_mut(*i as usize).ok_or_else(|| format!("colour attachment {i}"))?;
++            let fmt = PixelFormat::try_from(v[0]).map_err(|_| format!("pixel format {}", v[0]))?;
++            let bf = |x: u32| BlendFactor::try_from(x).map_err(|_| format!("blend factor {x}"));
++            let bo = |x: u32| BlendOperation::try_from(x).map_err(|_| format!("blend operation {x}"));
++            let mut a = ColorAttachmentDescriptor::new(fmt);
++            a.write_mask = ColorWriteMask::try_from(v[1]).map_err(|_| format!("write mask {}", v[1]))?;
++            a.blending_enabled = v[2] != 0;
++            a.source_rgb_blend_factor = bf(v[3])?;
++            a.destination_rgb_blend_factor = bf(v[4])?;
++            a.rgb_blend_operation = bo(v[5])?;
++            a.source_alpha_blend_factor = bf(v[6])?;
++            a.destination_alpha_blend_factor = bf(v[7])?;
++            a.alpha_blend_operation = bo(v[8])?;
++            *slot = Some(a);
++            formats.push((*i, fmt));
++        }
++        let state = device.new_render_pipeline_state(&d, &PipelineOptions::default())?;
++
++        let (w, h) = c.side;
++        if w == 0 || h == 0 || w > 256 || h > 256 {
++            return Err(format!("target {w}x{h}").into());
++        }
++        let mut targets = Vec::new();
++        for &(i, fmt) in &formats {
++            let mut t = TextureDescriptor::texture_2d(fmt, w, h, false);
++            t.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
++            t.resource_options = ResourceOptions::private();
++            targets.push((i, fmt, device.new_texture(&t)?));
++        }
++        let mut pass = RenderPassDescriptor::new();
++        for (i, _, t) in &targets {
++            let a = pass.color_attachments.get_mut(*i as usize).ok_or("a pass attachment")?;
++            a.texture = Some(t.clone());
++            // A seeded attachment is loaded: its contents are what the draw's fetch reads.
++            a.load_action = if c.seeds.iter().any(|(j, _)| j == i) { LoadAction::Load } else { LoadAction::Clear };
++            a.store_action = StoreAction::Store;
++            let cc = c.clears.iter().find(|(j, _)| j == i).map_or([0.0; 4], |(_, v)| *v);
++            a.clear_color = ClearColor::new(cc[0], cc[1], cc[2], cc[3]);
++        }
++        let mut textures = Vec::new();
++        for &(i, fmt, tw, th, off) in &c.ftexs {
++            let fmt = PixelFormat::try_from(fmt).map_err(|_| format!("texture format {fmt}"))?;
++            let mut t = TextureDescriptor::texture_2d(fmt, tw, th, false);
++            t.usage = TextureUsage::SHADER_READ;
++            t.resource_options = ResourceOptions::shared();
++            let t = device.new_texture(&t)?;
++            let row = tw * bytes_per_pixel(fmt);
++            t.replace_region(Region { origin: Origin::new(0, 0, 0), size: Size::new(tw, th, 1) }, 0, 0,
++                slice(data, off, (row * th) as usize)?, row, 0)?;
++            textures.push((i, t));
++        }
++        let mut samplers = Vec::new();
++        for &(i, filter, mip, address) in &c.samplers {
++            let mut s = SamplerDescriptor::default();
++            s.min_filter = SamplerMinMagFilter::try_from(filter).map_err(|_| "sampler filter")?;
++            s.mag_filter = s.min_filter;
++            s.mip_filter = SamplerMipFilter::try_from(mip).map_err(|_| "sampler mip filter")?;
++            s.s_address_mode = SamplerAddressMode::try_from(address).map_err(|_| "sampler address mode")?;
++            s.t_address_mode = s.s_address_mode;
++            s.r_address_mode = s.s_address_mode;
++            samplers.push((i, device.new_sampler_state(&s)?));
++        }
++        let mut vbufs = Vec::new();
++        for &(i, off, len) in &c.vbufs {
++            vbufs.push((i, device.new_buffer_with_bytes(slice(data, off, len)?, ResourceOptions::shared())?));
++        }
++
++        let command_buffer = queue.command_buffer()?;
++        let mut seed_buffers = Vec::new();
++        if !c.seeds.is_empty() {
++            let mut blit = command_buffer.blit_command_encoder()?;
++            for &(i, off) in &c.seeds {
++                let (_, fmt, t) = targets.iter().find(|(j, _, _)| *j == i).ok_or("a seed for no attachment")?;
++                let row = w * bytes_per_pixel(*fmt);
++                seed_buffers.push(device.new_buffer_with_bytes(slice(data, off, (row * h) as usize)?, ResourceOptions::shared())?);
++                blit.copy_from_buffer_to_texture(seed_buffers.last().ok_or("seed")?, 0, row, row * h, Size::new(w, h, 1), t, 0, 0,
++                    Origin::new(0, 0, 0), BlitOption::None)?;
++            }
++            blit.end_encoding()?;
++        }
++        let mut e = command_buffer.render_command_encoder(&pass)?;
++        e.set_render_pipeline_state(&state)?;
++        e.set_viewport(Viewport::new(0.0, 0.0, w as f64, h as f64, 0.0, 1.0))?;
++        for (i, b) in &vbufs {
++            e.set_vertex_buffer(Some(b), 0, *i)?;
++        }
++        let mut fbufs = Vec::new();
++        for &(i, off, len) in &c.fbufs {
++            let bytes = slice(data, off, len)?;
++            if len > 4096 {
++                fbufs.push(device.new_buffer_with_bytes(bytes, ResourceOptions::shared())?);
++                e.set_fragment_buffer(fbufs.last(), 0, i)?;
++            } else {
++                e.set_fragment_bytes(bytes, i)?;
++            }
++        }
++        for (i, t) in &textures {
++            e.set_fragment_texture(Some(t), *i)?;
++        }
++        for (i, s) in &samplers {
++            e.set_fragment_sampler_state(Some(s), *i)?;
++        }
++        e.draw_primitives(PrimitiveType::Triangle, 0, c.count as u32, 1, 0)?;
++        e.end_encoding()?;
++        let mut readbacks = Vec::new();
++        let mut blit = command_buffer.blit_command_encoder()?;
++        for (_, fmt, t) in &targets {
++            let row = w * bytes_per_pixel(*fmt);
++            let rb = device.new_buffer(row * h, ResourceOptions::shared())?;
++            blit.copy_from_texture_to_buffer(t, 0, 0, Origin::new(0, 0, 0), Size::new(w, h, 1), &rb, 0, row, row * h, BlitOption::None)?;
++            readbacks.push(rb);
++        }
++        blit.end_encoding()?;
++        command_buffer.commit()?;
++        if command_buffer.wait_until_completed_for(WAIT).is_err() {
++            stop = Some(format!("{}: the command buffer did not complete within {WAIT:?}", c.name));
++            return Err("not completed".into());
++        }
++        match command_buffer.status() {
++            CommandBufferStatus::Completed => {}
++            status => {
++                // A command buffer the GPU ended in error: nothing more is sent.
++                stop = Some(format!("{}: the command buffer ended {status:?}", c.name));
++                return Err("ended in error".into());
++            }
++        }
++        let mut out = Vec::new();
++        for rb in &readbacks {
++            out.extend_from_slice(&contents(rb)?);
++        }
++        Ok(out)
++    })();
++    match (stop, result) {
++        (Some(why), _) => Drawn::Stop(why),
++        (None, Ok(bytes)) => Drawn::Bytes(bytes),
++        (None, Err(e)) => Drawn::Failed(e.to_string()),
++    }
++}
++
++/// Draws every case of `pack` over Quartz Core's `library` (its metallib's bytes), writing `selftest.bin` to `out`.
++/// A failed case is written and the next goes on; a command buffer that does not complete, or ends in error, stops the
++/// test (Err, its reason also written).
++pub fn run(device: &Device, library: &[u8], pack: &[u8], out: &mut dyn Write, progress: &Progress) -> std::result::Result<(), (u32, String)> {
++    let began = Instant::now();
++    let io = |e: std::io::Error| (NO_FILE, format!("selftest.bin: {e}"));
++    let (text, data) = unpack(pack).map_err(|why| (BAD_PACK, why))?;
++    let cases = parse(text);
++    let mut head = format!("kebab-self-test 1\ndevice {}\npack {:08x} {}\nlibrary {:08x} {}\n", device.name().replace('\n', " "),
++        crc32(pack), pack.len(), crc32(library), library.len());
++    let made = device.new_library_with_data(library);
++    if let Err(e) = &made {
++        head += &format!("stopped: Quartz Core's library: {}\n", e.to_string().replace('\n', " "));
++    }
++    out.write_all(head.as_bytes()).map_err(io)?;
++    let library = made.map_err(|e| (NO_LIBRARY, format!("Quartz Core's library: {e}")))?;
++    let queue = device.new_command_queue().map_err(|e| (STOPPED, format!("a command queue: {e}")))?;
++    let mut written = head.len() as u64;
++    for c in &cases {
++        let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(device, &queue, &library, c, data)))
++            .unwrap_or_else(|_| Drawn::Failed("panicked".into()));
++        let record = match &drawn {
++            Drawn::Bytes(bytes) => {
++                let mut r = format!("case {} {}\n", c.name, bytes.len()).into_bytes();
++                r.extend_from_slice(bytes);
++                r
++            }
++            Drawn::Failed(why) | Drawn::Stop(why) => format!("case {} failed: {}\n", c.name, why.replace('\n', " ")).into_bytes(),
++        };
++        out.write_all(&record).map_err(io)?;
++        written += record.len() as u64;
++        progress.cases.fetch_add(1, Ordering::Relaxed);
++        progress.bytes.store(written, Ordering::Relaxed);
++        progress.millis.store(began.elapsed().as_millis() as u64, Ordering::Relaxed);
++        match drawn {
++            Drawn::Bytes(_) => {}
++            Drawn::Failed(why) => {
++                progress.failed.fetch_add(1, Ordering::Relaxed);
++                progress.note(&format!("{}: {why}", c.name));
++            }
++            Drawn::Stop(why) => {
++                let _ = out.write_all(format!("stopped: {why}\n").as_bytes());
++                let _ = out.flush();
++                return Err((STOPPED, why));
++            }
++        }
++        std::thread::sleep(PAUSE);
++    }
++    let tail = format!("end {} {} {}\n", progress.cases.load(Ordering::Relaxed), progress.failed.load(Ordering::Relaxed),
++        began.elapsed().as_millis());
++    out.write_all(tail.as_bytes()).map_err(io)?;
++    out.flush().map_err(io)?;
++    progress.bytes.store(written + tail.len() as u64, Ordering::Relaxed);
++    Ok(())
++}
++
++/// Starts the test once a process: after `delay`, on a thread of its own, writing `folder/selftest.bin`. False if it was
++/// started before, if the pack is empty or if the thread could not start (the state says which).
++pub fn start(device: Device, folder: PathBuf, pack: &'static [u8], delay: Duration, progress: &'static Progress) -> bool {
++    if progress.state.compare_exchange(OFF, WAITING, Ordering::AcqRel, Ordering::Acquire).is_err() {
++        return false;
++    }
++    if pack.is_empty() {
++        progress.state.store(NO_PACK, Ordering::Release);
++        return false;
++    }
++    let spawned = std::thread::Builder::new().name("m2v-self-test".into()).spawn(move || {
++        std::thread::sleep(delay);
++        progress.state.store(DRAWING, Ordering::Release);
++        let began = Instant::now();
++        let result = (|| {
++            let library = std::fs::read(LIBRARY).map_err(|e| (NO_LIBRARY, format!("{LIBRARY}: {e}")))?;
++            let mut file = std::fs::File::create(folder.join("selftest.bin")).map_err(|e| (NO_FILE, format!("selftest.bin: {e}")))?;
++            run(&device, &library, pack, &mut file, progress)
++        })();
++        progress.millis.store(began.elapsed().as_millis() as u64, Ordering::Relaxed);
++        match result {
++            Ok(()) => progress.state.store(DONE, Ordering::Release),
++            Err((state, why)) => {
++                if let Ok(mut w) = progress.why.lock() {
++                    *w = why.chars().filter(|c| !c.is_control()).take(80).collect();
++                }
++                progress.state.store(state, Ordering::Release);
++            }
++        }
++    });
++    if spawned.is_err() {
++        progress.state.store(NO_THREAD, Ordering::Release);
++        return false;
++    }
++    true
++}
+diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-15 11:17:48.149851149 +0800
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-15 11:33:15.489335987 +0800
+@@ -2085,6 +2085,10 @@
+  if(cache){gJournalPath=std::string(cache)+"/pipelines.log";gJournalBegan=nowUs();}
+  houji_gpu_trace::start(cache);
+  houji_cpu_profile::start(cache);
++#if HOUJI_GPU_SELF_TEST
++ // kebab hj-0025: backboardd draws the built-in self-test once, 60 s on, into selftest.bin beside the journal.
++ if(cache && !strcmp(getprogname(),"backboardd"))nmb_self_test_start(gDevice,cache);
++#endif
+  char name[128]={};nmb_device_name(gDevice,name,sizeof name);gName=[NSString stringWithUTF8String:name];gRegistryID=registryID;
+  // The target families supportsFamily: answers true, with the rows of Apple's tables the device does not meet in them (nmb_device_family_waivers).
+  {char waived[4096]={};nmb_device_family_waivers(gDevice,waived,sizeof waived);
+@@ -2266,6 +2270,13 @@
+  uint64_t freshZeroed[2]={};if(gDevice)nmb_device_fresh_zeroed(gDevice,freshZeroed);
+  row("INIT green-marker=%llu plans=%llu fz%llu/%lluM",(unsigned long long)patternProbe[0],(unsigned long long)patternProbe[1],
+      (unsigned long long)freshZeroed[0],(unsigned long long)(freshZeroed[1]/1000000));
++ // kebab hj-0025: the self-test, once started: ST its state (1 waiting, 2 drawing, 3 done; 4 and above stopped early, see
++ // NativeMetalObjects.h), n cases written, f of them failed, ms, b kilobytes written; SE its first failure's or stop's reason.
++ {uint64_t st[5]={};char why[84]={};
++  if(nmb_self_test_state(st,why,sizeof why) && st[0]){
++   row("ST st%llu n%llu f%llu ms%llu b%lluk",(unsigned long long)st[0],(unsigned long long)st[1],(unsigned long long)st[2],
++    (unsigned long long)st[3],(unsigned long long)(st[4]>>10));
++   if(why[0])row("SE %.80s",why);}}
+  row("ANS hits=%llu misses=%llu entries=%llu",(unsigned long long)gAnswerHits.load(),
+      (unsigned long long)gAnswerMisses.load(),(unsigned long long)gAnswerEntries.load());
+  row("TU mode=%s flags=%s",houji_turnip::renderMode(),getenv("TU_DEBUG")?:"unset");
+diff -ruN a/tools/build-metal.py b/tools/build-metal.py
+--- a/tools/build-metal.py	2026-12-15 11:17:48.278850772 +0800
++++ b/tools/build-metal.py	2026-12-15 11:33:15.489646856 +0800
+@@ -81,6 +81,9 @@
+                         help='kebab hj-0022: build the bridge with fat link-time optimization and one code unit; default off')
+     parser.add_argument('--turnip-render-mode', choices=['sysmem', 'autotune'], default='sysmem',
+                         help='Explicit comparison: allow Turnip to select GMEM; concurrent binning stays off')
++    parser.add_argument('--gpu-self-test', type=Path, metavar='PACK',
++                        help="kebab hj-0025, diagnostic only: backboardd draws the pack's Quartz Core pipelines once, 60 s after "
++                             'its device opens, into selftest.bin in its shader cache folder; default off')
+     parser.add_argument('--diagnostic-fresh-pattern', choices=['green'],
+                         help='Diagnostic only: mark fresh optimized RGBA8/BGRA8 private texture patterns; not a rendering fix')
+     args = parser.parse_args()
+@@ -138,9 +141,15 @@
+                                     json.dumps(str(runtime / 'crates' / crate)))
+     (bridge / 'Cargo.toml').write_text(manifest)
+     shutil.copyfile(ROOT / 'graphics/bridge/Cargo.lock', bridge / 'Cargo.lock')
++    # kebab hj-0025: the self-test's pack, built into the bridge; an empty one in a build without the self-test.
++    self_test_pack = args.gpu_self_test.resolve() if args.gpu_self_test else out / 'self-test-none.pack'
++    if not args.gpu_self_test:
++        self_test_pack.write_bytes(b'')
++    elif not self_test_pack.read_bytes().startswith(b'kebab-self-test-pack 1 '):
++        parser.error('--gpu-self-test: not a kebab-self-test-pack 1 file')
+     env = dict(os.environ, CARGO_INCREMENTAL='0', IPHONEOS_DEPLOYMENT_TARGET='16.0',
+                NMB_RUNTIME_ID=runtime_id, NMB_FIXTURE_AIR=str(args.fixture_air.resolve()),
+-               NMB_FC_AIR=str(args.function_constant_air.resolve()))
++               NMB_FC_AIR=str(args.function_constant_air.resolve()), NMB_SELF_TEST_PACK=str(self_test_pack))
+     env.pop('DYLD_LIBRARY_PATH', None)
+     # kebab hj-0022: link-time optimization across metal2vulkan, its runtime and the bridge, through cargo's profile
+     # variables. No profile setting of the caller's environment reaches the build: a build without --lto is cargo's
+@@ -161,6 +170,7 @@
+               '-DHOUJI_GPU_STAGE_TRACE=' + str(int(args.gpu_stage_trace)),
+               '-DHOUJI_GPU_CPU_PROFILE=' + str(int(args.gpu_cpu_profile)),
+               '-DHOUJI_ENCODE_THREAD=' + str(int(args.encode_thread)),
++              '-DHOUJI_GPU_SELF_TEST=' + str(int(bool(args.gpu_self_test))),
+               '-I', str(ROOT / 'graphics/include'), '-I', str(args.mesa_include.resolve())]
+     pm4 = ['xcrun', 'clang', *common, '-c', str(ROOT / 'graphics/include/AdrenoPM4.c'), '-o', str(out / 'AdrenoPM4.o')]
+     archive = target / 'aarch64-apple-ios/release/libnative_metal_bridge.a'
+@@ -194,6 +204,8 @@
+                   diagnostic_fresh_pattern=args.diagnostic_fresh_pattern,
+                   gpu_cpu_profile=args.gpu_cpu_profile,
+                   encode_thread=args.encode_thread,
++                  gpu_self_test=(dict(process='backboardd', delay_seconds=60, pack_bytes=self_test_pack.stat().st_size,
++                                      pack_sha256=digest(self_test_pack)) if args.gpu_self_test else None),
+                   lto=dict(lto='fat', codegen_units=1) if args.lto else None,
+                   runtime_archive_sha256=digest(archive),
+                   plugin_sha256=digest(bundle / 'NativeAdrenoMetal'),

@@ -1,0 +1,22 @@
+{
+  "payload": "out/payload-p134g25stage.img",
+  "bytes": 67108864,
+  "sha256": "405e2b3fff590ac7fa92bdc2f52e1909da21a825cabb597abc50370fa82347ab",
+  "label": "KEBABESP",
+  "menu_timeout": 3,
+  "files": [
+    "::/EFI/",
+    "::/EFI/UniXNU/",
+    "::/EFI/UniXNU/Payloads/",
+    "::/EFI/UniXNU/unixnu.toml",
+    "::/EFI/UniXNU/Payloads/kernel.macho.trustcache",
+    "::/EFI/UniXNU/Payloads/kernel.macho.adt",
+    "::/EFI/UniXNU/Payloads/kernel.macho"
+  ],
+  "kernel_args": "-v keepsyms=1 debug=0x14e cpus=8 rd=ufsroot0 ufsroot=userdata kebabusb=1 kebabusb_early=1 kebab_pmgr_nub=1 kebab_pon_write=1 ufsmedia=1 ufsmedia_root=2 kebab_cs=15 kebab_qsee_utc=1797305803 kebab_apfs_probe=6 kebab_cryptex_dirs=1 ufsrw=1",
+  "kernel_args_bytes": 237,
+  "kernel_sha256": "8c7f52068f0085e210690d9c54c4f29d7534bf786fd080389da19f43c35ce4b9",
+  "adt_sha256": "126329e0f8e05a3a32396c8540cb6a540e2e9ff875fbe09606ee3548b25ec9fd",
+  "trust_cache_sha256": "23c05e1cf71804f750655c4f66c0ef2abc2834b8d9fb437831c3471cc8d3a9f6",
+  "hardware_tested": false
+}

@@ -1,0 +1,33 @@
+diff -ruN a/bsd/dev/kebab_log_pull.c b/bsd/dev/kebab_log_pull.c
+--- a/bsd/dev/kebab_log_pull.c	2026-12-15 11:34:12.229391409 +0800
++++ b/bsd/dev/kebab_log_pull.c	2026-12-15 11:34:12.385313080 +0800
+@@ -23,6 +23,9 @@
+  *
+  * kebab 0101: and the plug-in's pipeline journal, pipelines.log, from the same folders: a path under
+  * /private/var/ ending in /m2v/pipelines.log or /m2v-houji-backboardd/pipelines.log.
++ *
++ * kebab 0102: and hj-0025's self-test output, selftest.bin, from the same folders: a path under /private/var/
++ * ending in /m2v/selftest.bin or /m2v-houji-backboardd/selftest.bin.
+  */
+ #include <sys/param.h>
+ #include <sys/types.h>
+@@ -67,7 +70,9 @@
+ static const char profile_under[] = "/private/var/";
+ static const char *const profile_ends[] = { "/m2v/cpu-profile.log", "/m2v-houji-backboardd/cpu-profile.log",
+     /* kebab 0101: the plug-in's pipeline journal */
+-    "/m2v/pipelines.log", "/m2v-houji-backboardd/pipelines.log" };
++    "/m2v/pipelines.log", "/m2v-houji-backboardd/pipelines.log",
++    /* kebab 0102: hj-0025's self-test output */
++    "/m2v/selftest.bin", "/m2v-houji-backboardd/selftest.bin" };
+ 
+ static bool
+ profile_path(const char *path, size_t length)
+@@ -183,7 +188,7 @@
+ 	}
+ 	if (!under && !profile_path(path, path_length)) {
+ 		asked_wrong = "the path is not under /private/var/db/diagnostics/ or /private/var/db/uuidtext/, nor a "
+-		    "cpu-profile.log or pipelines.log in an m2v folder under /private/var/";
++		    "cpu-profile.log, pipelines.log or selftest.bin in an m2v folder under /private/var/";
+ 		return;
+ 	}
+ 	memcpy(asked_path, path, path_length);

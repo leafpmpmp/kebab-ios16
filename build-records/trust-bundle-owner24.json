@@ -1,0 +1,66 @@
+{
+  "bundle": "work/payload/kernel.macho-app-owner24.trustcache",
+  "bytes": 68588,
+  "sha256": "23c05e1cf71804f750655c4f66c0ef2abc2834b8d9fb437831c3471cc8d3a9f6",
+  "offsets": [
+    20,
+    66284,
+    67772,
+    68516
+  ],
+  "modules": [
+    {
+      "component": "StaticTrustCache",
+      "member": "Firmware/087-86698-044.dmg.trustcache",
+      "im4p_sha256": "63e01c03b31e1532a5581a24865490673f0b5c297b0199fe0095637c6100ef4b",
+      "entries": 2760,
+      "module_bytes": 66264,
+      "module_sha256": "b7ab28e0009900326ae685a88748008a9653e6bcbd70674135dac4eb5231ad64"
+    },
+    {
+      "component": "Cryptex1,SystemTrustCache",
+      "member": "Firmware/087-86593-047.dmg.trustcache",
+      "im4p_sha256": "9cc478fe3525e2683b5b9ea1eea0851eaebebdab21d206556233400e59d2e361",
+      "entries": 61,
+      "module_bytes": 1488,
+      "module_sha256": "8aae4c42fd70770d0d211c080982b3ef9ae5cf2cf98f918fd116fadb095b3f6a"
+    },
+    {
+      "component": "Cryptex1,AppTrustCache",
+      "member": "Firmware/087-86715-047.dmg.trustcache",
+      "im4p_sha256": "4e5fc21a171e7fc0e05698c83b9c080307e7cf57a3e88b09cfe0b4e135674067",
+      "entries": 30,
+      "module_bytes": 744,
+      "module_sha256": "1ecb130157f49aff8df335017ccb8f8623fa035a2da6bc155bd359d7fbfb07f2"
+    },
+    {
+      "component": "owner",
+      "files": [
+        {
+          "file": "NativeAdrenoMetal",
+          "sha256": "cce38cf5183e2c5cb8d12e2a93e34ab4fba4cfada639a7b6f2b86fbbcb6b7682",
+          "cdhash": "d0d41f8af6ff0156ce43e37df4e095db67e1afa5",
+          "identifier": "org.blu-sharky.NativeAdrenoMetal",
+          "hash_type": 2
+        },
+        {
+          "file": "libvulkan_freedreno.dylib",
+          "sha256": "5e61ecb080237e27f70ced46f6be291bd9d160473f477d114bfa9fe6f6d4931b",
+          "cdhash": "e148c441389d09d859af2cab45982c1959d0c0c3",
+          "identifier": "org.blu-sharky.turnip",
+          "hash_type": 2
+        }
+      ],
+      "entries": 2,
+      "uuid": "6f655f1ff2ad6d67d8c7c414dd26cbab",
+      "hash_type": 2,
+      "flags": 0,
+      "constraint_category": 0,
+      "module_bytes": 72,
+      "module_sha256": "53dd1a3d66cd3d486b53b8c6120143a0e51297bfeed9db8f170591c52e2aac6c"
+    }
+  ],
+  "valid_trust_caches_port": true,
+  "cdhashes_changed": false,
+  "owner_module": true
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test tools/kebab-log-pull.py on console logs written the way the kernel writes them (kebab 0042, 0099, 0101).
+"""Test tools/kebab-log-pull.py on console logs written the way the kernel writes them (kebab 0042, 0099, 0101, 0102).
 
 The kernel counts through the whole file for every request: 96-byte lines are labelled with their start, but the last,
 partial line is labelled with where the count stopped (the file's end, for a request that stops before it).
@@ -17,6 +17,7 @@ from pathlib import Path
 TOOL = Path(__file__).resolve().parents[2] / 'kebab-log-pull.py'
 JOURNAL = '/private/var/mobile/Library/Caches/com.apple.backboardd/m2v/pipelines.log'
 PROFILE = '/private/var/mobile/Library/Caches/com.apple.backboardd/m2v/cpu-profile.log'
+SELFTEST = '/private/var/mobile/Library/Caches/com.apple.backboardd/m2v/selftest.bin'
 
 
 def request(path, data, offset, length, drop=()):
@@ -101,6 +102,9 @@ def main():
     # 7. The sampler's name, a refused path, and a start past the end.
     code, text, got = run(request(PROFILE, data, 0, 0), PROFILE)
     check('the sampler\'s file', code == 0 and got == data, text)
+    binary = bytes(random.Random(25).randrange(256) for _ in range(5000)) + b'\n\r\x00'
+    code, text, got = run(request(SELFTEST, binary, 0, 0), SELFTEST)
+    check('the self-test\'s binary file', code == 0 and got == binary, text)
     code, text, got = run(request(JOURNAL, data, 0, 0), '/private/var/tmp/pipelines.log')
     check('a path outside the folders is refused', code != 0 and got is None, text)
     code, text, got = run(request(JOURNAL, data, 0, 0), JOURNAL, len(data) + 1)
