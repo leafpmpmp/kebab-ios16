@@ -1,11 +1,11 @@
 {
   "out": "out/kebab-p134g27stage.img",
   "bytes": 87461888,
-  "sha256": "9ec2256ba307d506fcaaf7d0feb5002ec305fe3a2855308fdddf78ec04c4d9be",
+  "sha256": "296798f3a55b436b7ac910ab8b0383103f830a986a38036b4f09e6a3799673cb",
   "image": {
     "file": "out/kebab-p134g27stage-base.img",
     "bytes": 74199040,
-    "sha256": "6b2c4b90bac9f77ca01edd195177ec7a5143affe25c3cfd64fa0d46a0151c2d8"
+    "sha256": "5938b9c4ecc3afaeb45aac1ea883eb6d3bc6c39601d8dd95168c3650bbd55185"
   },
   "blob": {
     "file": "work/gpu-overlay/gpu-overlay-27.zlib",

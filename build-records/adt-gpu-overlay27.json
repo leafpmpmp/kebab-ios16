@@ -1,5 +1,5 @@
 {
-  "note": "hj-0027: the device trees for GPU overlay generation 27 (plug-in 26: the ASTC layout fix and the ASTC trace, built with LTO). Staging from kernel.macho-gpu-metal1.adt as generation 26's; the normal image's from kernel.macho-gpu-overlay18-metal2-level6-ddr1-llcc2-boost.adt (run 161's base) with only hios-gpu-overlay replaced.",
+  "note": "hj-0027: the device trees for GPU overlay generation 27 (plug-in 26: the ASTC layout fix and the ASTC trace, built with LTO). Staging from kernel.macho-gpu-metal1.adt as generation 26's; the normal image's from kernel.macho-gpu-overlay18-metal2-level6-ddr1-llcc2-boost.adt (run 161's base) with only hios-gpu-overlay replaced. Run 172: the staging tree as first built carried generation 26's stage record (the image script's substitution missed hios-gpu-overlay-stage-26); the kernel refused it before writing; this is the rebuilt one, with generation 27's.",
   "normal": {
     "input_sha256": "0de1c6c478556b1d8b4eb45c327eff4ed8d5a9f2467cb32a22602ed2b3dfa8dd",
     "output": "work/payload/kernel.macho-gpu-overlay27-metal2-level6-ddr1-llcc2-boost.adt",
@@ -19,7 +19,7 @@
     "input_sha256": "611b43048677c216ce47f6d0b3428d5b4f54719c3696278d3656cda49143801b",
     "output": "work/payload/kernel.macho-gpu-overlay27-stage.adt",
     "bytes": 4058232,
-    "sha256": "db2a9790d7555d6f6f5f8793104215a9c5f385073417479e6d1077a9e0ea5aa0",
+    "sha256": "bb642157e12a4781526452aca6192fbf8281a96baea5fe8692c660a3ea41a8a8",
     "added": {
       "hios-gpu-overlay": {
         "bytes": 716,
@@ -27,7 +27,7 @@
       },
       "hios-gpu-overlay-stage": {
         "bytes": 64,
-        "sha256": "8ba8c1a27e7112b8a59a0050701228a258422f5524ce6154c8969d0d6635b7c9"
+        "sha256": "ab1667f6b043b87372fca0b47cbaedd3ee64f68911fe8db14adfb8489c227cae"
       }
     },
     "replaced": {

@@ -6324,12 +6324,29 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - On the phone: `/private/preboot/.hios-gpu-27`.
     - 0072's host test: 591 passed.
     - Record `build-records/gpu-overlay-27.json`.
-  - **ADTs** (`build-records/adt-gpu-overlay27.json`): normal `43d1f7d4…` (34 bytes from generation 26's), staging `db2a9790…` (34 bytes).
+  - **ADTs** (`build-records/adt-gpu-overlay27.json`): normal `43d1f7d4…` (34 bytes from generation 26's), staging `bb642157…` (68 bytes; as first built `db2a9790…`, which run 172 found carried generation 26's stage record).
   - **Images (kernel 134 unchanged, unmuted `8c7f5206…`):**
-    - **172a, staging:** `out/kebab-p134g27stage.img` (`9ec2256b…`, 87,461,888 B): 171a's arguments with the clock refreshed, blob at 0x4800000. Records `payload-p134g27stage.json`, `boot-tail-p134g27stage.json`.
+    - **172a, staging:** `out/kebab-p134g27stage.img` (`296798f3…`, 87,461,888 B, rebuilt in run 172; first `9ec2256b…`): 171a's arguments with the clock refreshed, blob at 0x4800000. Records `payload-p134g27stage.json`, `boot-tail-p134g27stage.json`.
     - **172b, normal:** `out/kebab-p134g27l6d1c2b.img` (`f4c7cacb…`, 74,199,040 B): 171b's 604-byte arguments, owner module 26, generation 27; it differs from 171b only in the device tree and the owner module. Record `payload-p134g27l6d1c2b.json`.
     - Back: `out/kebab-p133g24l6d1c2b.img` (generation 24 stays on Preboot).
-  - **Next, to be asked: run 172** as planned above. In the journal: whether Quartz Core's copies reach the layout with a bytes-per-image that the old rules refused (`old=image`), and the snapshots' zero blocks as made and at first bind; on screen, whether the purple is gone.
+  - **Next: run 172**, below.
+- **Run 172: the snapshots arrive with no zero blocks and without our layout's copy; the purple stays** (owner: "Yes, run 172", 2026-12-15, present, on the home network; logs `p172a.log`, `p172a2.log`, `p172b.log`, `p172c.log`, journal `logs/p172-pull1/`, `logs/p172-pull2/`).
+  - **172a, first try: refused, nothing written.** The image script was made from hj-0026's by substitution, which changed `hios-gpu-overlay-26` but not `hios-gpu-overlay-stage-26`. So the staging tree carried generation 27's manifest with generation 26's stage record (`8ba8c1a2…`). The kernel refused the device tree's records before reading the blob ("stage record (entry -1)") and panicked (`kebab APFS probe failed: 22`); nothing was written. Rebuilt with generation 27's stage record (`ab1667f6…`, checked against the overlay's record before building); the records in `build-records/` are the rebuilt image's. 172b's tree carries only the manifest and was right.
+  - **172a:** staged generation 27: 6 files, 35,770,179 B, under `/private/preboot/.hios-gpu-27`; the every-boot check passed.
+  - **172b:** generation 27 mounted (319 ms), GPU chain passed 21 steps. The owner had set the phone to light mode before this boot.
+    - **Safari's tab overview (14:05):** still purple, on a light background: rows 0–1 `eebeee f5c4f6 f6c4f6`, row 5 `b392b3 977c97`, row 9 `f5d8f5 f4e0f4`. Red and blue level, green 25–50 lower: the same signature.
+    - **App switcher, a card pushed left (14:07):** the card behind (left column) `c4b0c5 c2adc0 c8acc3 c2a3c3`; the front card `f9f5ed`, not tinted.
+    - **`AU` at the end:** `i0 o0 r0 w0 h0 s0 p0 old0 n18 z0 b18 y0`.
+    - **Journal:** 18 `A new` lines: 4 at 1125 × 2436 (#1–#4), 14 at 846 × 1827 (#5–#18). Every one has `zero=0` as made and again at its first bind. **No `U` line at all:** Quartz Core never copied into these textures through our layout. Their memory came already filled, exactly the layout's size (`len` = `lb`): read from a stored snapshot or kept, not uploaded.
+    - mediaserverd did not abort this time (run 171's abort was not repeated).
+  - **172c:** back on `p133g24l6d1c2b`: generation 24 mounted, GPU chain passed.
+  - **What this means:**
+    - The refused-copy cause is ruled out for this purple: no copy took place, and no block is zero. The layout fix stays (it is Apple's rule, measured), but it did not change what is drawn.
+    - The snapshots' bytes reach the texture whole and nonzero. The purple is either **in the stored picture** (the snapshot was taken from a frame that was already purple, so the encoded blocks hold the tint) or **in how 846 × 1827 ASTC reaches the sampler** (the runtime's copy of the block rows into its shadow image with a partial last block row, or Turnip's sampling). The 1125 × 2436 snapshots, whose height is whole blocks, drew right in run 171.
+  - **Next, to be asked: plan hj-0028,** which tells those two apart on the phone, without sending any picture off it:
+    - In each `A` line, statistics of the stored blocks that need no full decode: the count of void-extent (constant-colour) blocks and their mean colour, read straight from the block, and the count of blocks whose encoding is reserved (those decode to the error colour). A tinted mean says the stored picture is purple; a neutral one says the bytes are clean and the purple is made after.
+    - The decoded texture itself: backboardd samples each new snapshot once on the GPU into a small RGBA8 image (a few hundred texels), and the `A` line gives its mean and the signature count, set beside the void-extent colours of the same blocks.
+    - If the stored picture is purple: where snapshots are taken (the render that produces them) is next, and whether new snapshots, made under the current GPU, are tinted.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
