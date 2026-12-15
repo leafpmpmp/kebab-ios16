@@ -6664,6 +6664,45 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **Next, to be asked:**
     - Settle it first: read Safari's new launch image itself (2,062 B) and decode it on the host. Its header gives its size, and its blocks its colour. `LOGGET` reads only the diagnostics folders and the plug-in's files today, so this is a kernel change for one more path kind (launch images under an app's `Library/SplashBoard`), read-only.
     - If it is purple: find the render that makes it (splashboardd's launch-image render, and whether it runs through our plug-in in its own process).
+- **Plan: 0105 and run 177, Safari's launch images read and decoded** (owner: "Yes, plan it", 2026-12-15; read-only: kebab_log_pull.c's sending code, ImageIO's strings in `work/dsc-20H392`). Nothing built.
+  - **The question:** is the launch image SplashBoard made in run 176 (2,062 B, 17:08:53) itself flat purple? Run 176 tied it to the purple textures by timing only.
+  - **The files' format** (ImageIO's strings):
+    - "KTX with LZFSE compressed ASTC data": a KTX header, then the ASTC blocks compressed with LZFSE, from `bvx2` to `bvx$` (ImageIO checks both markers).
+    - ImageIO also has an ASTC "twiddler" (blocks stored in the GPU's tiled order) and an "ASTC watermark" check ("the image was created on a different hardware"). For a flat image the order does not matter; the decoder reports the header's key-value entries, so a watermark shows if there is one.
+    - On the host, the Mac's own `compression_tool -decode -a lzfse` reads such streams (checked with a round trip of its own; nothing downloaded).
+  - **0105 (kernel 137 on 136): console `SNAPGET <bundle>`.** Read-only.
+    - **The argument** is taken as `SNAPASIDE`'s is: letters, digits, dots and dashes, starting with a letter or digit, up to 100 characters, copied out of the USB buffer and used once.
+    - **The app** is the one container whose `Snapshots/<bundle> - {DEFAULT GROUP}` is a folder under `Library/SplashBoard`, `.kebab-old` or `.kebab-new`, each step found without following links. With none or more than one, nothing is read.
+    - **The files:** in that container's three roots, only the launch group folder and its `downscaled/` folder: regular files found without following, whose names end in `.ktx`. Scene snapshots (`sceneID:…` folders, pictures of the app's screens) are never read.
+    - **Limits:** at most 16 files and 64 KiB a file (launch images are 1–3 KB); a larger file is named with its size, not sent.
+    - **What is sent**, per file:
+      - a start line: its number, root and path relative to the root (masked as `SNAPLS` masks: UUID, HEX, `?`), size, creation and modification times;
+      - its bytes, as `LOGGET` sends them: base64 lines with offsets, a crc32 at the end;
+      - the same Wi-Fi blanking as `LOGGET` (no network joined: refused, as `LOGGET` is).
+    - The container is never named. Nothing is written, renamed or deleted.
+    - **Wiring** (`kebab_usb.c`): `SNAPGET ` as command 136, armed like `SNAPASIDE`, run on the console's thread, then a flush. No other command is found inside the line run 177 sends.
+  - **Host tools:**
+    - `tools/kebab-snapget.py`: puts each file back together from the console log, checks its size and crc32, and lists what was refused or lost.
+    - `tools/kebab-ktx.py`, run on the Mac: reads the KTX header (size, format, levels, key-value entries) and decodes the LZFSE stream with `compression_tool`. Then it reads every ASTC block: void-extent or not, the void-extent colours, and how many carry the purple's signature (as hj-0028's check counts them).
+  - **Host tests,** on the `SNAPLS` shim, with stand-ins for the file read and the Wi-Fi blanking:
+    - the files of one container across the three roots;
+    - a file too big, a link, a folder named `.ktx`, a scene snapshot folder (never read);
+    - more than 16 files;
+    - names masked; no container named;
+    - the bytes put back by `kebab-snapget.py` identical to the tree's files, and its crc check failing on a changed line;
+    - mutants of each check, and the wiring's.
+    - `kebab-ktx.py` on made KTX files: raw, and LZFSE-compressed on the Mac.
+  - **Image `p137g24l6d1c2b`:** kernel 137 with the base image's inputs (generation 24, as `p133g24l6d1c2b`: its ADT, owner module and arguments) in a 0x407A000 payload. The ASTC check is not needed: this run reads files only.
+  - **Run 177** (on the home network; the owner need not touch the phone):
+    1. Boot; `SNAPLS`.
+    2. `SNAPGET com.apple.mobilesafari`: Safari's new launch images (2,062 B and 1,222 B) and the old ones under `.kebab-old` (four of 2,043 B, 1,216 B, 1,615 B and 1,004 B).
+    3. Back to `p133g24l6d1c2b`.
+    4. On the host: the files put back and decoded; old and new compared.
+  - **What each answer leads to:**
+    - **The new files are flat `f9c6f9` or `b34db3`, with the signature:** today's launch-image render makes the purple. Next is that render: splashboardd's, and whether it runs through our plug-in in its own process.
+    - **The new files are not purple** (a plain grey, say): the purple textures come from elsewhere. Next is finding which image the tab overview's background is.
+    - **The old files decode to the purple colours:** this confirms run 175's dating with the files' own contents.
+  - **Risk:** reading only. A new kind of read: launch-image files in an app's container, at most 16 files of 64 KiB.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
