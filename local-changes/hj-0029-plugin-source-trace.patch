@@ -1,0 +1,954 @@
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeFrameTrace.rs b/graphics/metal/AdrenoMetal/bridge/NativeFrameTrace.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeFrameTrace.rs	2026-12-15 13:03:05.000000000 +0800
++++ b/graphics/metal/AdrenoMetal/bridge/NativeFrameTrace.rs	2026-12-15 20:25:30.886276794 +0800
+@@ -10,8 +10,12 @@
+ //! `Settings::passes` passes and `Settings::bytes` bytes of copies. A still screen draws nothing, so a window waits for the
+ //! next frame. The trace stops once it has written `Settings::journal` bytes.
+ //!
++//! kebab hj-0029: `force` marks the next pass as watched (the caller's render into a picture of the size the purple textures
++//! have): when no window is open it opens one at once, whatever the arming, at most `Settings::forced` times; when one is
++//! open it joins it as any pass does. `Settings::SOURCE` arms no window by time, so only watched passes open one.
++//!
+ //! The lines, written through the sink (the plug-in's pipeline journal), one write a command buffer once it completes:
+-//!   `T W WINDOW t=MS n=WINDOWS`                    a window opened, MS since the trace started
++//!   `T W WINDOW t=MS n=WINDOWS [forced]`           a window opened, MS since the trace started (`forced`: by a watched pass)
+ //!   `T K W tID fFMT WxHxD lLEVELS aARRAY sSAMPLES tyTYPE smSTORAGE uUSAGE foFBONLY kKIND`   a texture's first sight in a window;
+ //!                                                  KIND (hex, from the caller): 1 IOSurface, 2 over a buffer, 4 that buffer's
+ //!                                                  pages the caller's (no copy), 8 from a heap, 16 a view, 32 made
+@@ -52,6 +56,8 @@
+     pub abandon: Duration,
+     /// Bytes of lines written, after which no pass is traced.
+     pub journal: u64,
++    /// kebab hj-0029: windows watched passes may open at once, whatever the arming (`force`).
++    pub forced: u32,
+ }
+ 
+ impl Settings {
+@@ -64,7 +70,10 @@
+         bytes: 96 << 20,
+         abandon: Duration::from_secs(10),
+         journal: 48 << 20,
++        forced: 0,
+     };
++    /// kebab hj-0029: no window by time; at most 16 opened by watched passes, each as the phone's timed ones.
++    pub const SOURCE: Settings = Settings { start: Duration::ZERO, windows: 0, forced: 16, ..Settings::PHONE };
+ }
+ 
+ /// The trace's states, `progress()[0]` (0 where no trace was started).
+@@ -325,7 +334,12 @@
+ 
+ struct State {
+     window: Option<Window>,
++    /// Windows opened (each window's id): `timed` of them by the arming, `forced` by watched passes (kebab hj-0029).
+     windows: u32,
++    timed: u32,
++    forced: u32,
++    /// kebab hj-0029: the next pass is a watched one (`force`).
++    force_next: bool,
+     next_arm: Instant,
+     passes: HashMap<u64, Pass>,
+     batches: HashMap<u64, Batch>,
+@@ -392,11 +406,14 @@
+             device,
+             settings,
+             began,
+-            gate: AtomicU64::new(settings.start.as_nanos() as u64),
++            gate: AtomicU64::new(if settings.windows == 0 { u64::MAX } else { settings.start.as_nanos() as u64 }),
+             written: AtomicU64::new(0),
+             state: Mutex::new(State {
+                 window: None,
+                 windows: 0,
++                timed: 0,
++                forced: 0,
++                force_next: false,
+                 next_arm: began + settings.start,
+                 passes: HashMap::new(),
+                 batches: HashMap::new(),
+@@ -437,8 +454,23 @@
+         since(self.began, Instant::now()) >= self.gate.load(Ordering::Relaxed)
+     }
+ 
++    /// kebab hj-0029: the next pass is a watched one: when no window is open it opens one at once, whatever the arming, while
++    /// fewer than `Settings::forced` have been opened so; when one is open it joins it as any pass does. The next pass on any
++    /// thread takes the mark (the plug-in marks a pass just before it asks for it; Quartz Core's render server makes its
++    /// passes on one thread at a time).
++    pub fn force(&self) {
++        let mut guard = self.lock();
++        let s = &mut *guard;
++        if !s.stopped && s.forced < self.settings.forced {
++            s.force_next = true;
++            self.regate(s);
++        }
++    }
++
+     fn regate(&self, s: &State) {
+-        let gate = if s.stopped || (s.windows >= self.settings.windows && s.window.as_ref().is_none_or(|w| w.closed)) {
++        let gate = if s.force_next && !s.stopped {
++            0
++        } else if s.stopped || (s.timed >= self.settings.windows && s.window.as_ref().is_none_or(|w| w.closed)) {
+             u64::MAX
+         } else if s.window.as_ref().is_some_and(|w| !w.closed) {
+             0
+@@ -473,6 +505,7 @@
+         if s.stopped {
+             return 0;
+         }
++        let force = std::mem::take(&mut s.force_next);
+         if self.written.load(Ordering::Relaxed) >= self.settings.journal {
+             s.stopped = true;
+             s.why = "journal cap".into();
+@@ -491,9 +524,14 @@
+         }
+         let mut lines = Vec::new();
+         if s.window.as_ref().is_none_or(|w| w.closed) {
+-            if s.windows >= self.settings.windows || now < s.next_arm {
++            if force && s.forced < self.settings.forced {
++                s.forced += 1;
++            } else if s.timed >= self.settings.windows || now < s.next_arm {
+                 self.regate(s);
+                 return 0;
++            } else {
++                s.timed += 1;
++                s.next_arm = now + self.settings.interval;
+             }
+             s.windows += 1;
+             s.window = Some(Window {
+@@ -506,8 +544,8 @@
+                 buffers: HashMap::new(),
+                 samplers: HashMap::new(),
+             });
+-            s.next_arm = now + self.settings.interval;
+-            lines.push(format!("T W {} t={} n={}", s.windows, since(self.began, now) / 1_000_000, s.windows));
++            lines.push(format!("T W {} t={} n={}{}", s.windows, since(self.began, now) / 1_000_000, s.windows,
++                               if force { " forced" } else { "" }));
+             self.regate(s);
+         }
+         let w = s.window.as_mut().expect("an open window");
+@@ -977,7 +1015,9 @@
+         let open = s.window.as_ref().is_some_and(|w| !w.closed);
+         let state = if s.stopped {
+             STOPPED
+-        } else if s.windows >= self.settings.windows && !open && s.batches.is_empty() && s.writing == 0 {
++        } else if s.timed >= self.settings.windows && s.forced >= self.settings.forced && !open && s.batches.is_empty()
++            && s.writing == 0
++        {
+             DONE
+         } else if s.windows == 0 && !open {
+             WAITING
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-15 14:37:52.000000000 +0800
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.h	2026-12-15 20:23:57.767805894 +0800
+@@ -410,6 +410,10 @@
+ bool nmb_frame_trace_due(void);
+ uint64_t nmb_frame_trace_pass(const NmbCommandBuffer *, uint64_t serial, const struct NmbRenderPassDescriptor *,
+                               const uint64_t keys[16], const uint64_t kinds[16]);
++/* kebab hj-0029: the trace started with no window by time; the next pass after nmb_frame_trace_force (a render into a picture
++   of the watched size) opens one at once when none is open, at most 16 times. */
++bool nmb_frame_trace_start_watched(const NmbDevice *, void (*write)(const char *, size_t));
++void nmb_frame_trace_force(void);
+ void nmb_frame_trace_copies(const NmbCommandBuffer *, uint64_t pass, bool after);
+ void nmb_frame_trace_other_encoder(uint64_t serial);
+ void nmb_frame_trace_pipeline(uint64_t pass, uint64_t key, const char *line);
+diff -ruN a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs
+--- a/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-15 14:37:52.000000000 +0800
++++ b/graphics/metal/AdrenoMetal/bridge/NativeMetalObjects.rs	2026-12-15 20:23:57.767717443 +0800
+@@ -241,6 +241,32 @@
+     })
+ }
+ 
++/// kebab hj-0029: as `nmb_frame_trace_start`, with `frame_trace::Settings::SOURCE`: no window by time, at most 16 opened by
++/// watched passes (`nmb_frame_trace_force`).
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_frame_trace_start_watched(device: *const NmbDevice, write: Option<extern "C" fn(*const c_char, usize)>) -> bool {
++    guard(false, || {
++        let write = write.ok_or("null frame-trace writer")?;
++        let device = get(device)?.0.clone();
++        let mut started = false;
++        FRAME_TRACE.get_or_init(|| {
++            started = true;
++            frame_trace::FrameTrace::start(device, frame_trace::Settings::SOURCE, Box::new(move |text: &str| {
++                write(text.as_ptr() as *const c_char, text.len())
++            }))
++        });
++        Ok(started)
++    })
++}
++
++/// kebab hj-0029: the next render pass is a watched one (`FrameTrace::force`); nothing before the trace has started.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_frame_trace_force() {
++    if let Some(t) = FRAME_TRACE.get() {
++        t.force();
++    }
++}
++
+ /// kebab hj-0026: whether a render pass begun now may be traced (a load and a compare).
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_frame_trace_due() -> bool {
+diff -ruN a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm
+--- a/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-15 14:37:52.000000000 +0800
++++ b/graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-15 20:47:42.355638157 +0800
+@@ -52,6 +52,13 @@
+ #ifndef HOUJI_GPU_ASTC_CHECK
+ #define HOUJI_GPU_ASTC_CHECK 0
+ #endif
++// kebab hj-0029: build-metal.py --gpu-source-trace sets 1 (where backboardd's 846 x 1827 pictures come from, into its journal, below).
++#ifndef HOUJI_GPU_SOURCE_TRACE
++#define HOUJI_GPU_SOURCE_TRACE 0
++#endif
++#if HOUJI_GPU_SOURCE_TRACE && !(HOUJI_GPU_FRAME_TRACE && HOUJI_GPU_ASTC_TRACE && HOUJI_GPU_ASTC_CHECK)
++#error "HOUJI_GPU_SOURCE_TRACE needs HOUJI_GPU_FRAME_TRACE, HOUJI_GPU_ASTC_TRACE and HOUJI_GPU_ASTC_CHECK"
++#endif
+ 
+ static NmbDevice *gDevice;
+ static id gDeviceObject;
+@@ -392,6 +399,8 @@
+  }
+  gStart=right?1:2;
+ }
++// kebab hj-0029: by A new line's slot, whether its check found most of its void-extent blocks stored with the signature (a purple picture).
++static std::atomic<bool> gPurple[257];
+ // The texture in A new line #`slot`, made over `memory` with `d`: checked, at most 32 a process.
+ static void check(uint32_t slot,const NmbTexture *texture,uint64_t format,const native_linear::BlockLayout &l,const void *memory,MTLTextureDescriptor *d) {
+  if(!astc_trace::gOn || gTried.fetch_add(1)>=32)return;
+@@ -408,6 +417,7 @@
+  gDone++;gVoid+=c.classes[0];gStoredSignature+=c.stored_signature;gAtVoidSignature+=c.at_void_signature;gVoidMismatch+=c.void_mismatch;
+  gValidMagenta+=c.valid_magenta;gErrorOther+=c.error_other;gDiffer+=c.differ;
+  journal(std::string(head)+" "+summary(c)+" t"+std::to_string(astc_trace::ms()));
++ if(slot && slot<=256)gPurple[slot]=c.classes[0] && c.stored_signature*2>c.classes[0];
+ }
+ }
+ #endif
+@@ -877,6 +887,9 @@
+ #if HOUJI_GPU_FRAME_TRACE
+ @property(nonatomic) uint64_t tracePass;   // kebab hj-0026: the frame trace's id of this render pass, 0 if it is not traced
+ #endif
++#if HOUJI_GPU_SOURCE_TRACE
++@property(nonatomic) uint64_t sourceSeq;   // kebab hj-0029: this encoder's number in the source trace's ring, 0 if none
++#endif
+ - (void)declareResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages;
+ @end
+ // kebab hj-0021 queue begin
+@@ -1041,6 +1054,107 @@
+ #else
+ #define FRAME_TRACE(...) do{}while(0)
+ #endif
++#if HOUJI_GPU_SOURCE_TRACE
++// kebab hj-0029: where the purple 846 x 1827 pictures come from (NativeSourceTrace.h; diagnostic only, nothing here changes a result).
++// In backboardd: the Q lines (how the first 64 ASTC textures made over memory got their bytes), the S lines (textures made at the
++// watched size, and their IOSurfaces), and the G dumps (the encoders begun in the 5 s before an ASTC texture of the watched size, or a
++// purple one, was made). The frame trace opens its windows only on a render into a texture of the watched size (at most 16).
++#include "NativeSourceTrace.h"
++namespace source_hook {
++static source_trace::Dumps gDumps;
++static std::atomic<uint32_t> gQ,gS;
++static std::atomic<uint64_t> gWatched,gWatchedTraced;
++static const bool gBackboardd=!strcmp(getprogname(),"backboardd");
++static bool on() {return gBackboardd && !gJournalPath.empty();}
++static unsigned long long ms() {return (unsigned long long)((nowUs()-gJournalBegan)/1000);}
++// Made on first use, in backboardd only: every process that opens a device loads this plug-in.
++static source_trace::Ring &ring() {static source_trace::Ring *r=new source_trace::Ring();return *r;}
++static source_trace::Tex tex(NBTexture *t) {
++ source_trace::Tex x={};
++ if(!t)return x;
++ const NmbTextureDescriptor d=t.descriptor;
++ x.object=(uint32_t)t.globalTraceObjectID;x.width=(uint32_t)d.width;x.height=(uint32_t)d.height;x.format=(uint32_t)d.format;
++ x.kind=(uint32_t)traceKind(t);x.surface=t.surface?IOSurfaceGetID(t.surface):0;
++ return x;
++}
++static source_trace::Tex buf(id b) {
++ source_trace::Tex x={};
++ if([b isKindOfClass:[NBBuffer class]]){x.object=(uint32_t)[(NBBuffer *)b globalTraceObjectID];x.kind=source_trace::kBuffer;}
++ return x;
++}
++// Whether a render pass draws into a texture of the watched size (counted).
++static bool watchedPass(MTLRenderPassDescriptor *d) {
++ if(!on())return false;
++ for(unsigned i=0;i<8;i++){
++  id<MTLTexture> t=d.colorAttachments[i].texture;
++  if(t && source_trace::watched(t.width,t.height)){gWatched++;return true;}
++ }
++ return false;
++}
++// An encoder begun in command buffer `cb` (a render pass's first four colour attachments with `d`; `traced` by the frame trace, of the
++// `watched` size): its number in the ring, or 0.
++static uint64_t begin(char type,uint64_t cb,MTLRenderPassDescriptor *d,bool traced,bool watched) {
++ if(!on())return 0;
++ if(watched && traced)gWatchedTraced++;
++ source_trace::Tex colors[4]={};uint8_t slots[4]={},loads[4]={},stores[4]={};unsigned n=0;
++ if(d)for(unsigned i=0;i<8 && n<4;i++) {
++  MTLRenderPassColorAttachmentDescriptor *c=d.colorAttachments[i];
++  if(![(id)c.texture isKindOfClass:[NBTexture class]])continue;
++  colors[n]=tex((NBTexture *)c.texture);slots[n]=(uint8_t)i;loads[n]=(uint8_t)c.loadAction;stores[n]=(uint8_t)c.storeAction;n++;
++ }
++ const uint64_t seq=ring().begin(type,nowUs(),(uint32_t)cb,colors,slots,loads,stores,n);
++ if(traced)ring().traced(seq);
++ return seq;
++}
++static void sampled(uint64_t seq,id t) {if(seq && [t isKindOfClass:[NBTexture class]])ring().sampled(seq,tex((NBTexture *)t));}
++static source_trace::Tex any(id o) {return [o isKindOfClass:[NBTexture class]]?tex((NBTexture *)o):buf(o);}
++static void copy(uint64_t seq,id from,id to) {if(seq)ring().copy(seq,any(from),any(to));}
++// The encoders of the span before now, once each, into the journal as one write.
++static void dump(const char *why) {
++ if(!on())return;
++ const std::string text=gDumps.dump(ring(),why,nowUs(),gJournalBegan);
++ if(!text.empty())journal(text);
++}
++// `Q #N aSLOT fFMT WxH mADDR lenLEN [purple] tMS region=... file=+|- st=...`: an ASTC texture made over `memory` (its A new line's
++// #SLOT). Its number, or 0 if not written.
++static uint32_t q(uint32_t slot,uint64_t format,uint64_t width,uint64_t height,const void *memory,uint64_t length,bool purple) {
++ if(!on())return 0;
++ const uint32_t n=gQ.fetch_add(1);
++ if(n>=source_trace::kMaxQLines)return 0;
++ char head[200];
++ snprintf(head,sizeof head,"Q #%u a%u f%llu %llux%llu m%p len%llu%s t%llu",n+1,slot,(unsigned long long)format,(unsigned long long)width,
++  (unsigned long long)height,memory,(unsigned long long)length,purple?" purple":"",ms());
++ journal(std::string(head)+" "+source_trace::regionText(memory)+" "+source_trace::stackText());
++ return n+1;
++}
++// `QF #N file=PATH|?ERRNO`: the file behind Q line N's memory, when one is. Last, after the Q line and the dump: proc_info is the one
++// Unix call here not yet seen made in backboardd (its libraries make it), so if its sandbox refused it, all else is written.
++static void qf(uint32_t n,const void *memory) {
++ if(!on() || !n)return;
++ const std::string f=source_trace::fileText(memory);
++ if(!f.empty())journal("QF #"+std::to_string(n)+" "+f);
++}
++// `S #N HOW oOBJECT fFMT WxH uUSAGE oOPTIONS [surfID fccHEX plP/PLANES rowROW allocBYTES] tMS st=...`: a texture of the watched size made.
++static void s(const char *how,NBTexture *t,IOSurfaceRef surface,uint64_t plane) {
++ if(!on() || !t)return;
++ const NmbTextureDescriptor d=t.descriptor;
++ if(!source_trace::watched(d.width,d.height))return;
++ const uint32_t n=gS.fetch_add(1);
++ if(n>=source_trace::kMaxSLines)return;
++ char text[320],more[200]="";
++ if(surface) {
++  const size_t planes=IOSurfaceGetPlaneCount(surface);
++  snprintf(more,sizeof more," surf%u fcc%08x pl%llu/%zu row%zu alloc%zu %zux%zu",IOSurfaceGetID(surface),(unsigned)IOSurfaceGetPixelFormat(surface),
++   (unsigned long long)plane,planes,planes?IOSurfaceGetBytesPerRowOfPlane(surface,plane):IOSurfaceGetBytesPerRow(surface),IOSurfaceGetAllocSize(surface),
++   IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface));
++ }
++ snprintf(text,sizeof text,"S #%u %s o%u f%llu %llux%llu u%llu op%llu k%llx%s t%llu",n+1,how,(uint32_t)t.globalTraceObjectID,(unsigned long long)d.format,
++  (unsigned long long)d.width,(unsigned long long)d.height,(unsigned long long)d.usage,(unsigned long long)d.options,(unsigned long long)traceKind(t),more,
++  ms());
++ journal(std::string(text)+" "+source_trace::stackText());
++}
++}
++#endif
+ static void waitForResource(id resource) {
+  encode_thread::wait(nil);   // kebab hj-0021: every command buffer's uses recorded first
+  const uint64_t began=nowUs();
+@@ -1104,6 +1218,9 @@
+ #if HOUJI_GPU_ASTC_TRACE
+  if(texture)astc_trace::bind((NBTexture *)texture,stage);
+ #endif
++#if HOUJI_GPU_SOURCE_TRACE
++ if(texture)source_hook::sampled(_sourceSeq,texture);
++#endif
+  FRAME_TRACE(NBTexture *t=(NBTexture *)texture;
+              nmb_frame_trace_texture(tracePass,stage,(uint32_t)index,t?t.handle:nullptr,t?t.globalTraceObjectID:0,t?traceKind(t):0));
+  ENCODE([self check:nmb_encoder_set_texture(self->_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"]);
+@@ -1319,6 +1436,9 @@
+ }
+ - (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)dO size:(NSUInteger)n {
+  if(![self buffers:NB_OBJECTS(s,d) count:2])return;
++#if HOUJI_GPU_SOURCE_TRACE
++ source_hook::copy(self.sourceSeq,s,d);
++#endif
+  ENCODE([self check:nmb_blit_copy_buffer(self.handle,[(NBBuffer *)s handle],so,[(NBBuffer *)d handle],dO,n) what:"copyFromBuffer:toBuffer:"]);
+ }
+ - (void)fillBuffer:(id<MTLBuffer>)b range:(NSRange)r value:(uint8_t)v {
+@@ -1328,6 +1448,9 @@
+ - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
+               toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dO {
+  if(![self textures:NB_OBJECTS(s,d) count:2])return;
++#if HOUJI_GPU_SOURCE_TRACE
++ source_hook::copy(self.sourceSeq,s,d);
++#endif
+  const std::array<uint64_t,3> a={so.x,so.y,so.z},size={z.width,z.height,z.depth},b={dO.x,dO.y,dO.z};
+  ENCODE([self check:nmb_blit_copy_texture(self.handle,[(NBTexture *)s handle],ss,sl,a.data(),size.data(),[(NBTexture *)d handle],ds,dl,b.data())
+                 what:"copyFromTexture:toTexture:"]);
+@@ -1345,6 +1468,9 @@
+             sourceSize:(MTLSize)z toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
+      destinationOrigin:(MTLOrigin)dO {
+  if(![self buffers:NB_OBJECTS(s) count:1] || ![self textures:NB_OBJECTS(d) count:1])return;
++#if HOUJI_GPU_SOURCE_TRACE
++ source_hook::copy(self.sourceSeq,s,d);
++#endif
+  const std::array<uint64_t,3> size={z.width,z.height,z.depth},b={dO.x,dO.y,dO.z};
+  ENCODE([self check:nmb_blit_buffer_to_texture(self.handle,[(NBBuffer *)s handle],o,row,image,size.data(),[(NBTexture *)d handle],slice,level,b.data())
+                 what:"copyFromBuffer:toTexture:"]);
+@@ -1352,6 +1478,9 @@
+ - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
+                toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)o destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)image {
+  if(![self textures:NB_OBJECTS(s) count:1] || ![self buffers:NB_OBJECTS(d) count:1])return;
++#if HOUJI_GPU_SOURCE_TRACE
++ source_hook::copy(self.sourceSeq,s,d);
++#endif
+  const std::array<uint64_t,3> a={so.x,so.y,so.z},size={z.width,z.height,z.depth};
+  ENCODE([self check:nmb_blit_texture_to_buffer(self.handle,[(NBTexture *)s handle],slice,level,a.data(),size.data(),[(NBBuffer *)d handle],o,row,image)
+                 what:"copyFromTexture:toBuffer:"]);
+@@ -1419,7 +1548,11 @@
+ #if HOUJI_GPU_FRAME_TRACE
+  // kebab hj-0026: copies this command buffer's trace took may be stale after another encoder.
+  const uint64_t serial=gFrameTrace?self.globalTraceObjectID:0;
+- return [self encoder:[NBComputeEncoder new] make:^{if(serial)nmb_frame_trace_other_encoder(serial);return nmb_compute_encoder_new(handle);}
++ NBComputeEncoder *encoder=[NBComputeEncoder new];
++#if HOUJI_GPU_SOURCE_TRACE
++ encoder.sourceSeq=source_hook::begin('C',self.globalTraceObjectID,nil,false,false);
++#endif
++ return [self encoder:encoder make:^{if(serial)nmb_frame_trace_other_encoder(serial);return nmb_compute_encoder_new(handle);}
+                  what:@"computeCommandEncoder"];
+ #else
+  return [self encoder:[NBComputeEncoder new] make:^{return nmb_compute_encoder_new(handle);} what:@"computeCommandEncoder"];
+@@ -1434,7 +1567,11 @@
+  NmbCommandBuffer *handle=_handle;
+ #if HOUJI_GPU_FRAME_TRACE
+  const uint64_t serial=gFrameTrace?self.globalTraceObjectID:0;   // kebab hj-0026, as for a compute encoder
+- return [self encoder:[NBBlitEncoder new] make:^{if(serial)nmb_frame_trace_other_encoder(serial);return nmb_blit_encoder_new(handle);}
++ NBBlitEncoder *encoder=[NBBlitEncoder new];
++#if HOUJI_GPU_SOURCE_TRACE
++ encoder.sourceSeq=source_hook::begin('B',self.globalTraceObjectID,nil,false,false);
++#endif
++ return [self encoder:encoder make:^{if(serial)nmb_frame_trace_other_encoder(serial);return nmb_blit_encoder_new(handle);}
+                  what:@"blitCommandEncoder"];
+ #else
+  return [self encoder:[NBBlitEncoder new] make:^{return nmb_blit_encoder_new(handle);} what:@"blitCommandEncoder"];
+@@ -1486,6 +1623,11 @@
+  NmbCommandBuffer *handle=_handle;
+ #if HOUJI_GPU_FRAME_TRACE
+  // kebab hj-0026: a pass the trace takes: its attachments' numbers and kinds, and the copies it loads, encoded before the pass.
++#if HOUJI_GPU_SOURCE_TRACE
++ // kebab hj-0029: a render into a texture of the watched size marks itself first: it opens a window whatever the arming (at most 16).
++ const bool watched=source_hook::watchedPass(d);
++ if(gFrameTrace && watched)nmb_frame_trace_force();
++#endif
+  uint64_t tracePass=0;
+  if(gFrameTrace && nmb_frame_trace_due()) {
+   uint64_t keys[16]={},kinds[16]={};   // the colour attachments, then their resolve textures (checked above: ours or nil)
+@@ -1497,6 +1639,9 @@
+   tracePass=nmb_frame_trace_pass(handle,self.globalTraceObjectID,&pass,keys,kinds);
+  }
+  NBRenderEncoder *encoder=[NBRenderEncoder new];encoder.tracePass=tracePass;
++#if HOUJI_GPU_SOURCE_TRACE
++ encoder.sourceSeq=source_hook::begin('R',self.globalTraceObjectID,d,tracePass!=0,watched);
++#endif
+  return [self encoder:encoder make:^{if(tracePass)nmb_frame_trace_copies(handle,tracePass,false);return nmb_render_encoder_new(handle,&pass);}
+                  what:@"renderCommandEncoder"];
+ #else
+@@ -2055,6 +2200,17 @@
+  // kebab hj-0028: checked here, made and before its maker gets it, over the memory its A new line counted.
+  if(astcSlot)astc_check::check(astcSlot,handle,layout->format,layout->block,bytes,d);
+ #endif
++#if HOUJI_GPU_SOURCE_TRACE
++ // kebab hj-0029: where its bytes are, and who made it; at the watched size, or purple (its check's verdict), the encoders of the 5 s before.
++ if(layout->compressed) {
++  const bool purple=astcSlot && astcSlot<=256 && astc_check::gPurple[astcSlot];
++  const uint32_t qn=source_hook::q(astcSlot,layout->format,layout->block.width,layout->block.height,bytes,length,purple);
++  if(purple || source_trace::watched(layout->block.width,layout->block.height)) {
++   source_hook::dump(purple?"purple":"size");
++   source_hook::qf(qn,bytes);
++  }
++ }
++#endif
+  static unsigned logged;if(logged++<4)NSLog(@"native-metal: raw linear texture ready fmt=%llu %llux%llu row=%llu bytes=%llu",layout->format,uint64_t(d.width),uint64_t(d.height),layout->linear.row,layout->linear.bytes);
+  return (id<MTLTexture>)texture;
+ }
+@@ -2090,7 +2246,11 @@
+  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
+  NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);
+  if(!handle){NBLOG(@"native-metal: texture refused: %@",lastError());return nil;}
+- NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;return (id<MTLTexture>)texture;
++ NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
++#if HOUJI_GPU_SOURCE_TRACE
++ source_hook::s("new",texture,nullptr,0);   // kebab hj-0029
++#endif
++ return (id<MTLTexture>)texture;
+ }
+ // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's
+ // 4 KiB context by Turnip), so every process that imports the surface renders and samples the same memory.
+@@ -2111,7 +2271,11 @@
+  NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
+  if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+  gSurfaceTextures++;if(planes>=2 && (d.pixelFormat==550 || d.pixelFormat==551))gXrPlanarSurfaces++;
+- texture.surface=(IOSurfaceRef)CFRetain(surface);[texture countUse];return (id<MTLTexture>)texture;
++ texture.surface=(IOSurfaceRef)CFRetain(surface);[texture countUse];
++#if HOUJI_GPU_SOURCE_TRACE
++ source_hook::s("surface",texture,surface,plane);   // kebab hj-0029
++#endif
++ return (id<MTLTexture>)texture;
+ }
+ - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
+  const void *bytes=nullptr;size_t size=0;dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&size);
+@@ -2346,10 +2510,18 @@
+  // kebab hj-0025: backboardd draws the built-in self-test once, 60 s on, into selftest.bin beside the journal.
+  if(cache && !strcmp(getprogname(),"backboardd"))nmb_self_test_start(gDevice,cache);
+ #endif
++#if HOUJI_GPU_SOURCE_TRACE
++ // kebab hj-0029: backboardd traces only the frames that render into a texture of the watched size (at most 16 windows), into the journal.
++ if(cache && !strcmp(getprogname(),"backboardd")) {
++  gFrameTrace=nmb_frame_trace_start_watched(gDevice,traceWrite);
++  journal("G start watched 846x1827 ring 4096 span 5000ms dumps 32 lines 40000 q 64 s 64 windows 16");
++ }
++#else
+ #if HOUJI_GPU_FRAME_TRACE
+  // kebab hj-0026: backboardd traces a few of its frames, from 90 s on, into the journal.
+  if(cache && !strcmp(getprogname(),"backboardd"))gFrameTrace=nmb_frame_trace_start(gDevice,traceWrite);
+ #endif
++#endif
+  char name[128]={};nmb_device_name(gDevice,name,sizeof name);gName=[NSString stringWithUTF8String:name];gRegistryID=registryID;
+  // The target families supportsFamily: answers true, with the rows of Apple's tables the device does not meet in them (nmb_device_family_waivers).
+  {char waived[4096]={};nmb_device_family_waivers(gDevice,waived,sizeof waived);
+@@ -2568,6 +2740,14 @@
+    (unsigned long long)astc_check::gAtVoidSignature.load(),(unsigned long long)astc_check::gVoidMismatch.load(),
+    (unsigned long long)astc_check::gValidMagenta.load(),(unsigned long long)astc_check::gErrorOther.load(),(unsigned long long)astc_check::gDiffer.load());
+ #endif
++#if HOUJI_GPU_SOURCE_TRACE
++ // kebab hj-0029: the source trace: q Q lines asked (64 written at most), s S lines asked (64), g dumps written and their entry lines,
++ // x dumps refused past the caps, w renders into the watched size traced and seen, r encoders the ring has had.
++ if(source_hook::on())
++  row("SQ q%u s%u g%u/%zu x%u w%llu/%llu r%llu",source_hook::gQ.load(),source_hook::gS.load(),source_hook::gDumps.dumps(),source_hook::gDumps.lines(),
++   source_hook::gDumps.refused(),(unsigned long long)source_hook::gWatchedTraced.load(),(unsigned long long)source_hook::gWatched.load(),
++   (unsigned long long)source_hook::ring().begun());
++#endif
+  row("ANS hits=%llu misses=%llu entries=%llu",(unsigned long long)gAnswerHits.load(),
+      (unsigned long long)gAnswerMisses.load(),(unsigned long long)gAnswerEntries.load());
+  row("TU mode=%s flags=%s",houji_turnip::renderMode(),getenv("TU_DEBUG")?:"unset");
+diff -ruN a/graphics/metal/AdrenoMetal/NativeSourceTrace.h b/graphics/metal/AdrenoMetal/NativeSourceTrace.h
+--- a/graphics/metal/AdrenoMetal/NativeSourceTrace.h	1970-01-01 08:00:00.000000000 +0800
++++ b/graphics/metal/AdrenoMetal/NativeSourceTrace.h	2026-12-15 20:47:42.355106697 +0800
+@@ -0,0 +1,385 @@
++// SPDX-License-Identifier: MIT
++// kebab hj-0029: where the purple 846 x 1827 pictures come from (build-metal.py --gpu-source-trace; diagnostic only, in
++// backboardd only; nothing here changes a result). The frontend writes into the pipeline journal:
++//   Q  how an ASTC texture's bytes arrived (the first 64 made over memory): the memory's region in this process -- its start
++//      and size, the texture's offset in it, the allocator's tag, the share mode, the references to its object, the
++//      protection, whether a file backs it and that file's path, masked -- and the call stack that made the texture, as
++//      image+offset frames;
++//   S  a texture made at the watched size (over an IOSurface, or a new one): the IOSurface's ID, pixel format, plane, rows
++//      and allocation, and the call stack;
++//   G  the encoders begun in the 5 s before an ASTC texture of the watched size, or one whose check found the signature in
++//      most of its void-extent blocks, was made: taken from a ring of the last 4,096 encoders, each written at most once.
++// Only sizes, formats, object numbers, counts and offsets into libraries leave the process; no picture.
++//
++// The ring, the masking and the line formats are plain C++ (host-tested anywhere); the region and stack readers are
++// Apple's (host-tested on the Mac).
++#pragma once
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <vector>
++#if defined(__APPLE__)
++#include <dlfcn.h>
++#include <errno.h>
++#include <execinfo.h>
++#include <mach/mach.h>
++#include <unistd.h>
++extern "C" int proc_regionfilename(int pid, uint64_t address, void *buffer, uint32_t buffersize);
++// The mach_vm routine NativeMetalPages.rs already calls in backboardd (run 176: 1,108 queries, none refused), declared here as it
++// does, since <mach/mach_vm.h> is not for iOS.
++extern "C" kern_return_t mach_vm_region_recurse(mach_port_t task, mach_vm_address_t *address, mach_vm_size_t *size,
++                                               natural_t *depth, vm_region_recurse_info_t info, mach_msg_type_number_t *count);
++#endif
++
++namespace source_trace {
++
++static const uint64_t kWatchedWidth = 846, kWatchedHeight = 1827;
++static const size_t kRingEntries = 4096;
++static const uint64_t kSpanUs = 5000000;
++static const unsigned kMaxDumps = 32;
++static const size_t kMaxLines = 40000;
++static const unsigned kMaxQLines = 64, kMaxSLines = 64;
++static const unsigned kMaxFrames = 32;
++
++inline bool watched(uint64_t width, uint64_t height) {return width == kWatchedWidth && height == kWatchedHeight;}
++
++// ---- masking, as SNAPLS masks names (0103) ----
++inline bool isHex(char c) {return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');}
++// A UUID (8-4-4-4-12 hex digits) at `p`.
++inline bool uuidAt(const std::string &s, size_t p) {
++  static const int groups[5] = {8, 4, 4, 4, 12};
++  for (int g = 0; g < 5; g++) {
++    for (int i = 0; i < groups[g]; i++, p++)
++      if (p >= s.size() || !isHex(s[p])) return false;
++    if (g < 4) {
++      if (p >= s.size() || s[p] != '-') return false;
++      p++;
++    }
++  }
++  return true;
++}
++// `path` with an app's or group's container folder named only as such, every UUID as UUID, every run of 16 or more hex digits
++// (dashes allowed inside) as HEX, and every byte outside printable ASCII (and a space) as ?; at most 240 characters.
++inline std::string maskPath(const char *path) {
++  std::string s = path ? path : "";
++  static const char *const containers[][2] = {
++      {"/private/var/mobile/Containers/Data/Application/", "<app>/"},
++      {"/var/mobile/Containers/Data/Application/", "<app>/"},
++      {"/private/var/mobile/Containers/Shared/AppGroup/", "<group>/"},
++      {"/var/mobile/Containers/Shared/AppGroup/", "<group>/"},
++  };
++  for (const auto &c : containers) {
++    const size_t n = strlen(c[0]);
++    if (s.compare(0, n, c[0]) == 0) {
++      const size_t slash = s.find('/', n);
++      s = std::string(c[1]) + (slash == std::string::npos ? std::string() : s.substr(slash + 1));
++      break;
++    }
++  }
++  std::string out;
++  for (size_t i = 0; i < s.size();) {
++    if (uuidAt(s, i)) {
++      out += "UUID";
++      i += 36;
++      continue;
++    }
++    if (isHex(s[i])) {
++      size_t j = i, digits = 0, end = i;
++      while (j < s.size() && (isHex(s[j]) || s[j] == '-')) {
++        if (isHex(s[j])) {
++          digits++;
++          end = j + 1;
++        }
++        j++;
++      }
++      if (digits >= 16) {
++        out += "HEX";
++        i = end;
++        continue;
++      }
++    }
++    const unsigned char c = (unsigned char)s[i];
++    out += (c > 0x20 && c < 0x7f) ? (char)c : '?';
++    i++;
++  }
++  if (out.size() > 240) out = out.substr(0, 237) + "...";
++  return out;
++}
++
++// ---- the ring of encoders ----
++// A texture (or, with kind 0x100, a buffer) as the ring keeps it: the frontend's object number (never reused), size, Metal's
++// pixel format, the frame trace's kind bits (1 IOSurface, 2 over a buffer, 4 no copy, 8 heap, 16 view, 32 framebuffer-only,
++// 64 drawable) and its IOSurface's ID.
++struct Tex {
++  uint32_t object, width, height, format, kind, surface;
++};
++static const uint32_t kBuffer = 0x100;
++struct Entry {
++  uint64_t seq, us;
++  uint32_t cb;
++  char type;   // R render, B blit, C compute
++  bool written, traced;
++  uint8_t colors, sampled, copies, moreSampled, moreCopies;
++  uint8_t slot[4], load[4], store[4];
++  Tex color[4], sample[8], from[2], to[2];
++};
++
++inline std::string texText(const Tex &t) {
++  char text[96];
++  if (t.kind & kBuffer)
++    snprintf(text, sizeof text, "b%u", t.object);
++  else if (t.surface)
++    snprintf(text, sizeof text, "o%u:%ux%u:f%u:k%x:s%u", t.object, t.width, t.height, t.format, t.kind, t.surface);
++  else
++    snprintf(text, sizeof text, "o%u:%ux%u:f%u:k%x", t.object, t.width, t.height, t.format, t.kind);
++  return text;
++}
++inline unsigned long long msOf(uint64_t us, uint64_t base) {return us > base ? (unsigned long long)((us - base) / 1000) : 0;}
++// `G DUMP #SEQ TYPE tMS cbN [traced] cI=TEX:LloadSstore... [ft=TEX,...[,+]] [cp=TEX>TEX,...[,+]]`
++inline std::string entryLine(const Entry &e, unsigned dump, uint64_t base) {
++  char head[96];
++  snprintf(head, sizeof head, "G %u #%llu %c t%llu cb%u", dump, (unsigned long long)e.seq, e.type, msOf(e.us, base), e.cb);
++  std::string s = head;
++  if (e.traced) s += " traced";
++  for (unsigned i = 0; i < e.colors && i < 4; i++) {
++    char a[32];
++    snprintf(a, sizeof a, ":L%uS%u", e.load[i], e.store[i]);
++    s += " c" + std::to_string(e.slot[i]) + "=" + texText(e.color[i]) + a;
++  }
++  if (e.sampled) {
++    s += " ft=";
++    for (unsigned i = 0; i < e.sampled && i < 8; i++) s += (i ? "," : "") + texText(e.sample[i]);
++    if (e.moreSampled) s += ",+";
++  }
++  if (e.copies) {
++    s += " cp=";
++    for (unsigned i = 0; i < e.copies && i < 2; i++) s += (i ? "," : "") + texText(e.from[i]) + ">" + texText(e.to[i]);
++    if (e.moreCopies) s += ",+";
++  }
++  return s;
++}
++
++class Ring {
++ public:
++  explicit Ring(size_t capacity = kRingEntries) : entries_(capacity ? capacity : 1) {}
++  // An encoder begun: its sequence number (1 and up, never reused).
++  uint64_t begin(char type, uint64_t us, uint32_t cb, const Tex *colors, const uint8_t *slots, const uint8_t *loads,
++                 const uint8_t *stores, unsigned count) {
++    std::lock_guard<std::mutex> lock(lock_);
++    const uint64_t seq = next_++;
++    Entry &e = entries_[(seq - 1) % entries_.size()];
++    memset(&e, 0, sizeof e);
++    e.seq = seq;
++    e.us = us;
++    e.cb = cb;
++    e.type = type;
++    for (unsigned i = 0; i < count && i < 4; i++) {
++      e.color[i] = colors[i];
++      e.slot[i] = slots ? slots[i] : (uint8_t)i;
++      e.load[i] = loads ? loads[i] : 0;
++      e.store[i] = stores ? stores[i] : 0;
++      e.colors++;
++    }
++    return seq;
++  }
++  // A texture bound in encoder `seq` (each texture once; past 8, only marked).
++  void sampled(uint64_t seq, const Tex &t) {
++    std::lock_guard<std::mutex> lock(lock_);
++    Entry *e = at(seq);
++    if (!e) return;
++    for (unsigned i = 0; i < e->sampled; i++)
++      if (e->sample[i].object == t.object) return;
++    if (e->sampled < 8)
++      e->sample[e->sampled++] = t;
++    else
++      e->moreSampled = 1;
++  }
++  // A blit's copy in encoder `seq` (past 2, only marked).
++  void copy(uint64_t seq, const Tex &from, const Tex &to) {
++    std::lock_guard<std::mutex> lock(lock_);
++    Entry *e = at(seq);
++    if (!e) return;
++    if (e->copies < 2) {
++      e->from[e->copies] = from;
++      e->to[e->copies++] = to;
++    } else
++      e->moreCopies = 1;
++  }
++  void traced(uint64_t seq) {
++    std::lock_guard<std::mutex> lock(lock_);
++    if (Entry *e = at(seq)) e->traced = true;
++  }
++  uint64_t begun() {
++    std::lock_guard<std::mutex> lock(lock_);
++    return next_ - 1;
++  }
++  // The entries begun in [from, to] and not written before, oldest first, as lines of dump `dump`, at most `limit` of them;
++  // each marked written. `before` counts those in the span already written, `cut` those past the limit; `oldest` is the
++  // time of the oldest entry the ring still holds (0 if none).
++  std::vector<std::string> take(uint64_t from, uint64_t to, unsigned dump, uint64_t base, size_t limit, uint64_t *before,
++                                 uint64_t *cut, uint64_t *oldest) {
++    std::lock_guard<std::mutex> lock(lock_);
++    std::vector<std::string> lines;
++    *before = *cut = *oldest = 0;
++    const uint64_t n = entries_.size(), first = next_ > n ? next_ - n : 1;
++    for (uint64_t seq = first; seq < next_; seq++) {
++      Entry &e = entries_[(seq - 1) % n];
++      if (e.seq != seq) continue;
++      if (!*oldest) *oldest = e.us;
++      if (e.us < from || e.us > to) continue;
++      if (e.written) {
++        (*before)++;
++        continue;
++      }
++      if (lines.size() >= limit) {
++        (*cut)++;
++        continue;
++      }
++      e.written = true;
++      lines.push_back(entryLine(e, dump, base));
++    }
++    return lines;
++  }
++
++ private:
++  Entry *at(uint64_t seq) {
++    if (!seq || seq >= next_) return nullptr;
++    Entry &e = entries_[(seq - 1) % entries_.size()];
++    return e.seq == seq ? &e : nullptr;
++  }
++  std::mutex lock_;
++  std::vector<Entry> entries_;
++  uint64_t next_ = 1;
++};
++
++// The dumps' caps: at most kMaxDumps dumps and kMaxLines entry lines in all.
++class Dumps {
++ public:
++  // The text of a dump for `why` at `now` (a header line, then the entries of the span before), or empty past the caps.
++  std::string dump(Ring &ring, const char *why, uint64_t now, uint64_t base, unsigned *number = nullptr) {
++    std::lock_guard<std::mutex> lock(lock_);
++    if (dumps_ >= kMaxDumps || lines_ >= kMaxLines) {
++      refused_++;
++      return std::string();
++    }
++    const unsigned d = ++dumps_;
++    if (number) *number = d;
++    const uint64_t from = now > kSpanUs ? now - kSpanUs : 0;
++    uint64_t before = 0, cut = 0, oldest = 0;
++    std::vector<std::string> lines = ring.take(from, now, d, base, kMaxLines - lines_, &before, &cut, &oldest);
++    lines_ += lines.size();
++    char head[300];
++    snprintf(head, sizeof head, "G dump %u why=%s from t%llu to t%llu entries %zu written-before %llu cut %llu ring-from %s", d, why,
++             msOf(from, base), msOf(now, base), lines.size(), (unsigned long long)before, (unsigned long long)cut,
++             oldest ? ("t" + std::to_string(msOf(oldest, base))).c_str() : "-");
++    std::string text = head;
++    for (const std::string &l : lines) text += "\n" + l;
++    return text;
++  }
++  unsigned dumps() {std::lock_guard<std::mutex> lock(lock_);return dumps_;}
++  size_t lines() {std::lock_guard<std::mutex> lock(lock_);return lines_;}
++  unsigned refused() {std::lock_guard<std::mutex> lock(lock_);return refused_;}
++
++ private:
++  std::mutex lock_;
++  unsigned dumps_ = 0, refused_ = 0;
++  size_t lines_ = 0;
++};
++
++#if defined(__APPLE__)
++// ---- the region and the stack (Apple's calls) ----
++struct Region {
++  bool found;
++  uint64_t start, size;
++  uint32_t depth, tag, share, refs, external, shadow, resident, dirtied, sharedNowPrivate, swapped;
++  int protection, maxProtection;
++};
++// The region of this process's memory that holds `p`, descending into submaps.
++inline Region region(const void *p) {
++  Region r = {};
++  natural_t depth = 0;
++  for (int tries = 0; tries < 8; tries++) {
++    mach_vm_address_t at = (mach_vm_address_t)(uintptr_t)p;
++    mach_vm_size_t size = 0;
++    vm_region_submap_info_data_64_t info = {};
++    mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
++    natural_t d = depth;
++    if (mach_vm_region_recurse(mach_task_self(), &at, &size, &d, (vm_region_recurse_info_t)&info, &count) != KERN_SUCCESS) return r;
++    if (at > (mach_vm_address_t)(uintptr_t)p || (mach_vm_address_t)(uintptr_t)p - at >= size) return r;   // no region holds it
++    if (info.is_submap) {
++      depth = d + 1;
++      continue;
++    }
++    r.found = true;
++    r.start = at;
++    r.size = size;
++    r.depth = d;
++    r.tag = info.user_tag;
++    r.share = info.share_mode;
++    r.refs = info.ref_count;
++    r.external = info.external_pager;
++    r.shadow = info.shadow_depth;
++    r.resident = info.pages_resident;
++    r.dirtied = info.pages_dirtied;
++    r.sharedNowPrivate = info.pages_shared_now_private;
++    r.swapped = info.pages_swapped_out;
++    r.protection = info.protection;
++    r.maxProtection = info.max_protection;
++    return r;
++  }
++  return r;
++}
++// `region=START+SIZE offOFFSET tagT smS rcR prP/M extE shD dpD pages=RESIDENT/DIRTIED/SHARED-NOW-PRIVATE/SWAPPED file=+|-`: `+`, a file
++// is behind it (its path is fileText's, asked apart); `-`, none.
++inline std::string regionText(const void *p) {
++  const Region r = region(p);
++  if (!r.found) return "region=none";
++  char text[320];
++  snprintf(text, sizeof text, "region=0x%llx+0x%llx off0x%llx tag%u sm%u rc%u pr%d/%d ext%u sh%u dp%u pages=%u/%u/%u/%u",
++           (unsigned long long)r.start, (unsigned long long)r.size, (unsigned long long)((uint64_t)(uintptr_t)p - r.start), r.tag,
++           r.share, r.refs, r.protection, r.maxProtection, r.external, r.shadow, r.depth, r.resident, r.dirtied, r.sharedNowPrivate,
++           r.swapped);
++  return std::string(text) + (r.external ? " file=+" : " file=-");
++}
++// `file=PATH|?ERRNO`, the masked path of the file behind `p`'s region; empty if no file is behind it. Unlike the rest, this is a
++// Unix call (proc_info, 336), so the frontend makes it last, and only for the textures that matter.
++inline std::string fileText(const void *p) {
++  if (!region(p).external) return "";
++  char path[1024 + 1] = {};   // libproc refuses less than MAXPATHLEN (1024) with ENOMEM
++  const int n = proc_regionfilename(getpid(), (uint64_t)(uintptr_t)p, path, 1024);
++  if (n <= 0) return "file=?" + std::to_string(errno);
++  path[n < 1024 ? n : 1024] = 0;
++  return "file=" + maskPath(path);
++}
++// The image and offset of a code address: `NAME+0xOFFSET`, or `?0xADDRESS`.
++inline std::string frameText(uintptr_t address) {
++  address &= ((uintptr_t)1 << 47) - 1;   // no pointer-authentication bits on this device; masked all the same
++  Dl_info info = {};
++  char text[160];
++  if (dladdr((const void *)address, &info) && info.dli_fname && info.dli_fbase) {
++    const char *name = strrchr(info.dli_fname, '/');
++    name = name ? name + 1 : info.dli_fname;
++    std::string clean;
++    for (const char *c = name; *c && clean.size() < 64; c++)
++      clean += (*c > 0x20 && *c < 0x7f && *c != ';' && *c != '+') ? *c : '_';
++    snprintf(text, sizeof text, "%s+0x%llx", clean.c_str(), (unsigned long long)(address - (uintptr_t)info.dli_fbase));
++  } else
++    snprintf(text, sizeof text, "?0x%llx", (unsigned long long)address);
++  return text;
++}
++// `st=FRAME;FRAME;...`: the caller's stack, at most kMaxFrames frames, innermost first (return addresses). Never inlined, so its
++// own frame is the one left out.
++__attribute__((noinline)) inline std::string stackText() {
++  void *frames[kMaxFrames + 1];
++  const int n = backtrace(frames, (int)kMaxFrames + 1);
++  std::string s = "st=";
++  for (int i = 1; i < n; i++)   // frame 0 is this function's own
++    s += (i > 1 ? ";" : "") + frameText((uintptr_t)frames[i]);
++  if (n <= 1) s += "-";
++  return s;
++}
++#endif
++
++}   // namespace source_trace
+diff -ruN a/tools/build-metal.py b/tools/build-metal.py
+--- a/tools/build-metal.py	2026-12-15 14:37:52.000000000 +0800
++++ b/tools/build-metal.py	2026-12-15 20:25:39.583032084 +0800
+@@ -96,6 +96,11 @@
+                         help="kebab hj-0028, diagnostic only, with --gpu-astc-trace: backboardd reads known ASTC blocks back through "
+                              'the GPU at startup, and checks the first 32 ASTC textures made over a layout\'s memory (blocks classed, '
+                              'copied through an image, each block\'s centre read), into its journal; default off')
++    parser.add_argument('--gpu-source-trace', action='store_true',
++                        help='kebab hj-0029, diagnostic only, with --gpu-frame-trace, --gpu-astc-trace and --gpu-astc-check: backboardd '
++                             'journals where its 846 x 1827 pictures come from (the memory regions and call stacks of the first 64 ASTC '
++                             'textures made over memory, textures made at that size, and the encoders of the 5 s before each such ASTC '
++                             'texture); the frame trace opens its windows only on renders into that size; default off')
+     parser.add_argument('--astc-read-air', type=Path,
+                         help="kebab hj-0028: the ASTC check's reader kernel, AIR (bridge/astc_read.ll assembled by llvm-as)")
+     parser.add_argument('--diagnostic-fresh-pattern', choices=['green'],
+@@ -107,6 +112,8 @@
+         parser.error('--gpu-astc-check needs --gpu-astc-trace and --astc-read-air (kebab hj-0028)')
+     if args.astc_read_air and not args.gpu_astc_check:
+         parser.error('--astc-read-air without --gpu-astc-check')
++    if args.gpu_source_trace and not (args.gpu_frame_trace and args.gpu_astc_trace and args.gpu_astc_check):
++        parser.error('--gpu-source-trace needs --gpu-frame-trace, --gpu-astc-trace and --gpu-astc-check (kebab hj-0029)')
+     if args.encode_thread and args.gpu_cpu_profile:
+         parser.error('--encode-thread with --gpu-cpu-profile: the sampler follows one thread (kebab hj-0021)')
+     runtime, out = args.runtime.resolve(), args.output.resolve()
+@@ -199,6 +206,7 @@
+               '-DHOUJI_GPU_FRAME_TRACE=' + str(int(args.gpu_frame_trace)),
+               '-DHOUJI_GPU_ASTC_TRACE=' + str(int(args.gpu_astc_trace)),
+               '-DHOUJI_GPU_ASTC_CHECK=' + str(int(args.gpu_astc_check)),
++              '-DHOUJI_GPU_SOURCE_TRACE=' + str(int(args.gpu_source_trace)),
+               '-I', str(ROOT / 'graphics/include'), '-I', str(args.mesa_include.resolve())]
+     pm4 = ['xcrun', 'clang', *common, '-c', str(ROOT / 'graphics/include/AdrenoPM4.c'), '-o', str(out / 'AdrenoPM4.o')]
+     archive = target / 'aarch64-apple-ios/release/libnative_metal_bridge.a'
+@@ -240,12 +248,17 @@
+                   gpu_astc_trace=(dict(process='backboardd', copy_lines=256, texture_lines=256) if args.gpu_astc_trace else None),
+                   gpu_astc_check=(dict(process='backboardd', textures=32, start_sizes=['846x1827', '1125x2436', '217x215'],
+                                        read_air_sha256=digest(astc_read)) if args.gpu_astc_check else None),
++                  gpu_source_trace=(dict(process='backboardd', watched='846x1827', q_lines=64, s_lines=64, ring=4096, span_ms=5000,
++                                         dumps=32, dump_lines=40000, forced_windows=16) if args.gpu_source_trace else None),
+                   lto=dict(lto='fat', codegen_units=1) if args.lto else None,
+                   runtime_archive_sha256=digest(archive),
+                   plugin_sha256=digest(bundle / 'NativeAdrenoMetal'),
+                   turnip_sha256=digest(args.turnip), fixture_air_sha256=digest(args.fixture_air),
+                   function_constant_air_sha256=digest(args.function_constant_air),
+                   device_accessed=False, installed=False)
++    if args.gpu_source_trace:
++        # kebab hj-0029: Settings::SOURCE, the phone's with no window by time and 16 opened by watched passes.
++        report['gpu_frame_trace'].update(start_seconds=0, windows=0, forced_windows=16)
+     report['gpu_stage_trace'] = dict(enabled=args.gpu_stage_trace, process='backboardd',
+                                     maximum_bytes=16*1024**2, maximum_seconds=360)
+     report['client_allowlist'] = dict(file=client_list.name, processes=len(clients), sha256=digest(client_list),

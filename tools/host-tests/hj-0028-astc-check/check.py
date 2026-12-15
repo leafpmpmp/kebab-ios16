@@ -14,6 +14,12 @@ Exit status 0 only if the real files pass and every mutant is caught.
 """
 import re
 import sys
+# kebab hj-0029: the frontend is read as built without --gpu-source-trace (whose hooks sit inside this patch's blocks; see
+# hj-0029-source-trace/source_off.py); hj-0029's own check.py reads it whole.
+import os
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'hj-0029-source-trace'))
+from source_off import source_off  # noqa: E402
 
 A = 'graphics/metal/AdrenoMetal/'
 FILES = {
@@ -113,6 +119,7 @@ def expand(fields, structs):
 
 
 def check(t):
+    t = dict(t, frontend=source_off(t['frontend']))   # kebab hj-0029
     p = []
     m, h, ob, ck, bk, ll, bl = (t[k] for k in ('frontend', 'header', 'objects', 'check', 'blocks', 'kernel', 'build'))
     # The switch.

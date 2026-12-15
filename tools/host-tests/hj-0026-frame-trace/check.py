@@ -12,6 +12,12 @@ status 0 only if the real files pass and every mutant is caught.
 """
 import re
 import sys
+# kebab hj-0029: the frontend is read as built without --gpu-source-trace (whose hooks sit inside this patch's blocks; see
+# hj-0029-source-trace/source_off.py); hj-0029's own check.py reads it whole.
+import os
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'hj-0029-source-trace'))
+from source_off import source_off  # noqa: E402
 
 FILES = {
     'frontend': 'graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm',
@@ -22,7 +28,7 @@ FILES = {
 }
 PLAN = dict(start='Duration::from_secs(90)', interval='Duration::from_secs(10)', windows='60',
             window='Duration::from_millis(40)', passes='64', bytes='96 << 20', abandon='Duration::from_secs(10)',
-            journal='48 << 20')
+            journal='48 << 20', forced='0')   # kebab hj-0029: no window opened by a watched pass
 RECORD = ("dict(process='backboardd', start_seconds=90, interval_seconds=10, windows=60, window_ms=40,\n"
           "                                        passes=64, copy_bytes=96 << 20, journal_bytes=48 << 20)")
 
@@ -47,6 +53,7 @@ def switched(m):
 
 
 def check(t):
+    t = dict(t, frontend=source_off(t['frontend']))   # kebab hj-0029
     p = []
     m = t['frontend']
     if '#ifndef HOUJI_GPU_FRAME_TRACE\n#define HOUJI_GPU_FRAME_TRACE 0\n#endif\n' not in m:
@@ -178,7 +185,7 @@ def check(t):
     names_b = set(re.findall(r'extern "C" fn (nmb_frame_trace_\w+)\(', b))
     names_h = set(re.findall(r'\b(nmb_frame_trace_\w+)\(', h))
     names_m = set(re.findall(r'\b(nmb_frame_trace_\w+)\(', m))
-    if names_b != names_h or not names_m <= names_h or len(names_b) != 14:
+    if names_b != names_h or not names_m <= names_h or len(names_b) != 16:   # kebab hj-0029: 14 and its two
         p.append('the bridge, header and frontend name different calls')
     for need in ('const uint64_t keys[16], const uint64_t kinds[16]);', 'void nmb_frame_trace_state(uint64_t pass, uint32_t what, const double values[6]);',
                  'void nmb_frame_trace_draw(uint64_t pass, const uint64_t values[8]);', 'bool nmb_frame_trace_progress(uint64_t out[7], char *why, size_t size);',

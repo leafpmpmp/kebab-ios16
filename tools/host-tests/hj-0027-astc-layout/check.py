@@ -12,6 +12,12 @@ agree with the trace. Exit status 0 only if the real files pass and every mutant
 """
 import re
 import sys
+# kebab hj-0029: the frontend is read as built without --gpu-source-trace (whose hooks sit inside this patch's blocks; see
+# hj-0029-source-trace/source_off.py); hj-0029's own check.py reads it whole.
+import os
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'hj-0029-source-trace'))
+from source_off import source_off  # noqa: E402
 
 FILES = {
     'frontend': 'graphics/metal/AdrenoMetal/NativeBridgeMetalFrontend.mm',
@@ -50,6 +56,7 @@ def outside(m, spans):
 
 
 def check(t):
+    t = dict(t, frontend=source_off(t['frontend']))   # kebab hj-0029
     p = []
     m, lay, bl = t['frontend'], t['layout'], t['build']
     if '#ifndef HOUJI_GPU_ASTC_TRACE\n#define HOUJI_GPU_ASTC_TRACE 0\n#endif\n' not in m:

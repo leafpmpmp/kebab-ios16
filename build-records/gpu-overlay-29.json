@@ -1,0 +1,99 @@
+{
+  "generation": 29,
+  "directory_on_phone": "/private/preboot/.hios-gpu-29",
+  "mounted_over": "/System/Library/Extensions",
+  "publish": true,
+  "entries": [
+    {
+      "kind": "directory",
+      "path": "NativeAdrenoMetal.bundle",
+      "mode": "0o755",
+      "bytes": 0,
+      "sha256": null
+    },
+    {
+      "kind": "file",
+      "path": "NativeAdrenoMetal.bundle/Info.plist",
+      "mode": "0o644",
+      "bytes": 622,
+      "sha256": "52c9659d7d1da9a46aaed8030634cf466d87e89f0a405eeb9bd8925906b4beae"
+    },
+    {
+      "kind": "file",
+      "path": "NativeAdrenoMetal.bundle/NativeAdrenoMetal",
+      "mode": "0o755",
+      "bytes": 18541760,
+      "sha256": "996f2fec2dcb7e58b7270ae521ff270f32a694627003e41e5a2a6a31c739de1d"
+    },
+    {
+      "kind": "directory",
+      "path": "NativeAdrenoMetal.bundle/_CodeSignature",
+      "mode": "0o755",
+      "bytes": 0,
+      "sha256": null
+    },
+    {
+      "kind": "file",
+      "path": "NativeAdrenoMetal.bundle/_CodeSignature/CodeResources",
+      "mode": "0o644",
+      "bytes": 2042,
+      "sha256": "8af61fc7b9cf4d88d04b7008a4fd3325060f55926edce05ee8f83b9603099e51"
+    },
+    {
+      "kind": "file",
+      "path": "NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib",
+      "mode": "0o755",
+      "bytes": 17275984,
+      "sha256": "5e61ecb080237e27f70ced46f6be291bd9d160473f477d114bfa9fe6f6d4931b"
+    },
+    {
+      "kind": "file",
+      "path": "NativeAdrenoMetal.clients",
+      "mode": "0o644",
+      "bytes": 11,
+      "sha256": "e21ed31c8482c3fdff78a4d75aa57102e2c6082c87e932f6e05efe006187809b"
+    },
+    {
+      "kind": "file",
+      "path": "NativeAdrenoMetal.publish",
+      "mode": "0o644",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "file_bytes": 35820419,
+  "macho_cdhashes": [
+    {
+      "path": "NativeAdrenoMetal.bundle/NativeAdrenoMetal",
+      "cdhash": "1083a99e1d49cedcb9c65bcd297e4c8f4f417cd7",
+      "identifier": "org.blu-sharky.NativeAdrenoMetal"
+    },
+    {
+      "path": "NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib",
+      "cdhash": "e148c441389d09d859af2cab45982c1959d0c0c3",
+      "identifier": "org.blu-sharky.turnip"
+    }
+  ],
+  "owner_module_checked": true,
+  "manifest": {
+    "file": "hios-gpu-overlay-29.bin",
+    "bytes": 716,
+    "sha256": "e549b8427299faa93532f78457727c0768e79569261093bfc0f8fccb9d1fd806"
+  },
+  "stage": {
+    "file": "hios-gpu-overlay-stage-29.bin",
+    "bytes": 64,
+    "sha256": "c3520ad7cfde5551865546548f9a47ae9744327bbccf11d10e5986c7d5a6c6aa"
+  },
+  "archive": {
+    "bytes": 35820824,
+    "sha256": "f07e034b0c309e2f13da701909602a7f3d9c8b1f58d8c4241318f711833b71fc"
+  },
+  "blob": {
+    "file": "gpu-overlay-29.zlib",
+    "bytes": 11990836,
+    "sha256": "cdf4096fe58885f9be9e7b238968b7399aec510cbc70b33ed05e73795ead816f",
+    "boot_b_offset": 75497472,
+    "boot_b_bytes": 100663296
+  }
+}
