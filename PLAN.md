@@ -6915,6 +6915,51 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **No new files, or the cards drawn from something else:** `PBBACK` if the screens misbehave, and the trace's `Q` lines say what the cards draw now.
   - **Considered:** reading the `.cpbitmap` files with a `SNAPGET`-like command. Their colours are already known from the ASTC check, so the files' dates are what is missing.
   - **Risk:** one rename in a system data container on the Data volume, the same kind of write as run 176's rename in Safari's container, in a new place, so asked. If SpringBoard misbehaves (missing blurs, a crash loop), `PBBACK` puts the files back, and the base image never touches them.
+- **Built 0106, kernel 138 and the run 179 image** (owner: "Yes, build them", 2026-12-15). Not run.
+  - **0106** (`tools/patch-kebab-pb-aside.py`, `local-changes/0106-kebab-pb-aside.patch`; command 137) is as planned, with these details:
+    - **Where `SNAPLS` looks:** the three PaperBoardUI roots in each app container, after its four SplashBoard roots. Then, after the apps' count, in `/private/var/mobile`, then in each system container as `sys <n>`.
+      - Two new count lines: `apps' PaperBoardUI: …` and `systems: N containers, …`.
+      - After the limit in all, neither the system's roots nor the system containers are looked at; the counts still print.
+    - **The address mask:** `0x` and the hex digits after it print as `0xHEX`, in `SNAPLS` and `SNAPGET`. A run of hex digits stops before one, so `abc-0x12` prints `abc-0xHEX`.
+    - **`PBASIDE` and `PBBACK`:**
+      - They reuse 0104's step lookups, rename wrapper and messages.
+      - At most 4,000 system containers are looked at.
+      - Each reply gives the number of system containers and which folder moved where, never a container.
+      - The request is used once, and is kept apart from `SNAPASIDE`'s.
+      - Both are matched as whole lines (`PBASIDE\n`, `PBBACK\n`).
+    - The 0106 section sits before the sending helpers, so 0105's section stays the last in the file.
+  - **Host tests** (`tools/host-tests/snap-list`, now 0103 to 0106; 0106's section cut as `pb.inc`):
+    - **`pb-test.py`, the listing:** a made tree, 48 lines checked in order:
+      - an app's cache with an address in a folder's name, and an app's cache that is a link;
+      - the system's own cache;
+      - a system container that is a file;
+      - the purple pair beside an older controller's folder, and a folder set aside;
+      - `Library/Caches` a link;
+      - a root too deep;
+      - `abc-0x…` and `…0X…` names.
+      - Also the limit in all reached inside a PaperBoardUI root: nothing after it is looked at.
+    - **`pb-test.py`, 22 move cases:**
+      - aside, and aside then back;
+      - back with nothing made since, a folder made since, `.kebab-new` already there, the folder a link or a file, or nothing set aside;
+      - aside with `.kebab-old` already there;
+      - no container, and two;
+      - a link at the container, `Library`, `Caches` or the cache itself; the cache a file; the system containers' folder a link;
+      - nothing asked; asked once, moved once;
+      - each command's arming not taken by the other;
+      - more than 4,000 containers.
+      - The apps' and the system's own caches are never moved.
+    - **The main tree's listing** also checks the new lines, and that nothing is looked at after the limit.
+    - **Mutants:** 32 new code mutants (108 in all) and 14 new wiring mutants (45 in all), each caught.
+    - **`kebab-snapls.py`:** reads `sys N` roots and takes `--boot SECONDS`, marking files made in this boot (one new case; 11 pass).
+  - **Kernel 138:**
+    - `kernel.macho` `09249f98…`, prelink `db7cc406…`, unmuted `bb830d61…`.
+    - The Wi-Fi driver is linked (805 symbols) and the prelink checks passed.
+    - The warnings on 0106's lines are the allocation macros' usual ones, on its allocation and free lines; none is in the wiring.
+  - **Image `out/kebab-p138g29l6d1c2b.img`** (`9fae18ac…`, 74,199,040 B):
+    - payload `d957c4e3…`, 67,608,576 B, two FAT copies, data from 0x102000, 469,504 B free (`build-records/payload-p138g29l6d1c2b.json`);
+    - ADT `220366cc…`, owner module `17aed32f…` and the 604 bytes of arguments are 137g29's;
+    - against `p137g29l6d1c2b`, the bytes that differ are all in the payload region, or the header's id.
+  - **Run 179's console lines:** `SNAPLS`, `PBASIDE`, and if needed `PBBACK`. Then, as in run 178, `FBCOLOR?`, `ACCEL?` and `LOGGET` of the journal.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.

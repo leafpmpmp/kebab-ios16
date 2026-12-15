@@ -1,8 +1,9 @@
 #!/bin/bash
-# kebab 0103 to 0105 host test: bash build.sh PATCHED_TREE WORKDIR (WORKDIR empty or absent). gcc, ASan/UBSan, python3.
+# kebab 0103 to 0106 host test: bash build.sh PATCHED_TREE WORKDIR (WORKDIR empty or absent). gcc, ASan/UBSan, python3.
 # Cuts the snapshot section from the patched kebab_log_pull.c and runs SNAPLS over a made folder tree (make-tree.py)
 # through kshim.h's stand-ins, checks what it prints (check.py), and runs SNAPASIDE and SNAPBACK over the trees of
-# move-test.py, and SNAPGET over the trees of get-test.py (0105, with the sending helpers and file_read() cut too);
+# move-test.py, and SNAPGET over the trees of get-test.py (0105, with the sending helpers and file_read() cut too),
+# and SNAPLS's PaperBoardUI roots, PBASIDE and PBBACK over the trees of pb-test.py (0106, its section cut as pb.inc);
 # then mutants of the sections, each of which must fail one of them; then the wiring.
 set -u
 TREE="$1"; W="$2"; HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -13,7 +14,8 @@ t = open(sys.argv[1]).read()
 def cut(a, b, name, keep_b=False):
     assert t.count(a) == 1 and t.count(b) == 1 and t.index(a) < t.index(b), name
     open(sys.argv[2] + '/' + name, 'w').write(t[t.index(a):t.index(b) + (len(b) if keep_b else 0)])
-cut('/* ---- kebab 0103: the snapshot listing ---- */', '/* ---- what is sent', 'snap.inc')
+cut('/* ---- kebab 0103: the snapshot listing ---- */', '/* ---- kebab 0106: PaperBoardUI', 'snap.inc')
+cut('/* ---- kebab 0106: PaperBoardUI', '/* ---- what is sent', 'pb.inc')
 cut('/* ---- what is sent', '/* ---- the file ---- */', 'sent.inc')
 cut('static int\nfile_read(', '\treturn error != 0 ? error : residual != 0 ? EIO : 0;\n}\n', 'fileread.inc', True)
 cut('/* ---- kebab 0105: one app', '/* ---- end of kebab 0105 ---- */', 'get.inc')
@@ -25,12 +27,13 @@ run() {  # run DIR: DIR/snap.inc built, run over a fresh tree, and checked
   SNAP_TREE="$1/tree" "$1/test" > "$1/out.txt" 2> "$1/err.txt" || { echo "  run failed: $(head -n 2 "$1/err.txt")"; return 1; }
   python3 -I "$HERE/check.py" "$1/out.txt" "$1/expect.json" > "$1/check.log" 2>&1 || return 1
   python3 -I "$HERE/move-test.py" "$1/test" "$1/mt" > "$1/move.log" 2>&1 || return 1
-  python3 -I "$HERE/get-test.py" "$1/test" "$HERE/../../kebab-snapget.py" "$1/gt" > "$1/get.log" 2>&1
+  python3 -I "$HERE/get-test.py" "$1/test" "$HERE/../../kebab-snapget.py" "$1/gt" > "$1/get.log" 2>&1 || return 1
+  python3 -I "$HERE/pb-test.py" "$1/test" "$1/pt" > "$1/pb.log" 2>&1
 }
-INCS="snap.inc sent.inc fileread.inc get.inc"
+INCS="snap.inc pb.inc sent.inc fileread.inc get.inc"
 mkdir -p "$W/real" && for i in $INCS; do cp "$W/$i" "$W/real/"; done
-if run "$W/real"; then tail -n 1 "$W/real/check.log"; tail -n 1 "$W/real/move.log"; tail -n 1 "$W/real/get.log"; else
-  echo "FAIL"; cat "$W/real/check.log" "$W/real/move.log" "$W/real/get.log" 2>/dev/null | head -n 30; exit 1; fi
+if run "$W/real"; then tail -n 1 "$W/real/check.log"; tail -n 1 "$W/real/move.log"; tail -n 1 "$W/real/get.log"; tail -n 1 "$W/real/pb.log"; else
+  echo "FAIL"; cat "$W/real/check.log" "$W/real/move.log" "$W/real/get.log" "$W/real/pb.log" 2>/dev/null | head -n 30; exit 1; fi
 missed=0; count=0
 mutant() {  # mutant NAME OLD NEW [FILE]: OLD must appear once in FILE (snap.inc)
   local d="$W/m-$1" f="${4:-snap.inc}"
@@ -44,7 +47,7 @@ if t.count(sys.argv[2]) != 1:
 open(sys.argv[1], 'w').write(t.replace(sys.argv[2], sys.argv[3]))
 PY
   if run "$d" > "$d/why.txt" 2>&1; then echo "  mutant $1: NOT caught"; missed=1; fi
-  rm -rf "$d/tree" "$d/mt" "$d/gt"
+  rm -rf "$d/tree" "$d/mt" "$d/gt" "$d/pt"
 }
 T=$'\t'; NL=$'\n'
 mutant uuid-off 'if (snap_uuid_at(in + i, n - i)) {' 'if (0 && snap_uuid_at(in + i, n - i)) {'
@@ -126,6 +129,41 @@ mutant get-forms-kept 'kebab_wifi_known_forms_free(g->forms);' ';' $G
 mutant get-asked-kept "${T}snapget_asked = false;${NL}" "" $G
 mutant get-wrong-kept "snapget_asked = false;${NL}${T}snap_wrong = \"nothing asked\";" "snapget_asked = false;" $G
 mutant get-arm-not-checked 'if (!snapget_asked || snap_wrong != NULL) {' 'if (!snapget_asked) {' $G
+# kebab 0106: SNAPLS's PaperBoardUI roots and the address mask (snap.inc)
+mutant pb-address-off 'if (address != 0) {' 'if (0) {'
+mutant pb-address-run-on '(run == 0 || snap_address_at(in + i + run, n - i - run) == 0)) {' '1) {'
+mutant pb-address-lower "(s[1] != 'x' && s[1] != 'X')" "s[1] != 'x'"
+mutant pb-address-short 'while (length < left && snap_hex(s[length])) {' 'while (0) {'
+mutant pb-apps-unlisted 'if (snap_pb_root(w, who, snap_apps, name, length, r, w->apps_pb_with)) {' 'if (0) {'
+mutant pb-mobile-unlisted 'snap_root(w, "system", snap_pb_roots[r]);' ';'
+mutant pb-systems-unlisted 'if (!w->full && (error = snap_read_folder(w, snap_systems, snap_system_each)) != 0) {' 'if (0) {'
+mutant pb-systems-after-full 'if (!w->full && (error = snap_read_folder(w, snap_systems, snap_system_each)) != 0) {' 'if ((error = snap_read_folder(w, snap_systems, snap_system_each)) != 0) {'
+mutant pb-mobile-after-full 'for (unsigned r = 0; r < SNAP_PB_ROOTS && !w->full; r++) {' 'for (unsigned r = 0; r < SNAP_PB_ROOTS; r++) {'
+mutant pb-sys-named 'snprintf(who, sizeof(who), "sys %u", w->systems);' 'snprintf(who, sizeof(who), "%.*s", (int)length, name);'
+mutant pb-root-unfollowed "${T}error = snap_folder_steps(w);${NL}${T}if (error == ENOENT) {${NL}${T}${T}return 0;" "${T}error = 0;${NL}${T}if (error == ENOENT) {${NL}${T}${T}return 0;"
+mutant pb-uncounted "${T}with[r]++;${NL}${T}snap_root(w, who, snap_pb_roots[r]);" "${T}snap_root(w, who, snap_pb_roots[r]);"
+mutant pb-one-root '#define SNAP_PB_ROOTS   (sizeof(snap_pb_roots) / sizeof(snap_pb_roots[0]))' '#define SNAP_PB_ROOTS   1u'
+mutant pb-full-goes-on 'return w->full ? 1 : 0;' 'return 0;'
+# kebab 0106: PBASIDE and PBBACK (pb.inc)
+B=pb.inc
+mutant pb-arm-ignored 'if (pb_wrong != NULL) {' 'if (0) {' $B
+mutant pb-asked-twice "pb_wrong = \"nothing asked\";${NL}${T}say" "say" $B
+mutant pb-asked-at-start 'static const char *pb_wrong = "nothing asked";' 'static const char *pb_wrong;' $B
+mutant pb-two 'if (w->full || w->matches != 1) {' 'if (w->full || w->matches < 1) {' $B
+mutant pb-full-ignored 'if (w->full || w->matches != 1) {' 'if (w->matches != 1) {' $B
+mutant pb-unlimited 'if (++w->systems > SNAP_CONTAINERS_MOST) {' 'if (++w->systems > SNAP_CONTAINERS_MOST * 2) {' $B
+mutant pb-unfollowed 'if (snap_folder_steps(w) == 0 && ++w->matches == 1) {' 'if (snap_folder_steps(w) != ENOENT && ++w->matches == 1) {' $B
+mutant pb-back-under 'w->under = pb_back ? pb_old : pb_here;' 'w->under = pb_here;' $B
+mutant pb-aside-reversed 'snap_moved(verb, w, pb_here, pb_old, snap_rename_in(w, pb_here, pb_old));' 'snap_moved(verb, w, pb_here, pb_old, snap_rename_in(w, pb_old, pb_here));' $B
+mutant pb-back-goes-on "say(\"KEBAB PBBACK %s: nothing changed\\n\", w->bundle);${NL}${T}${T}${T}goto end;" "say(\"KEBAB PBBACK %s: nothing changed\\n\", w->bundle);" $B
+mutant pb-back-new-kept 'error = snap_rename_in(w, pb_here, pb_new);' 'error = 0;' $B
+mutant pb-back-link-moved "if (!folder) {${NL}${T}${T}${T}say(\"KEBAB PBBACK" "if (!folder && 0) {${NL}${T}${T}${T}say(\"KEBAB PBBACK" $B
+mutant pb-back-lookup-follows 'if ((error = vnode_lookup(w->path, VNODE_LOOKUP_NOFOLLOW, &vp, w->context)) == 0) {' 'if ((error = vnode_lookup(w->path, 0, &vp, w->context)) == 0) {' $B
+mutant pb-found-not-freed 'kfree_data(w->found, MAXPATHLEN);' ';' $B
+mutant pb-put-missing "vnode_put(vp);${NL}${T}${T}if (!folder) {" "if (!folder) {" $B
+mutant pb-apps-looked-at 'snap_read_folder(w, snap_systems, pb_find_each)' 'snap_read_folder(w, snap_apps, pb_find_each)' $B
+mutant pb-found-in-apps 'snprintf(w->found, MAXPATHLEN, "%s/%.*s", snap_systems, (int)length, name);' 'snprintf(w->found, MAXPATHLEN, "%s/%.*s", snap_apps, (int)length, name);' $B
+mutant pb-old-is-new 'static const char pb_old[] = "Library/Caches/com.apple.PaperBoardUI.kebab-old";' 'static const char pb_old[] = "Library/Caches/com.apple.PaperBoardUI.kebab-new";' $B
 [ "$missed" = 0 ] || { echo "FAIL: a mutant was missed"; exit 1; }
 echo "snap list host: $count mutants, each caught"
 python3 -I "$HERE/check.py" --wiring "$TREE" || exit 1

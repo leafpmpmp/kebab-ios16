@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kebab 0103: tools/kebab-snapls.py on made-up console logs.   usage: tool-test.py KEBAB_SNAPLS_PY"""
+"""kebab 0103 and 0106: tools/kebab-snapls.py on made-up console logs.   usage: tool-test.py KEBAB_SNAPLS_PY"""
 import os
 import subprocess
 import sys
@@ -29,6 +29,7 @@ def listing(files, extra=(), end=True):
 
 
 SYS, APP = 'system Library/SplashBoard', 'app 2 Library/SplashBoard'
+PB = 'sys 3 Library/Caches/com.apple.PaperBoardUI'      # kebab 0106
 FIRST = [(SYS, 'Snapshots/s/UUID@3x.ktx', 1234, 1765750000, 1765750500),
          (APP, 'Snapshots/a/UUID@3x.ktx', 2000, 1765795000, 1765795100),
          (APP, 'Snapshots/a/downscaled/UUID@3x.ktx', 900, 1765100000, 1765100001)]
@@ -36,6 +37,10 @@ SECOND = [FIRST[0],
           (APP, 'Snapshots/a/UUID@3x.ktx', 2000, 1765795000, 1765799999),      # rewritten in place
           (APP, 'Snapshots/a/downscaled/UUID@3x.ktx', 700, 1765799000, 1765799001)]   # replaced
 NOTE = 'KEBAB SNAPLS root system Library/Caches/Snapshots: not there, error 2'
+PB_FILES = [(PB, 'PosterViewController-0xHEX/MappedImageCache/Variant-home/CachedSnapshot-UltraLightTintedBlur_tinted_'
+                 '2010:0:0:0.0:80:0.0:0.0.cpbitmap', 96884, 1765030000, 1765030001),
+            (PB, 'PosterViewController-0xHEX/MappedImageCache/Variant-home/CachedSnapshot-MediumGrayTintedBlur_tinted_'
+                 '2020:0:0:0.0:10:0.5:0.6.cpbitmap', 96884, 1765799800, 1765799801)]
 
 
 def run(lines, *args):
@@ -86,6 +91,16 @@ cases = [
     ('an unfinished listing', run(listing(FIRST, end=False)), 0, ['listing 1 of 1 (log lines 1-?), NOT FINISHED'], []),
     ('no listing', run(noise), 1, ['no SNAPLS listing in'], []),
     ('a listing out of range', run(log, '--listing', '3'), 1, ['there are 2 listings'], []),
+    ('a system container\'s PaperBoardUI root, and this boot', run(listing(FIRST + PB_FILES), '--at', '1765700000',
+                                                                     '--boot', '1765790000'), 0, [
+        'this boot: from 2025-12-15 09:13:20 (given)',
+        PB + ': 3 entries, 2 files, 0 bytes, files made 1 to 2',
+        '  before 2025-12-06 14:06:40  size    96884  modified 2025-12-06 14:06:41  PosterViewController-0xHEX/'
+        'MappedImageCache/Variant-home/CachedSnapshot-UltraLightTintedBlur_tinted_2010:0:0:0.0:80:0.0:0.0.cpbitmap',
+        '  boot   2025-12-15 11:56:40  size    96884  modified 2025-12-15 11:56:41  PosterViewController-0xHEX/'
+        'MappedImageCache/Variant-home/CachedSnapshot-MediumGrayTintedBlur_tinted_2020:0:0:0.0:10:0.5:0.6.cpbitmap',
+        'totals: 5 files in 3 roots; 2 made before the reference, 3 after, 0 unknown; 2 of them made in this boot'],
+     ['NO SUMMARY', 'note: root sys 3']),
 ]
 failed = 0
 for name, (code, out), want_code, wants, unwanted in cases:

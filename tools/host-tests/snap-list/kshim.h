@@ -1,5 +1,6 @@
 /*
- * kebab 0103 to 0105 host test: the kernel calls kebab_snap_list(), kebab_snap_move() and kebab_snap_get() make, done over a host folder tree by shim.c.
+ * kebab 0103 to 0106 host test: the kernel calls kebab_snap_list(), kebab_snap_move(), kebab_snap_get() and kebab_pb_move()
+ * make, done over a host folder tree by shim.c.
  * The tree is the folder SNAP_TREE names, standing for "/". A file's access time stands for its creation time
  * (the test sets both; nothing here opens a file, so neither changes).
  */

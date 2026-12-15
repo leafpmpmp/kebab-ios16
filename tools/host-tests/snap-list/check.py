@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""kebab 0103 to 0105 host test checks.
+"""kebab 0103 to 0106 host test checks.
 
 check.py OUT.txt EXPECT.json   the listing against what make-tree.py says it must be
-check.py --wiring TREE         SNAPLS's wiring (0103), SNAPASIDE's and SNAPBACK's (0104) and SNAPGET's (0105) in the
+check.py --wiring TREE         SNAPLS's wiring (0103), SNAPASIDE's and SNAPBACK's (0104), SNAPGET's (0105) and
+                               PBASIDE's and PBBACK's (0106) in the
                                patched kebab_usb.c, kebab_log_pull.c and vfs_syscalls.c, then mutants of each
 """
 import json
@@ -268,18 +269,98 @@ PULL_MUTANTS_0105 = [
 ]
 
 
+
+PB_SEEN = ('\t\t/* kebab 0106: PBASIDE and PBBACK carry no argument; armed here, as the bundle commands are */\n'
+           '\t\tif (ud_command_seen(buf, received, "PBASIDE\\n", sizeof("PBASIDE\\n") - 1)) {\n'
+           '\t\t\tkebab_pb_move_arm(false);\n'
+           '\t\t\treturn UD_PB_MOVE;\n'
+           '\t\t}\n'
+           '\t\tif (ud_command_seen(buf, received, "PBBACK\\n", sizeof("PBBACK\\n") - 1)) {\n'
+           '\t\t\tkebab_pb_move_arm(true);\n'
+           '\t\t\treturn UD_PB_MOVE;\n'
+           '\t\t}\n')
+# the lines run 179 sends: no other command may be found in them, nor they in another
+SENT_0106 = ['PBASIDE\n', 'PBBACK\n']
+PB_START, PB_END = '/* ---- kebab 0106: PaperBoardUI', '/* ---- end of kebab 0106 ---- */'
+
+
+def wiring_0106(usb, pull, vfs):
+    errors = []
+    defines = re.findall(r'#define (UD_\w+) (\d+)u', usb)
+    numbers = {}
+    for name, value in defines:
+        numbers.setdefault(value, []).append(name)
+    if ('UD_PB_MOVE', '137') not in defines or numbers.get('137') != ['UD_PB_MOVE']:
+        errors.append('UD_PB_MOVE is not 137 alone')
+    if usb.count(PB_SEEN) != 1 or usb.count('return UD_PB_MOVE;') != 2 or usb.count('kebab_pb_move_arm(') != 3:
+        errors.append('the PBASIDE and PBBACK checks, or UD_PB_MOVE returned or armed elsewhere')
+    commands = re.findall(r'ud_command_seen\(buf, received, "([^"]*)"', usb) + re.findall(r'memcmp\(buf \+ i, "([^"]*)"', usb)
+    commands = [c.replace('\\n', '\n') for c in commands]
+    for ours in SENT_0106:
+        if commands.count(ours) != 1:
+            errors.append('%r not once' % ours)
+    for c in commands:
+        if c not in SENT_0106 and any(c in x or x in c for x in SENT_0106):
+            errors.append('%r and a line run 179 sends overlap' % c)
+    if usb.count('command == UD_PB_MOVE') != 1 or not re.search(
+            r'\} else if \(command == UD_PB_MOVE\) \{[^\n]*\n\t\tkebab_pb_move\(\);\n\t\tkebab_usb_log_flush\(\);\n\t\} else if', usb):
+        errors.append('the dispatch is not kebab_pb_move() and a flush')
+    for decl in ('extern void kebab_pb_move_arm(bool back);', 'extern void kebab_pb_move(void);'):
+        if usb.count(decl) != 1:
+            errors.append('no %s' % decl)
+    for head in ('void\nkebab_pb_move_arm(bool back)\n{', 'void\nkebab_pb_move(void)\n{'):
+        if pull.count('\n' + head) != 1 or pull.count('\n' + head.split('\n')[1] + '\n') != 1:
+            errors.append('%s is not defined once, not static' % head.split('(')[0].split('\n')[1])
+    if pull.count(PB_START) != 1 or pull.count(PB_END) != 1 or not (
+            pull.index(PB_START) < pull.index(PB_END) < pull.index('/* ---- what is sent')):
+        errors.append('the 0106 section is not one, before what is sent')
+    else:
+        section = pull[pull.index(PB_START):pull.index(PB_END)]
+        for w in WRITES:
+            if w in section and w not in ('snap_rename_in(',):
+                errors.append('the 0106 section has %s' % w)
+        if section.count('snap_rename_in(') != 3:
+            errors.append('the 0106 section renames %d times, not 3' % section.count('snap_rename_in('))
+        lookups = section.split('vnode_lookup(')[1:]
+        if len(lookups) != 1 or not lookups[0].startswith('w->path, VNODE_LOOKUP_NOFOLLOW,'):
+            errors.append('a lookup in the 0106 section that may follow')
+    return errors
+
+
+USB_MUTANTS_0106 = [
+    ('0106 number shared', '#define UD_PB_MOVE 137u', '#define UD_PB_MOVE 136u'),
+    ('0106 aside armed as back', 'kebab_pb_move_arm(false);', 'kebab_pb_move_arm(true);'),
+    ('0106 back armed as aside', 'kebab_pb_move_arm(true);', 'kebab_pb_move_arm(false);'),
+    ('0106 not armed', '\t\t\tkebab_pb_move_arm(true);\n\t\t\treturn UD_PB_MOVE;', '\t\t\treturn UD_PB_MOVE;'),
+    ('0106 returns a bundle move', 'kebab_pb_move_arm(true);\n\t\t\treturn UD_PB_MOVE;', 'kebab_pb_move_arm(true);\n\t\t\treturn UD_SNAP_MOVE;'),
+    ('0106 no end of line', '"PBBACK\\n", sizeof("PBBACK\\n")', '"PBBACK", sizeof("PBBACK")'),
+    ('0106 no flush', '\t\tkebab_pb_move();\n\t\tkebab_usb_log_flush();\n', '\t\tkebab_pb_move();\n'),
+    ('0106 wrong call', '\t\tkebab_pb_move();\n\t\tkebab_usb_log_flush();\n', '\t\tkebab_snap_move();\n\t\tkebab_usb_log_flush();\n'),
+    ('0106 a command inside the line', '"SNAPLS\\n", sizeof("SNAPLS\\n")', '"BACK\\n", sizeof("BACK\\n")'),
+]
+PULL_MUTANTS_0106 = [
+    ('0106 static move', '\nvoid\nkebab_pb_move(void)\n{', '\nstatic void\nkebab_pb_move(void)\n{'),
+    ('0106 a removal', '\tw->bundle = pb_name;\n', '\tw->bundle = pb_name;\n\t(void)VNOP_REMOVE;\n'),
+    ('0106 a following lookup', 'if ((error = vnode_lookup(w->path, VNODE_LOOKUP_NOFOLLOW, &vp, w->context)) == 0) {\n\t\tbool folder = vnode_isdir(vp);\n\n\t\tvnode_put(vp);\n\t\tif (!folder) {\n\t\t\tsay("KEBAB PBBACK',
+     'if ((error = vnode_lookup(w->path, 0, &vp, w->context)) == 0) {\n\t\tbool folder = vnode_isdir(vp);\n\n\t\tvnode_put(vp);\n\t\tif (!folder) {\n\t\t\tsay("KEBAB PBBACK'),
+    ('0106 another rename', '\tw->bundle = pb_name;\n', '\tw->bundle = pb_name;\n\t(void)kebab_snap_rename(w->context, w->path, w->path);\n'),
+    ('0106 after what is sent', PB_END, '/* ---- end of kebab 0106 -- */'),
+]
+
+
 def wiring_all(tree):
     usb = open(tree + '/bsd/dev/kebab_usb.c').read()
     pull = open(tree + '/bsd/dev/kebab_log_pull.c').read()
     vfs = open(tree + '/bsd/vfs/vfs_syscalls.c').read()
-    errors = wiring(usb, pull) + wiring_0104(usb, pull, vfs) + wiring_0105(usb, pull, vfs)
+    errors = wiring(usb, pull) + wiring_0104(usb, pull, vfs) + wiring_0105(usb, pull, vfs) + wiring_0106(usb, pull, vfs)
     if errors:
         print('wiring FAIL: ' + '; '.join(errors))
         return 1
     missed = 0
     groups = [(USB_MUTANTS, 'usb', wiring), (PULL_MUTANTS, 'pull', wiring), (USB_MUTANTS_0104, 'usb', wiring_0104),
               (PULL_MUTANTS_0104, 'pull', wiring_0104), (VFS_MUTANTS_0104, 'vfs', wiring_0104),
-              (USB_MUTANTS_0105, 'usb', wiring_0105), (PULL_MUTANTS_0105, 'pull', wiring_0105)]
+              (USB_MUTANTS_0105, 'usb', wiring_0105), (PULL_MUTANTS_0105, 'pull', wiring_0105),
+              (USB_MUTANTS_0106, 'usb', wiring_0106), (PULL_MUTANTS_0106, 'pull', wiring_0106)]
     count = 0
     for mutants, where, check in groups:
         for name, old, new in mutants:

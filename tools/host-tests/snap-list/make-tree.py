@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kebab 0103 and 0104 host test: the folder tree SNAPLS lists, and what it must print (kshim.h: access time = creation).
+"""kebab 0103 to 0106 host test: the folder tree SNAPLS lists, and what it must print (kshim.h: access time = creation).
 
 usage: make-tree.py TREE EXPECT.json   (TREE must not exist)
 """
@@ -68,6 +68,9 @@ lines += ['KEBAB SNAPLS root app 1 Library/SplashBoard: not a folder found witho
           'KEBAB SNAPLS root app 1 Library/Caches/Snapshots: not a folder found without following, error 20',
           'KEBAB SNAPLS root app 1 Library/SplashBoard.kebab-old: not a folder found without following, error 20',
           'KEBAB SNAPLS root app 1 Library/SplashBoard.kebab-new: not a folder found without following, error 20']
+PB = 'Library/Caches/com.apple.PaperBoardUI'      # kebab 0106: the PaperBoardUI roots, looked at in each app too
+lines += ['KEBAB SNAPLS root app 1 %s: not a folder found without following, error 20' % r
+          for r in (PB, PB + '.kebab-old', PB + '.kebab-new')]
 
 # app 2 (Safari): names to mask, a link out; 13 entries
 A = APPS + '/10000000-aaaa-4aaa-8aaa-aaaaaaaaaaaa/Library/SplashBoard/Snapshots/'
@@ -146,9 +149,13 @@ lines += ['KEBAB SNAPLS root app 9 Library/SplashBoard: 1951 entries, 1950 files
           'KEBAB SNAPLS root app 10 Library/SplashBoard: 116 entries, 115 files, 0 bytes, files made 1765500000 to 1765500000 (the limit in all was reached)',
           'KEBAB SNAPLS apps: 10 containers, 7 with Library/SplashBoard, 1 with Library/Caches/Snapshots, '
           '1 with Library/SplashBoard.kebab-old, 1 with Library/SplashBoard.kebab-new',
+          'KEBAB SNAPLS apps\' PaperBoardUI: 0 with %s, 0 with %s.kebab-old, 0 with %s.kebab-new' % (PB, PB, PB),
+          'KEBAB SNAPLS systems: 0 containers, 0 with %s, 0 with %s.kebab-old, 0 with %s.kebab-new' % (PB, PB, PB),
           'KEBAB SNAPLS: end; 8000 entries (the limit in all was reached)']
 mk(APPS + '/a0000000-0000-4000-8000-000000000000/Library/SplashBoard/never.ktx', *OTHER)
 forbidden += [r'root app 11', r'never\.ktx']
+# kebab 0106: after the limit in all, neither the system's PaperBoardUI roots nor the system containers are looked at
+forbidden += [r'root system Library/Caches/com\.apple\.PaperBoardUI', r'systems: not listed', r'root sys ']
 
 json.dump({'lines': lines, 'patterns': patterns, 'forbidden': forbidden, 'entries': 8000,
            'first': 'KEBAB SNAPLS: now 1765800000', 'last': 'KEBAB SNAPLS: end; 8000 entries (the limit in all was reached)'},

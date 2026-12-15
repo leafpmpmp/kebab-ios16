@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Read a console SNAPLS listing (kebab 0103) from a console log.
+"""Read a console SNAPLS listing (kebab 0103; PaperBoardUI's roots and the system containers, "sys N", 0106) from a log.
 
 Prints the listing's reference date (an overlay generation's folder on Preboot, generation 24 by default: staged
 in run 167a, the run that first booted hj-0023), then each root's files with their creation date, whether they
-were made before or after the reference, size and modification date; then totals. With --diff, the files that
-differ between the listing before it and this one.
+were made before or after the reference (and, with --boot, in this boot), size and modification date; then totals.
+With --diff, the files that differ between the listing before it and this one.
 
-usage: kebab-snapls.py LOG [--listing N] [--reference GEN | --at SECONDS] [--diff]
+usage: kebab-snapls.py LOG [--listing N] [--reference GEN | --at SECONDS] [--boot SECONDS] [--diff]
   --listing N     the Nth listing in the log (1 is the first; default: the last)
   --reference GEN the generation whose folder's creation time is the reference (default 24)
   --at SECONDS    the reference as seconds since 1970 instead (run 175: the phone's overlay folders carry times
                   from before its clock is set, 43 s after 1970, so a folder time before 2020 is not used)
+  --boot SECONDS  this boot's start, seconds since 1970: a file made at or after it is marked "boot"
   --diff          also compare with the listing before it
 """
 import argparse
@@ -19,8 +20,8 @@ import sys
 import time
 from collections import Counter
 
-ROOT = re.compile(r'^KEBAB SNAPLS root (system|app \d+) (\S+)$')
-SUMMARY = re.compile(r'^KEBAB SNAPLS root (system|app \d+) (\S+): (.*)$')
+ROOT = re.compile(r'^KEBAB SNAPLS root (system|app \d+|sys \d+) (\S+)$')
+SUMMARY = re.compile(r'^KEBAB SNAPLS root (system|app \d+|sys \d+) (\S+): (.*)$')
 FILE = re.compile(r'^KEBAB SNAPLS f (.*) size (\d+) made (-?\d+) modified (-?\d+)$')
 OTHER = re.compile(r'^KEBAB SNAPLS ([do]) (.*) made (-?\d+) modified (-?\d+)( \(.*\))?$')
 CLOCK_SET = 1577836800  # 2020-01-01: a folder time before this was written before the phone's clock was set
@@ -96,6 +97,7 @@ def main():
     a.add_argument('--listing', type=int)
     a.add_argument('--reference', type=int, default=24)
     a.add_argument('--at', type=int)
+    a.add_argument('--boot', type=int)
     a.add_argument('--diff', action='store_true')
     args = a.parse_args()
     found = listings(args.log)
@@ -124,7 +126,9 @@ def main():
             reference = -1
         else:
             print('reference: generation %d made %s' % (args.reference, when(reference)))
-    before = after = unknown = 0
+    if args.boot is not None:
+        print('this boot: from %s (given)' % when(args.boot))
+    before = after = unknown = booted = 0
     for r in p['roots']:
         files = sorted(r['files'], key=lambda f: (f['made'], f['path']))
         print('%s: %s' % (r['name'], r['summary'] or 'NO SUMMARY'))
@@ -138,12 +142,16 @@ def main():
             else:
                 side = 'after'
                 after += 1
+            if args.boot is not None and f['made'] >= args.boot:
+                side = 'boot'
+                booted += 1
             print('  %-6s %s  size %8d  modified %s  %s' % (side, when(f['made']), f['size'], when(f['modified']),
                                                            f['path']))
     for note in p['notes']:
         print('note: ' + note)
     print('totals: %d files in %d roots; %d made before the reference, %d after, %d unknown' % (
-        len(p['files']), len(p['roots']), before, after, unknown))
+        len(p['files']), len(p['roots']), before, after, unknown) +
+          ('' if args.boot is None else '; %d of them made in this boot' % booted))
     if args.diff:
         if n < 2:
             print('diff: no listing before this one')
