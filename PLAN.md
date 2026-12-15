@@ -6866,12 +6866,55 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
       - the same folder's `CachedSnapshot-MediumGrayTintedBlur_tinted_2020:0:0:0.0:10:0.5:0.6.cpbitmap`, the `b34db3` ones (#7–#10).
     - **The stack** (named on the Mac against the extracted shared cache) is Quartz Core's render server drawing a layer's contents: `render_layers` → `LayerNode::apply` → `render_contents_background` → `Context::bind_image` → `MetalContext::bind_image_impl` → `MetalContext::update_texture` → our `newTextureWithBytesNoCopy:`. The 1125 × 2436 ones come the same way (one through `CacheNode::retain_surface`).
     - **backboardd drew none of them.** No render pass in any dump had an 846 × 1827 colour attachment, no blit touched one (7 dumps, 2,983 encoders, 5 s before each texture), and no texture of that size was made in backboardd (`s0`). The forced frame-trace windows never opened (`TR w0`).
-    - **What the colours say, with the files' names:** `f9c6f9` is grey 248 at 80 % over pure magenta (the name's `80`); `b34db3` is grey 128 at 60 % over pure magenta (the name's `0.6`). The tint is right; the blurred wallpaper under it was solid magenta when these files were rendered. Solid magenta is what metal2vulkan's new textures held before hj-0023 (run 167): an Apple M-series GPU's pattern. Most likely these caches were rendered then and have been reused from disk on every boot since. That would explain why no GPU change since run 167 has moved the purple.
+    - **What the colours say, with the files' names:** `f9c6f9` is grey 248 at 80 % over pure magenta (the name's `80`); `b34db3` is grey 128 at 60 % over pure magenta (the name's `0.6`). The tint is right; the blurred wallpaper under it was solid magenta when these files were rendered. Solid magenta is what metal2vulkan's new textures held before hj-0023 (run 167): an Apple M-series GPU's pattern. One reading: these caches were rendered then and have been reused from disk on every boot since, which would explain why no GPU change since run 167 has moved the purple. **(Corrected while planning, below: the folder's name carries a memory address, `PosterViewController-0x…`, so the files may instead be made afresh in each boot, outside backboardd. Their dates decide.)**
   - **Back:** `p133g24l6d1c2b` (178c): generation 24 mounted, the chain passed 21 steps.
   - **The analysis tool** first counted the journal's own `S t= … name=` lines (shader specialisations) as not understood; it now reads only `Q #`, `QF #` and `S #` lines (its test has such a line and a mutant for it: 38 checks, 24 mutants caught).
   - **Next, to be asked:** a plan for these cache files.
     - First, a read-only listing of PaperBoardUI's `MappedImageCache` (names masked, sizes, times; as `SNAPLS` does for SplashBoard), to see when they were made (before run 167 or not) and which other variants are there.
     - Then, as run 176 did for Safari's launch images, moving them aside so PaperBoardUI renders them again under today's GPU. If they come back purple, the renderer that makes them (in SpringBoard or PosterBoard, which have no GPU device here) is the next thing to read. Both are kernel console changes, so asked first.
+- **Plan: 0106 and run 179, PaperBoardUI's cached blurs dated, then set aside** (owner: "Yes, plan it", 2026-12-15). Nothing built.
+  - **The question:** were the two purple `.cpbitmap` files made before hj-0023 (run 167a, 2026-12-14 12:09:37 UTC) and reused since? If so, does PaperBoardUI make clean ones under today's build once they are gone?
+  - **Read on the Mac** (the extracted shared cache, read-only):
+    - PaperBoardUI's `PBUICachedSnapshotEffectProvider` keeps its blurs in a `BSUIMappedImageCache` (BaseBoardUI). That cache reads a key's `.cpbitmap` file and, when the file is missing, makes the image again (`imageForKey:generatingIfNecessaryWithBlock:`). It also has `removeAllImagesWithCompletion:`, so an empty cache is a normal state.
+    - The files are under `Library/Caches`, which the system's storage purge (CacheDelete) empties.
+    - The folder's name carries a memory address (`PosterViewController-0x…`; PaperBoardUI has the format `PosterViewController-%p-%@`). So a new folder may be made in each boot. Then the files would be new too, and the purple would come from the blur's source picture or from today's render, not from an old file. The dates decide.
+    - The render: `PBUICALocalRenderer` (a `CIContext` and a `CARenderer` over `MTLCreateSystemDefaultDevice()`) or a remote one (`PBUICARemoteRenderer`, the `com.apple.PaperBoardUI.RendererService` and `com.apple.springboard.SBRendererService` names). Outside backboardd there is no device here (`NativeAdrenoMetal.clients`).
+  - **0106 (kernel 138 on 137):**
+    - **`SNAPLS` lists a third root, `Library/Caches/com.apple.PaperBoardUI`.** It is listed in `/private/var/mobile`, in each app data container, and in each system data container under `/private/var/containers/Data/System`. The last is a new parent, whose containers print by position only, as apps' do.
+      - The same walker as before: folders opened to list them, no file opened, links never followed, 5 levels (the files are at level 4), the same limits.
+      - A `0x` followed by hex digits prints as `0xHEX`.
+      - `.kebab-old` and `.kebab-new` beside it are listed too.
+    - **`PBASIDE` and `PBBACK`** (no argument), as `SNAPASIDE` and `SNAPBACK`:
+      - They act only on the one system container whose `Library/Caches/com.apple.PaperBoardUI` is a folder (the place run 178's `QF` lines name). Every step is found without following a link. With none or more than one, nothing changes and the count is printed.
+      - `PBASIDE` renames that folder to `com.apple.PaperBoardUI.kebab-old` through 0104's `kebab_snap_rename()` (`RENAME_EXCL | RENAME_NOFOLLOW_ANY`, the usual permission and MACF checks; a refusal is reported).
+      - `PBBACK` moves a new `com.apple.PaperBoardUI`, if one was made, to `.kebab-new`, then the old one back. If the first rename fails, the second is not tried.
+      - Nothing is deleted, opened or written.
+    - **Wiring:** command 137 in `kebab_usb.c`, run on the console's thread like `SNAPASIDE`, then a flush. Neither name contains an existing command, nor is it contained in one.
+  - **`tools/kebab-snapls.py`:** reads the new root and sorts its files against `--at` (run 167a's start) and this boot's start.
+  - **Host tests,** on the `SNAPLS` shim with the rename stand-in:
+    - the new root in all three places;
+    - the `0xHEX` mask;
+    - one system container: aside, then back;
+    - none, and two;
+    - a link at a step;
+    - the target already there;
+    - `PBBACK` with and without a new folder, and with `.kebab-new` already there (it stops before touching the old one);
+    - mutants of each check.
+  - **Image `p138g29l6d1c2b`:** kernel 138 with run 178's generation-29 inputs: ADT `220366cc…`, owner module 28 and the 604-byte arguments, in the 0x407A000 two-copy payload.
+    - Generation 29 is already on Preboot (178a), so no staging.
+    - Its trace and ASTC check stay on: each new 846 × 1827 picture's colour, and its file, come in the journal.
+  - **Run 179** (the owner at the phone, on the home network for the journal):
+    1. Boot; `SNAPLS`. The PaperBoardUI files' dates, against run 167a's start and this boot's.
+    2. **The purple files are older than this boot:** `PBASIDE`; `SNAPLS` shows them under `.kebab-old`; reboot into the same image, so no process still maps the old files.
+       - **They were made in this boot:** no move. The run goes back (step 4), and the next plan is the blur's source picture and its renderer.
+    3. The owner unlocks, opens Safari, the app switcher and Safari's tab overview, as in run 178, with `FBCOLOR?` at each and `ACCEL?`. Then `SNAPLS` again (new files and their dates) and `LOGGET` of the journal (the new pictures' `Q` and `QF` lines).
+    4. Back: `p133g24l6d1c2b`. The old files stay aside unless `PBBACK` is asked for.
+  - **What each answer leads to:**
+    - **New files, and the card and the tab overview no longer purple:** the old caches were the cause. Next, to be asked: whether any other cache from before run 167 is drawn (the listings give their dates).
+    - **New files, purple again:** today's work makes the magenta: the blur's source picture or the render that makes the blur. Next is reading `PBUICachedSnapshotEffectProvider`'s source and renderer on the Mac, then a plan.
+    - **No new files, or the cards drawn from something else:** `PBBACK` if the screens misbehave, and the trace's `Q` lines say what the cards draw now.
+  - **Considered:** reading the `.cpbitmap` files with a `SNAPGET`-like command. Their colours are already known from the ASTC check, so the files' dates are what is missing.
+  - **Risk:** one rename in a system data container on the Data volume, the same kind of write as run 176's rename in Safari's container, in a new place, so asked. If SpringBoard misbehaves (missing blurs, a crash loop), `PBBACK` puts the files back, and the base image never touches them.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
