@@ -7016,6 +7016,77 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - Then a read-only listing of it, so the `RuntimeSnapshot` files are dated. It is deeper than 5 levels, so `SNAPLS`'s walker needs a deeper limit for this root.
     - Possibly reading the home snapshot with a `SNAPGET`-like command, if the ATX format turns out to be 0105's KTX with LZFSE-compressed ASTC.
     - If it is old: set it aside, as run 176 did for the launch images, so PaperBoardUI takes a new one under today's GPU.
+- **Plan: 0107 and run 180, the poster's snapshot dated, then set aside** (owner: "Yes, plan it", 2026-12-16). Nothing built.
+  - **The question:** is the poster's `RuntimeSnapshot` from before hj-0023 (run 167a, 2026-12-14 12:09:37 UTC), reused since? If so, does PaperBoardUI take a clean one under today's GPU once it is gone?
+  - **Read on the Mac** (read-only, as the research above):
+    - **Where PosterBoard's store is:** `-[PBFPosterExtensionDataStoreXPCServiceGlue _baseDataStoreURL]` asks NSFileManager for Application Support in the user's domain (`URLForDirectory:` 14, domain 1). In a contained app, that is its data container's `Library/Application Support`; otherwise `/private/var/mobile/Library/Application Support`. Both are looked at.
+    - **The path below it:**
+      - `PRBPosterExtensionDataStore/<store version>/Extensions/<extension>/configurations/<poster>/versions/<n>/` (`dataStoreURLForBaseURL:version:`, `dataStoreExtensionContainerURLForBaseURL:version:` and the `prs_posterPath…URL` builders).
+      - `<n>` is the poster's instance folder; the snapshot files are in it, beside its `contents` and `supplements` folders.
+      - The file is 8 levels below the store's folder.
+      - The same store also holds the gallery: `descriptors` beside `configurations`, `GalleryCache` and `DeletedExtensions` beside `Extensions`. These are many entries, and none is needed.
+    - **A missing snapshot is taken again:**
+      - `-[PBUIPosterVariantViewController snapshotSource:failedToReadSnapshotAtURL:error:]` calls `setNeedsNewSnapshot`, which schedules a snapshot (`_scheduleSnapshotIfNeeded`).
+      - The snapshot is then taken when the scene allows it (`evaluateSnapshotPreconditions`).
+  - **0107 (kernel 139 on 138):**
+    - **`SNAPLS` lists a fourth root, `Library/Application Support/PRBPosterExtensionDataStore`:**
+      - It is listed in each app data container, after PaperBoardUI's roots, and in `/private/var/mobile`, after PaperBoardUI's there.
+      - **It uses the same walker with two differences:**
+        - It goes 8 levels deep instead of 5.
+        - On the way it enters only `Extensions` (level 2), `configurations` (level 4) and `versions` (level 6). Every other entry at those levels is listed, but not entered.
+      - **So it lists:**
+        - each extension's folder;
+        - each poster's version folders;
+        - the files of each instance folder, with their sizes and dates.
+        - `contents` and `supplements` are listed at level 8, not entered.
+      - As before, no file is opened and no link is followed. Names are masked as before (`UUID`, `0xHEX`, `HEX`).
+      - A count line follows the apps' lines: how many containers have the store.
+    - **`POSTERASIDE <name>` and `POSTERBACK <name>`**, as `SNAPASIDE` and `SNAPBACK`:
+      - **The name** is a file name starting with `RuntimeSnapshot`: letters, digits, dots and dashes, up to 100 characters, copied out of the USB buffer and used once. The listing prints these names whole.
+      - **Where they act:** the one instance folder, in any store looked at, whose `<name>` is a regular file. Every step is found without following a link (store version, `Extensions`, extension, `configurations`, poster, `versions`, version). With none or more than one, nothing changes, and the counts are printed.
+      - **`POSTERASIDE`** renames that file to `<name>.kebab-old` in the same folder, through 0104's `kebab_snap_rename()` (`RENAME_EXCL | RENAME_NOFOLLOW_ANY`, the usual permission and MACF checks; a refusal is reported).
+      - **`POSTERBACK`** first moves a new `<name>`, if one was made, to `<name>.kebab-new`, then `<name>.kebab-old` back. If the first rename fails, the second is not tried.
+      - Only the snapshot itself moves; its `RuntimeSnapshotMetadata-…` file stays. Nothing is deleted, opened or written.
+    - **Wiring:**
+      - Command 138 in `kebab_usb.c`, armed with its argument like `SNAPASIDE`, run on the console's thread, then a flush.
+      - Neither name contains an existing command, nor is it contained in one.
+      - The 0107 code is its own section, after 0106's and before the sending helpers.
+  - **`tools/kebab-snapls.py`:** reads the new root, whose name has a space.
+  - **Host tests,** on the `SNAPLS` shim with the rename stand-in:
+    - **The listing:**
+      - the store in an app container and in `/private/var/mobile`;
+      - the gallery's folders listed but not entered;
+      - level 8's folders not entered;
+      - a link at each step;
+      - a deep path's mask.
+    - **The moves:**
+      - one instance: aside, then back;
+      - none, and two (two posters, or two versions of one);
+      - the name wrong: not `RuntimeSnapshot…`, a slash, too long, no end of line;
+      - a link at each step;
+      - the file a folder or a link;
+      - `.kebab-old` already there;
+      - `POSTERBACK` with and without a new file, and with `.kebab-new` already there (it stops before touching the old one);
+      - nothing asked; asked once, moved once;
+      - each command's request not taken by the others (`SNAPASIDE`, `PBASIDE`).
+    - Mutants of each check, in the code and the wiring.
+  - **Image `p139g29l6d1c2b`:** kernel 139 with generation 29's inputs: ADT `220366cc…`, owner module 28 and the 604-byte arguments, in the 0x407A000 two-copy payload.
+    - Generation 29 is on Preboot already, so no staging.
+    - The trace and ASTC check stay on, so each new 846 × 1827 picture's colour and file come in the journal.
+  - **Run 180** (the owner at the phone, on the home network for the journal):
+    1. Boot; `SNAPLS`. The instance folder's `RuntimeSnapshot-…` files: names, sizes and dates, against run 167a's start and this boot's.
+    2. **The home snapshot is older than run 167a:** `POSTERASIDE <its name>`. `SNAPLS` shows it as `.kebab-old`. Reboot into the same image, so no process still has the old file.
+       - **It was made after run 167a:** no move. The run goes back (step 4), and the next plan is the snapshot's render: `CARenderServerCreateSnapshots` in backboardd, into an IOSurface that SpringBoard reads on the CPU.
+    3. The owner unlocks, opens Safari, then the app switcher, with `FBCOLOR?` at each, and `ACCEL?`. Then `SNAPLS` again (a new snapshot and new blurs, and their times), and `LOGGET` of the journal (the new 846 × 1827 textures' colours).
+    4. Back: `p133g24l6d1c2b`. The old snapshot stays aside unless `POSTERBACK` is asked for; the new one serves from then on.
+  - **What each answer leads to:**
+    - **A new snapshot, and the switcher no longer purple:** the old snapshot was the cause. Next, to be asked: whether any other picture from before run 167 is still drawn.
+    - **A new snapshot, purple again:** today's snapshot path makes the magenta. Next is reading that path in backboardd (the render into an IOSurface, and what the CPU sees of it), then a plan.
+    - **No new snapshot:** the blurs may be missing (PaperBoardUI has nothing to blur). `POSTERBACK` puts the old one back if the screens misbehave. The unified log's PaperBoardUI lines, as format strings only, say why.
+  - **Considered:**
+    - Reading the snapshot's bytes with a `SNAPGET`-like command. Its colour is already inferred from the blurs, and its format (`com.apple.atx`) is not yet known to be 0105's KTX, so its date comes first.
+    - Moving the whole instance folder or the poster: that would lose the poster's own content.
+  - **Risk:** one rename in PosterBoard's data store, a new place, so asked. PosterBoard's own clean-up (`_lock_reapSnapshots`) might remove a file it does not know, so the `.kebab-old` copy may not survive; PaperBoardUI takes a new snapshot either way. If the wallpaper misbehaves, `POSTERBACK` puts the file back. The base image never touches it.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
