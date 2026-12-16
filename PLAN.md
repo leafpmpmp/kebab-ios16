@@ -6960,6 +6960,34 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - ADT `220366cc…`, owner module `17aed32f…` and the 604 bytes of arguments are 137g29's;
     - against `p137g29l6d1c2b`, the bytes that differ are all in the payload region, or the header's id.
   - **Run 179's console lines:** `SNAPLS`, `PBASIDE`, and if needed `PBBACK`. Then, as in run 178, `FBCOLOR?`, `ACCEL?` and `LOGGET` of the journal.
+- **Run 179: PaperBoardUI makes the purple blurs afresh in each boot; nothing was moved** (owner: "Yes, run 179", 2026-12-16, present, on the home network; logs `p179a.log`, `p179b.log`, listings `logs/p179a-snapls1.txt` to `3`, journal `logs/p179-pull1/`, analysis `logs/p179-analysis.txt`, camera `captures/p179/`).
+  - **179a** (`p138g29l6d1c2b`): generation 29 mounted (check 543 ms, mount 2.1 ms), the GPU chain passed 21 steps. No process died and the sandbox refused nothing (no `deny(1)` line).
+  - **`SNAPLS` before unlocking** (10:22:08; 1,657 entries):
+    - PaperBoardUI's cache is in one place only: system container 1 of 14. No app container and not `/private/var/mobile`.
+    - 998 entries, 142 files, 221,605,300 B, in 213 `PosterViewController-0x…` folders. The folders were made from 2026-12-06 21:52 to 12-15 21:17, about one per boot; 24 since run 167a.
+    - The purple kinds:
+      - `UltraLightTintedBlur` (`f9c6f9`): 5 files, all after run 167a, the first on 12-15 at 14:04.
+      - `MediumGrayTintedBlur` (`b34db3`): 89 before run 167a, 11 after.
+      - Also `DarkTintedBlur` (home 23 + 6, lock 7 + 1), never seen drawn.
+      - All 1,566,614 B but two of 1,139,670 B (12-15 15:18–15:19).
+    - Pairs were written at 17:08:53–54 (run 176b: the same second as the purple texture run 176 tied to Safari's launch image) and at 21:13:03–04 (run 178b, when the owner opened Safari).
+    - **So the purple files are not old files reused:** new ones are written in boots long after hj-0023. Following the plan, no `PBASIDE`; `PBASIDE` and `PBBACK` were never sent.
+  - **The owner's steps** (asked, "Yes, unlocking now"):
+    - **Unlocked:** a new `PosterViewController-0x…` folder at 10:22:10, with empty `Variant-home` and `Variant-lock`. The home screen is clean (`FBCOLOR?` 10:28:05: the wallpaper's blues, whites pure, greys 224–255 `r-g` −0.08).
+    - **`SNAPLS` (10:28:22):** no blur file yet.
+    - **Safari, then the app switcher (10:28:57):** purple. `FBCOLOR?`: row 2 `f0c2f1`, the left edge `b39eb3`, greys 192–223 `r-g` +30.9, `b-g` +31.2. The camera: Safari's card pink. `ACCEL?`: normal (`refused=0 last_error=0`).
+    - **`SNAPLS` (10:29:13):** two new files at 10:28:48, `MediumGrayTintedBlur` and `UltraLightTintedBlur`, 1,566,614 B each, the only new files apart from Calendar's scene snapshots.
+  - **The journal** (`LOGGET` from 36,316,413, run 178's pull's end, to 36,855,223: 538,810 B, 5,613 lines, CRC matching):
+    - The trace: 7 ASTC textures. The 4 at 1125 × 2436 are the wallpaper's, clean (`74acff`). The 3 at 846 × 1827 are all purple: #5 `f9c6f9` from the `UltraLightTintedBlur` file, #6 and #7 `b34db3` from the `MediumGrayTintedBlur` file.
+    - Each is a mapped file (tag 51, true-shared), made through the same Quartz Core stack as in run 178.
+    - No render into 846 × 1827, no blit touching it, and no texture of that size made in backboardd (`S` 0). Two renders sampled #7: the switcher's composition.
+    - The three came at t 406.2–406.4 s on the journal's clock. If that clock starts at backboardd's first GPU open (54.3 s on the kernel's), the kernel's 10 s markers put them at 10:28:46–56; the files are dated 10:28:48. (The journal's paths are masked, so the folder is not named; this boot's is the only one PaperBoardUI made today.)
+  - **Back:** `p133g24l6d1c2b` (179b): generation 24 mounted, the chain passed 21 steps. PaperBoardUI's caches stay as they are.
+  - **What this means** (the plan's second answer, "new files, purple again"):
+    - Today's software makes the blurs purple, when the app switcher first needs them, not at unlock.
+    - The magenta is in the blurred picture under the tint: grey 248 at 80 % over pure magenta (`f9c6f9`), grey 128 at 60 % (`b34db3`).
+    - The blur is rendered outside backboardd, in a process with no GPU device here (backboardd never draws one).
+  - **Next, to be asked:** read on the Mac (read-only) `PBUICachedSnapshotEffectProvider` and the renderer it uses for these blurs (`PBUICALocalRenderer`'s `CIContext` and `CARenderer`, or `PBUICARemoteRenderer`), and what each does with no Metal device. Then a plan.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
