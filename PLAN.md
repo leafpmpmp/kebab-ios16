@@ -7256,6 +7256,27 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - **The snapshot is not taken again** (the old file stays and its read keeps failing): `POSTERASIDE` (kernel 139) sets it aside, as 0107 planned.
     - **Still purple with a new 2,768,904 B snapshot:** the copy through our layout is wrong. Next, read the file's bytes.
     - **SpringBoard dies:** go back to the base image. The console log names the crash.
+- **Built overlay generation 30 and the run 181 images** (owner: "Yes, build them", 2026-12-16). Not run; nothing on the phone.
+  - **Overlay generation 30:** generation 29's bundle (`metal-kebab28`) with a new `NativeAdrenoMetal.clients` holding `backboardd` and `SpringBoard`, one per line (23 B).
+    - Against generation 29, only that entry changed. The two Mach-O cdhashes are the same, and so is owner module 28 (`17aed32f…`), checked by the overlay tool.
+    - Files 35,820,431 B; manifest `e5996783…`; stage record `74fded07…`; blob 11,990,847 B (`268d9af3…`). On the phone: `/private/preboot/.hios-gpu-30`.
+    - 0072's host test on the real files: 591 passed. The client file it unpacks is the new one.
+    - Record `build-records/gpu-overlay-30.json`. The new client file is `work/gpu-overlay-src30/` on the Mac.
+  - **Device trees** (`build-records/adt-gpu-overlay30.json`), from the same bases as generation 29's:
+    - normal `7bb80cef…` (34 bytes from generation 29's);
+    - staging `1b611055…` (68 bytes from generation 29's).
+    - The image script (generation 28's, with each name set once for 30 and kernel 139) checked the overlay record's manifest, stage record and blob against their files before building, and each tree against the record after.
+  - **Images, on kernel 139** (unmuted `48cff5fd…`, with `SNAPLS` over the poster store and `POSTERASIDE`):
+    - **181a, staging:** `out/kebab-p139g30stage.img` (`75cfc8a3…`, 87,490,560 B).
+      - Payload `1e0a7b5c…` with 178a's arguments, the clock refreshed (237 bytes).
+      - The blob at 0x4800000 is exactly generation 30's, with zeros after it. Everything before it is its base image.
+      - Records `payload-p139g30stage.json` and `boot-tail-p139g30stage.json`.
+    - **181b, normal:** `out/kebab-p139g30l6d1c2b.img` (`615ce6bd…`, 74,199,040 B).
+      - Payload `bb7cdb47…`, 67,608,576 B, two FAT copies. It has run 180's kernel, owner module and 604-byte arguments; only the device tree differs.
+      - Against run 180's `p139g29l6d1c2b`, the 58 bytes that differ are all in the payload region or the header's id.
+      - Record `payload-p139g30l6d1c2b.json`.
+    - **Back:** `out/kebab-p133g24l6d1c2b.img`. Generation 24 stays on Preboot beside 29 and 30.
+  - **Next: run 181**, as planned above. It is asked separately.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
