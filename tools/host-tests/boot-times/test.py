@@ -6,7 +6,7 @@
 2. The reader on made-up boots written the way the console writes them: kernel lines ending in \\r\\n, the
    console's notes, lines that arrive only with a later chunk, and FBCOLOR? replies that come after the next
    poll was sent. It checks every milestone, the lock-screen rule (a swap, the panel on, under 10 % black), the
-   kernel times moved to the zero, the counts, a log without times, --up, and the summary across arms.
+   kernel times moved to the zero (the serve steps included), the zero's delay from since_ms, the counts, a log without times, --up, and the summary across arms.
 3. If logs/p181b.log is here (it is not committed), the reader's kernel times on it, as read by hand.
 
 usage: python3 -I -B tools/host-tests/boot-times/test.py
@@ -122,6 +122,7 @@ def made_boot(sb=6.0, up=23.0, truncate_before_up=False):
     b.at(1.0).kernel('KEBAB GPUBOOT: start; property=1 wifi=1; the chain runs on gpu-boot beside the start')
     b.at(5.0).kernel('KEBAB GPUBOOT: end; result=0; phase=4 reason=0 failed_step=0 passed=21 wifi=1,2 waited_ms=40 '
                      'start_ms=42900 chain_ms=329 backboardd=0')
+    b.kernel('KEBAB GPUSERVE: boot; metal=2 agx=1 phase=2 passed=4 failed_step=0 result=0 wifi=2 ms=1627 ddr=1/0 llcc=2/2')
     b.at(sb).kernel('KEBAB EXEC HEADER: pid=27 main=0x100003f00')
     b.at(7.0).kernel('KEBAB EXEC HEADER: pid=57 main=0x100004000', hold=True)
     b.at(7.5).kernel('KEBAB EXEC: pid 57 pre-copyout cs=1 imgp_cs=1 load_cs=1 stack=1')
@@ -143,9 +144,10 @@ def made_boot(sb=6.0, up=23.0, truncate_before_up=False):
     for pid, name in ((300, 'CalendarFocusCon'), (232, 'PosterBoard'), (57, 'backboardd'), (27, 'SpringBoard')):
         b.kernel(f'KEBAB PROC: pid={pid} parent=1 state=2 flags=0x4004004 name={name}')
     b.kernel('KEBAB PROC: snapshot end count=4')
-    for _ in range(2):
-        b.at(31.0).sent('ACCEL?')
+    for i in range(2):         # the second report would put serving's start 0.1 s later: only the first counts
+        b.at(31.0 + 5 * i).sent('ACCEL?')
         b.kernel('KEBAB ACCEL: report; switch=2 service=AGXAccelerator names=1 opens=9668 client=4 created=4')
+        b.kernel(f'KEBAB GPUSERVE: report; result=0 serving=1 since_ms={26100 + 4900 * i} made=4 refused=0 tests=0')
         b.kernel('KEBAB ACCEL: line 1; report2 pid=27 ms=62123-62123 chars=22: try-cache /var/tmp/m2v')
         b.kernel('KEBAB ACCEL: line 2; report2 pid=27 ms=64206-64207 chars=30: device-ready Darwin user cache')
         b.kernel('KEBAB ACCEL: type 0x1; count=2 first=backboardd[57] first_ms=61286 last_ms=63289')
@@ -169,15 +171,17 @@ def test_reader(tmp):
     check('reader: --json runs', code == 0, err[-300:])
     r = json.loads(out)['boots'][0]
     check('reader: the side file is found beside the log', r['times'] == str(tmp / 'a1.times'), str(r['times']))
-    check('reader: zero is the chain end in kernel time', near(r['zero_kernel_s'], 43.229), str(r['zero_kernel_s']))
+    check('reader: zero is the chain end and the serve steps in kernel time',
+          near(r['zero_kernel_s'], 44.856) and near(r['serve_s'], 1.627), str((r['zero_kernel_s'], r['serve_s'])))
+    check('reader: the zero line\'s delay from the first since_ms', near(r['zero_lag'], 0.1), str(r['zero_lag']))
     s = r['starts']
     check('reader: SpringBoard starts 1 s after zero', s['SpringBoard'] == {'pid': 27, 's': 1.0}, str(s))
     check('reader: a held line arrives with its chunk', s['backboardd'] == {'pid': 57, 's': 2.5}, str(s))
     check('reader: PosterBoard by its PROC? name', s['PosterBoard'] == {'pid': 232, 's': 15.0}, str(s))
     k = r['kernel']
     check('reader: kernel times moved to the zero',
-          near(k.get('backboardd first AGX open'), 18.057) and near(k.get('SpringBoard try-cache'), 18.894)
-          and near(k.get('SpringBoard device-ready'), 20.977), str(k))
+          near(k.get('backboardd first AGX open'), 16.430) and near(k.get('SpringBoard try-cache'), 17.267)
+          and near(k.get('SpringBoard device-ready'), 19.350), str(k))
     polls = r['polls']
     check('reader: every poll paired with its send', [p['s'] for p in polls] == [16.0, 17.0, 17.5, 18.0, 18.5],
           str([p['s'] for p in polls]))
@@ -192,7 +196,8 @@ def test_reader(tmp):
     check('reader: without times, no host milestones',
           r['times'] is None and r['up'] is None and all(v['s'] is None for v in r['starts'].values()), str(r))
     check('reader: without times, the kernel times and the full poll',
-          near(r['kernel'].get('SpringBoard device-ready'), 20.977) and r['up_poll'] == 3, str(r['kernel']))
+          near(r['kernel'].get('SpringBoard device-ready'), 19.350) and r['up_poll'] == 3 and r['zero_lag'] is None,
+          str(r['kernel']))
 
     code, out, _ = reader(tmp / 'a1.log', '--up')
     check('reader: --up when up', code == 0 and out.strip() == 'up +18.00 s', out)
@@ -222,8 +227,8 @@ def test_real():
     r = json.loads(reader(log, '--json')[1])['boots'][0]
     k = r['kernel']
     check('real 181b: kernel times as read by hand',
-          near(r['zero_kernel_s'], 43.229) and near(k.get('backboardd first AGX open'), 18.057)
-          and near(k.get('SpringBoard try-cache'), 18.894) and near(k.get('SpringBoard device-ready'), 20.977), str(k))
+          near(r['zero_kernel_s'], 44.812) and near(k.get('backboardd first AGX open'), 16.474)
+          and near(k.get('SpringBoard try-cache'), 17.311) and near(k.get('SpringBoard device-ready'), 19.394), str(k))
     check('real 181b: names from PROC?', r['starts']['SpringBoard']['pid'] == 27
           and r['starts']['backboardd']['pid'] == 57, str(r['starts']))
     check('real 181b: both polls full pictures, after the unlock', [p['full'] for p in r['polls']] == [True, True]

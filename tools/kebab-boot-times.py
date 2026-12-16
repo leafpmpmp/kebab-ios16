@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Time a boot's startup from its console log and the console's --times side file (run 182).
 
-Zero is the arrival of "KEBAB GPUBOOT: end" (the GPU chain's end, kernel time start_ms + chain_ms). From there:
+Zero is the arrival of "KEBAB GPUBOOT: end". The kernel prints it after the GPU chain and the serve steps, the
+moment serving starts: kernel time start_ms + chain_ms + the serve steps' ms (the "GPUSERVE: boot" line after it;
+run 182 found the line is not printed at the chain's end). Its delay on the console is checked against ACCEL?'s
+"GPUSERVE: report" since_ms, the time since serving started, read when the console is quiet. From there:
   - process starts: the first "KEBAB EXEC HEADER: pid=N" of backboardd, SpringBoard and PosterBoard, named by
     the boot's own PROC? listing (pids are not assumed);
   - kernel times from ACCEL? (backboardd's first AGX open, each process's "try-cache" / "device-ready" /
@@ -31,6 +34,8 @@ NAMES = ('backboardd', 'SpringBoard', 'PosterBoard')
 REPORTS = ('try-cache', 'device-ready', 'no-device')
 
 GPUBOOT = re.compile(rb'KEBAB GPUBOOT: end; result=(-?\d+);.*? start_ms=(\d+) chain_ms=(\d+)')
+SERVE = re.compile(rb'KEBAB GPUSERVE: boot;.*? ms=(\d+)')
+SINCE = re.compile(rb'KEBAB GPUSERVE: report; result=-?\d+ serving=1 since_ms=(\d+)')
 EXEC = re.compile(rb'^KEBAB EXEC HEADER: pid=(\d+)\b')
 PROC = re.compile(rb'^KEBAB PROC: pid=(\d+) parent=\d+ state=\d+ flags=\S+ name=(.*)$')
 SENT = re.compile(rb"^\[host [0-9:]+\] sent b'([^']*)'")
@@ -81,9 +86,9 @@ def boot(log, times=None):
         return monos[i] if i < len(monos) else None
 
     r = {'log': str(log), 'times': str(times) if times else None, 'entries': len(sizes), 'zero_kernel_s': None,
-         'gpuboot_result': None, 'starts': {}, 'kernel': {}, 'polls': [], 'up': None, 'up_poll': None,
+         'serve_s': None, 'zero_lag': None, 'gpuboot_result': None, 'starts': {}, 'kernel': {}, 'polls': [], 'up': None, 'up_poll': None,
          'before_up': None, 'deaths': 0, 'deny': 0, 'panics': 0}
-    zero = zero_ms = None
+    zero = zero_ms = serve_ms = serving = None
     first_exec, names, reports = {}, {}, {}
     agx = None
     pending, current = [], None
@@ -94,8 +99,14 @@ def boot(log, times=None):
             r['gpuboot_result'] = int(m.group(1))
             zero_ms = int(m.group(2)) + int(m.group(3))
             zero = t
-            r['zero_kernel_s'] = zero_ms / 1000
             continue
+        m = SERVE.search(text)
+        if m and zero_ms is not None and serve_ms is None:
+            serve_ms = int(m.group(1))
+            continue
+        m = SINCE.search(text)
+        if m and serving is None and t is not None:
+            serving = t - int(m.group(1)) / 1000
         m = EXEC.search(text)
         if m:
             first_exec.setdefault(int(m.group(1)), t)
@@ -132,6 +143,12 @@ def boot(log, times=None):
     def rel(t):
         return None if t is None or zero is None else round(t - zero, 3)
 
+    if zero_ms is not None:
+        zero_ms += serve_ms or 0
+        r['zero_kernel_s'] = zero_ms / 1000
+        r['serve_s'] = None if serve_ms is None else serve_ms / 1000
+    if zero is not None and serving is not None:
+        r['zero_lag'] = round(zero - serving, 3)
     pid_of = {}
     for pid, name in names.items():
         if name in NAMES:
@@ -170,7 +187,9 @@ def report(r, arm, polls):
     if r['zero_kernel_s'] is None:
         print('  no "GPUBOOT: end" line: nothing to time from')
     else:
-        print(f'  zero: "GPUBOOT: end" (result {r["gpuboot_result"]}), kernel {r["zero_kernel_s"]:.3f} s')
+        serve = 'no serve line' if r['serve_s'] is None else f'serve steps {r["serve_s"]:.3f} s'
+        lag = '' if r['zero_lag'] is None else f'; arrived {r["zero_lag"]:+.2f} s after serving began (by since_ms)'
+        print(f'  zero: "GPUBOOT: end" (result {r["gpuboot_result"]}), kernel {r["zero_kernel_s"]:.3f} s ({serve}){lag}')
     for name, v in r['starts'].items():
         pid = 'no PROC? name' if v['pid'] is None else f'pid {v["pid"]}'
         print(f'  start   {name:<34} {show(v["s"]):>10}  ({pid})')

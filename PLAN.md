@@ -7376,6 +7376,33 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - Seven broken copies of the tools (the black limit, the poll pairing, the arrival lookup, the zero, the panel-off rule, the first start, the console's size) each fail it.
   - **On the real port:** the phone idle on the base image, with a new console (`p181d.log`, nothing sent). 66 entries over 14 s, entries 0.2 s apart while lines flow, and the last size equals the log's.
   - **Next: run 182**, as planned above. It is asked separately.
+- **Run 182: with SpringBoard listed, the lock screen comes up about 3.5 s later. About 2 s of that is SpringBoard's device open, on its launch path** (owner: "Yes, run 182", 2026-12-16; the phone stayed locked).
+  - Logs `p182a0` … `p182a3` (arm A), `p182b0` … `p182b3` (arm B) and `p182c` (back), each with its `.times` side file. Reader output in `logs/p182-times.txt`; listings `logs/p182a3-snapls.txt` and `logs/p182b3-snapls.txt`; frames in `captures/p182/`.
+  - **The arms:** A is run 180's `p139g29l6d1c2b` (generation 29); B is run 181's `p139g30l6d1c2b` (generation 30, SpringBoard listed). Each was flashed once, then given a warm-up boot and three timed boots. All nine boots mounted their generation, passed `GPUBOOT` (21 steps), and had no deaths, no `deny(1)` and no panics.
+  - **Seconds from `GPUBOOT: end` to the lock screen up** (the first full-picture `FBCOLOR?`; the poll before was about 1 s earlier):
+
+    | | Boot 1 | Boot 2 | Boot 3 | Mean | Warm-up |
+    |---|---|---|---|---|---|
+    | A (not listed) | 23.18 | 25.34 | 23.61 | 24.04 | 29.07 |
+    | B (listed) | 27.86 | 26.65 | 28.02 | 27.51 | 32.26 |
+
+    The ranges are apart: B's fastest is 1.3 s slower than A's slowest. Both warm-ups, the first boot after a flash, were about 5 s slower than their arm.
+  - **Where the time goes** (timed boots, counted from backboardd's first AGX open, which itself varies by up to 2.7 s):
+    - PosterBoard starts +1.79, +1.93 and +1.80 s in A, but +4.25, +4.09 and +4.10 s in B: 2.3 s later.
+    - SpringBoard's device open (`try-cache` to `device-ready`) took 1.95, 2.08 and 2.06 s.
+    - The lock screen is up at +7.63, +7.13 and +7.70 s in A, and +11.31, +9.66 and +9.68 s in B: 2.7 s later.
+    - So the open sits on SpringBoard's launch path, before it starts PosterBoard and shows the lock screen.
+  - **The lock snapshot is retaken on every boot, in both arms.** A3 and B3, both timed boots, rewrote `RuntimeSnapshot-lock.atx` and both metadata files at about the moment the lock screen came up: 2,764,200 B in A, 2,768,904 B (our layout) in B. The home snapshot (181b's) was not touched; the phone was never unlocked. The cost is the same in both arms, so the comparison stands.
+  - **The tools in use:**
+    - The side files worked in every boot: 257–584 entries; `FBCOLOR?` replies came within 0.1–0.2 s.
+    - The console stalls during early boot (no bytes for about 28 s before the GPU chain's end), then drains about 75 KB in a burst. That burst ends with the `GPUBOOT: end` line itself.
+    - **Reader correction:** the kernel prints `GPUBOOT: end` after the serve steps (`kebab_gpu_boot` runs `KGBServe` before `KGBEndLine`), not at the chain's end. Its kernel time is therefore start_ms + chain_ms + the serve steps' ms (1.56–1.65 s); the plan had left out the serve steps.
+    - The reader now adds them, and checks the line's own delay against `ACCEL?`'s `since_ms`: it arrived 0.01–0.18 s after serving began in all eight boots. Host times and the lock screen were never affected.
+    - The host test is now 31 checks; nine broken copies of the tools each fail it.
+  - **Back:** `p133g24l6d1c2b` (`p182c`): generation 24 mounted and `GPUBOOT` passed.
+  - **What it leads to** (the plan's second case): keeping SpringBoard listed costs about 2–3.5 s to the lock screen on each boot. It fixes the app switcher's purple every time the switcher is used.
+    - Either keep it listed now and put SpringBoard's 2 s device open on the speed list,
+    - or first research what the 2 s are spent on. It is not the shader cache: SpringBoard compiles nothing.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
