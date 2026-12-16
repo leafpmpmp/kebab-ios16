@@ -7201,6 +7201,61 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     3. **Our plug-in in SpringBoard for texture layouts only** (a device that lays out textures and has no GPU): no GPU in a second process, but a new kind of device in the plug-in.
     - Changing PaperBoardUI's format or ImageIO's code stays over the line.
   - **Next, to be asked:** read where `IOPreferencesGetBoolean` looks (the environment, which preferences domain) and how SpringBoard's environment is set. Then a plan that chooses between 1, 2 and 3.
+- **Plan: overlay generation 30 and run 181, SpringBoard given a Metal device** (owner: "Yes, read and plan", 2026-12-16). Nothing built.
+  - **Read first** (read-only: ImageIO, PaperBoardUI and SpringBoard's entitlements on the Mac, the OS cryptex's shared cache to name calls, and the plug-in's sources):
+    - **Where `ImageIO_untwiddle_for_CG` comes from:** `IOPreferencesGetBoolean` reads `getenv` first (YES, NO or a number). Then it tries `CFPreferencesCopyAppValue` in the process's own domain, then `CFPreferencesCopyValue` in `com.apple.ImageIO` (current user, any host). The default is YES.
+    - **Way out 2 does not work:** with the setting NO, `decodeASTCtoRGBX` does not decode pre-twiddled data as linear. It fills the picture with ImageIO's light-blue placeholder (`80a0fc`; its log says "pre-twiddled data will show up as blue rects"). The blurs would turn blue instead of purple.
+    - **Way out 3 does not work:** a device cannot serve "layouts only". `MTLCreateSystemDefaultDevice()` gives one answer per process. Once it is not nil, SpringBoardFoundation's `CARenderer`, Core Image and the rest render with it.
+    - **PaperBoardUI's format is fixed:** `+[PBUIPosterVariantViewController snapshotFormat]` returns `defaultATX` with no condition.
+    - **SpringBoard itself writes and reads the snapshot:**
+      - The chain is `PBUIURLBackedSnapshotSource` → `PBUIImageEncoder`: `writeThenReadBackImage:error:`, then `saveImage:error:` through a `CGImageDestination`, and `createUIImageWithError:`.
+      - There is no XPC on this path. PaperBoardUI's XPC renderer, SBRendererService, is not on it.
+    - **The plug-in already has the switch:**
+      - The switch is `NativeAdrenoMetal.clients`, a file in the overlay beside the bundle and outside its code signature.
+      - Ours names only backboardd. houji's names 13 processes (the posters, PosterBoard, SBRendererService, Preferences, Photos, and others), but not SpringBoard.
+      - A listed process other than backboardd gets its own device (`clientDevice()`): its own connection, GPU address space and shader cache (`m2v` in its Darwin cache folder). It gets none of backboardd's threads.
+      - Plug-in 28's frame, ASTC and source traces run only in backboardd, by their code.
+    - **With a device, ImageIO's two copies pass our layout:**
+      - Both name the whole picture in pixels from origin 0 (1125 × 2436), with rows of 282 × 16 B.
+      - `blockRefusal` (hj-0027's rules) accepts 282 of 282 blocks across and 609 of 609 down.
+      - `linearTextureLayout()` accepts the descriptor: 2D, one level, `ShaderRead`, not heap-backed.
+      - Our `watermark` returns its 16 bytes in x0 and x1, where ImageIO reads them.
+    - **SpringBoard's sandbox:**
+      - SpringBoard has no `seatbelt-profiles` entitlement, so it has no built-in profile like backboardd's. Run 164's syscall list was backboardd's profile.
+      - Its `com.apple.security.iokit-user-client-class` list has `AGXDeviceUserClient` (the class our accelerator makes) and `IOGPUDeviceUserClient`.
+  - **The change:** overlay generation 30 is generation 29 with `NativeAdrenoMetal.clients` naming `backboardd` and `SpringBoard`.
+    - The plug-in (28), Turnip, `Info.plist` and the code signature stay byte-identical. Owner module 28 is unchanged.
+    - No kernel change: kernel 139.
+  - **What should happen:**
+    1. SpringBoard opens its own device at its first `MTLCreateSystemDefaultDevice()`. `ACCEL?` shows a client made for it, and its row says `device-ready`.
+    2. The current snapshots carry a zero watermark, which no longer matches our layout's. So reading them fails, and `snapshotSource:failedToReadSnapshotAtURL:error:` calls `setNeedsNewSnapshot`, so a new snapshot is taken.
+    3. The new snapshots are written in our layout, with our watermark: `RuntimeSnapshot-<variant>.atx` of 2,768,904 B (16,384 + 2,752,512 + 8).
+    4. SpringBoard reads them back through our layout, so the blurs are made from the real picture. The app switcher has no purple.
+  - **Side effects:**
+    - **SpringBoard's own drawing moves to the GPU:** SpringBoardFoundation's materials and dimmed wallpapers (a `CARenderer` whose device is nil today), PaperBoardUI's local renderer, and any Core Image in SpringBoard. SpringBoard then compiles shaders through our runtime. Its cache starts empty, so the first frames may be slow.
+    - **The GPU serves two real processes for the first time.** The driver's spaces and its recovery were built and host-tested for that, but only console loopbacks have run as a second client.
+    - **A setting that stays:** the client path turns `CAEnableIOSurfaceCompression` off in SpringBoard's own preferences (`CFPreferencesSetAppValue`), as backboardd's path does for its two keys. The setting stays after going back. It only keeps SpringBoard's IOSurfaces in plain rows.
+    - **Files that stay:** SpringBoard's shader cache folder (`m2v`) and `initialization.log` stay in its cache folder.
+  - **Risks and the way back:**
+    - If the device fails to open, SpringBoard gets nil, as today, and its row says why.
+    - **If SpringBoard aborts or hangs,** it starts again. (Upstream once saw an abort from an exception on a worker thread.) If it loops, the console's `FASTBOOT` and the base image `p133g24l6d1c2b` bring the phone back; flashing boot_b is routine. The image chooses the overlay generation, so the base image mounts generation 24, which does not list SpringBoard.
+    - **Going back:** SpringBoard has no device again. The new snapshots' watermark then no longer matches, so they are taken again the old way: purple, as today.
+  - **Build** (as generation 29 was built, offline):
+    1. **Overlay generation 30:** `kebab-gpu-overlay.py --bundle <plug-in 28's bundle> --clients <the new file> --publish --generation 30 --trust-bundle-record build-records/trust-bundle-owner28.json`, with its record and 0072's host test.
+    2. **ADTs:** for generation 30, normal and staging.
+    3. **Images on kernel 139:** 181a for staging (`p139g30stage`) and 181b normal (`p139g30l6d1c2b`). The image script is written whole and checked against the overlay record.
+  - **Run 181** (asked separately; the owner present, on the home network):
+    1. 181a stages generation 30, then 181b boots. Before unlocking: `SNAPLS` (the poster snapshots' sizes and dates), `ACCEL?` and `PROC?`.
+    2. The owner unlocks. Then `ACCEL?` (SpringBoard's client) and `SNAPLS` (are there new 2,768,904 B snapshots?).
+    3. Safari, then the app switcher, as in run 179: `FBCOLOR?`, the camera, and `SNAPLS` for the new blur files.
+    4. `ACCEL?` again. Check the console log for `deny(1)` lines and process deaths. Optionally, the journal (`LOGGET`) and `kebab-source-trace.py` for the 846 × 1827 blur textures.
+    5. Back on `p133g24l6d1c2b`.
+  - **What each answer leads to:**
+    - **No purple, and a new 2,768,904 B snapshot:** the diagnosis holds and the change fixes it. Next, decide whether SpringBoard stays listed, given what it costs in speed.
+    - **SpringBoard's device fails to open:** its row names the step. Next, read that step.
+    - **The snapshot is not taken again** (the old file stays and its read keeps failing): `POSTERASIDE` (kernel 139) sets it aside, as 0107 planned.
+    - **Still purple with a new 2,768,904 B snapshot:** the copy through our layout is wrong. Next, read the file's bytes.
+    - **SpringBoard dies:** go back to the base image. The console log names the crash.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
