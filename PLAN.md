@@ -7277,6 +7277,32 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
       - Record `payload-p139g30l6d1c2b.json`.
     - **Back:** `out/kebab-p133g24l6d1c2b.img`. Generation 24 stays on Preboot beside 29 and 30.
   - **Next: run 181**, as planned above. It is asked separately.
+- **Run 181: with its own Metal device, SpringBoard retakes the poster's snapshots in our layout, and the app switcher's purple is gone** (owner: "Yes, run 181", 2026-12-16, present, on the home network).
+  - Logs `p181a.log`, `p181b.log` and `p181c.log`; listings `logs/p181b-snapls1.txt`, `-snapls2.txt` and `-snapls3.txt`; frames `captures/p181/home.jpg` and `switcher.jpg`.
+  - **181a:** staged generation 30 under `/private/preboot/.hios-gpu-30`.
+    - 6 files were written (35,820,431 B). The compressed SHA-256 and every file's SHA-256 matched, and the every-boot check passed (8 names).
+    - Then the planned stop: "staged on Preboot, durable".
+  - **181b, before the unlock:** generation 30 mounted (8 names) and `GPUBOOT` passed 21 steps.
+    - SpringBoard (pid 27) opened its own device: `try-cache /var/tmp/m2v` at 62.1 s, then `device-ready Darwin user cache` at 64.2 s.
+    - Its connection: 110 calls (2 refused), 26 allocations, 25 live, 66,144 KiB.
+    - At 11:55:39, before the unlock, it retook the lock snapshot `RuntimeSnapshot-lock.atx` at 2,768,904 B, the size the plan predicted for our layout. The home snapshot was still run 180's 2,764,200 B file.
+  - **After the unlock:** it retook the home snapshot at 11:57:03, also 2,768,904 B.
+    - The home screen's `FBCOLOR?` rows are the same as run 179's, value for value. The dock's `ad82be` is the wallpaper's own colour.
+  - **Safari, then the app switcher:**
+    - The Safari card's background was magenta in run 178 (`f9c6f9`) and run 179 (`f0c2f1`). It now reads neutral (`e3e3e3`, `dee3e5`, `d0dae0` …), and the photo shows a pale blue-grey.
+    - The dark background (`182a32`, `212231`) is the same as before.
+    - Two new wallpaper blurs were made this boot: `CachedSnapshot-MediumGrayTintedBlur…` and `CachedSnapshot-UltraLightTintedBlur…`. Each is 1,572,950 B; the older blur files are 1,566,614 B.
+  - **The GPU:**
+    - 23,805 submissions, all retired; no recoveries, nothing lost and nothing late.
+    - backboardd: 36,604 calls, 14,935 refused. "Refused" counts every call that returns an error, waits that come back "not yet" included; run 176b had 12,412 of 25,950.
+    - SpringBoard's connection did not change after its start: 110 calls and 25 live objects at 29 s and at 273 s. It drew nothing on the GPU; which calls the 110 were was not read.
+    - No process deaths, no `deny(1)` and no panics in the whole boot.
+  - **Not done:** the optional journal pull and source trace. The answer was clear without them.
+  - **Back:** `p133g24l6d1c2b` flashed and booted (`p181c.log`): generation 24 mounted and `GPUBOOT` passed 21 steps.
+    - On that image SpringBoard has no device again. The snapshots now on disk carry our layout's watermark, so SpringBoard is expected to retake them without a device, and the purple to come back on that image. Not checked.
+  - **What it leads to** (the plan's first case): the diagnosis holds and the change fixes it. Next, decide whether SpringBoard stays listed, given what it costs.
+    - Known costs: 66,144 KiB of GPU memory held for the whole boot, and 2.1 s from `try-cache` to `device-ready` during SpringBoard's start.
+    - Not measured: whether that start delays the lock screen or the unlock.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
