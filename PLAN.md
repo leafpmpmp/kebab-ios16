@@ -7141,6 +7141,31 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - against `p138g29l6d1c2b`, the bytes that differ are all in the payload region, or the header's id.
   - **Run 180's console lines:** `SNAPLS`, `POSTERASIDE <name>` with the name the listing shows, then as planned.
     - Before sending, the name is checked: no other console command may appear in that line.
+- **Run 180: the poster's snapshot was taken this week, so nothing was moved** (owner: "Yes, run 180", 2026-12-16, present, on the home network; logs `p180pre.log`, `p180a.log`, `p180b.log`, listing `logs/p180a-snapls1.txt`).
+  - **180a** (`p139g29l6d1c2b`): generation 29 mounted (check 479 ms, mount 2.9 ms), and the GPU chain passed 21 steps. The sandbox refused nothing (no `deny(1)` line).
+  - **`SNAPLS` before unlocking** (11:22:38; 1,778 entries):
+    - **Where the store is:** PosterBoard's data store is in one app container (`app 51`): 111 entries, 53 files, 60,887,866 B, files made from 2026-12-06 21:52 to 12-16 10:32. `/private/var/mobile` has none.
+    - **The store's layout:** store version `59`, with 11 extensions. Each has `configurations`, `descriptors` and `staticdescriptors`. `GalleryCache` is empty.
+    - **Three poster configurations:**
+      - two `WallpaperKit.CollectionsPoster` ones, one from the first setup (12-06 21:52; version 1 from 12-12 14:30) and one from 12-12 14:32 (version 0);
+      - one `GradientPoster` (12-12 15:27:21, version 0).
+    - **The poster in use is the gradient:**
+      - `SelectedConfigurationIdentifier.plist` and `SwitcherConfigurationOrdering.plist` were written in the same second as its configuration.
+      - Its version folder is the only one written in recent boots. The two Collections configurations are untouched since 12-12.
+    - **Its snapshots** (each 2,764,200 B, named `RuntimeSnapshot-<variant>.atx`, with a `RuntimeSnapshotMetadata-<variant>.plist` beside it):
+      - `RuntimeSnapshot-home.atx` was made 12-16 10:27:40, in run 179a's boot (kernel 138, generation 29). That is between the unlock (10:22:10) and the app switcher, and 68 s before that boot's purple blur files (10:28:48).
+      - `RuntimeSnapshot-lock.atx` was made 12-16 10:32:32, in run 179b's boot (generation 24).
+      - The Collections posters' snapshots are from 12-12 (before run 167a), but they are not in use.
+    - The same folders hold the poster switcher's own pictures (`SNAPSHOT_SWITCHER_…`, 2,764,200 B or 16,408 B, from 12-12 and 12-13), which are not the app switcher's.
+  - **So, following the plan:**
+    - The home snapshot was taken long after run 167a and hj-0023, so it is not an old picture reused.
+    - No `POSTERASIDE`: neither it nor `POSTERBACK` was ever sent.
+    - The owner's steps were not needed.
+  - **Back:** `p133g24l6d1c2b` (180b): generation 24 mounted, and the chain passed 21 steps. The store stays as it was.
+  - **What this means** (the plan's second answer):
+    - PaperBoardUI's purple blurs are drawn from a snapshot that today's software took. Either the snapshot itself is magenta, or the CPU blur makes it so.
+    - Run 179's colours (grey 248 at 80 % over pure magenta, grey 128 at 60 %) point to the snapshot. It is drawn by backboardd's render server (`CARenderServerCreateSnapshots`) into an IOSurface that SpringBoard reads on the CPU.
+  - **Next, to be asked:** read on the Mac (read-only) how the snapshot is rendered and read back: `CARenderServerCreateSnapshots` in QuartzCore, the IOSurface it renders into, and what our plug-in does with such a render (its target's format and storage, and whether the CPU sees the GPU's result or a texture's first contents). Then a plan. Reading the `.atx` file's bytes stays a later option: its format is not yet known.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
