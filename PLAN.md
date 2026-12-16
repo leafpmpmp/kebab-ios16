@@ -7166,6 +7166,41 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - PaperBoardUI's purple blurs are drawn from a snapshot that today's software took. Either the snapshot itself is magenta, or the CPU blur makes it so.
     - Run 179's colours (grey 248 at 80 % over pure magenta, grey 128 at 60 %) point to the snapshot. It is drawn by backboardd's render server (`CARenderServerCreateSnapshots`) into an IOSurface that SpringBoard reads on the CPU.
   - **Next, to be asked:** read on the Mac (read-only) how the snapshot is rendered and read back: `CARenderServerCreateSnapshots` in QuartzCore, the IOSurface it renders into, and what our plug-in does with such a render (its target's format and storage, and whether the CPU sees the GPU's result or a texture's first contents). Then a plan. Reading the `.atx` file's bytes stays a later option: its format is not yet known.
+- **Research: why SpringBoard sees the poster's snapshot as magenta** (owner: "Yes, read it", 2026-12-16; read-only: ImageIO and PaperBoardUI in `work/dsc-20H392`, our plug-in's texture layout in `work/build/houji`, and run 179's analysis).
+  - **A change of course:** the plan was to read QuartzCore's snapshot render first (`CARenderServerCreateSnapshots`, its IOSurface, our plug-in's IOSurface targets). Run 179's journal made that unnecessary, because backboardd's GPU sees the snapshot clean:
+    - The four ASTC textures at 1125 × 2436 in run 179 have the snapshot's shape: ASTC 4 × 4, mapped from files, 2,752,512 B (our layout's size for it). All four were clean (`74acff`).
+    - Two came at t 337.06 and 337.09 s on the journal's clock, about 69 s before the purple blurs (t 406.2–406.4; files dated 10:28:48). That is about 10:27:39, within seconds of the home snapshot's date (10:27:40). The fourth came at t 405.8, 0.4 s before the blurs.
+    - So the snapshot's blocks are right where the GPU reads them. The magenta comes on the CPU side.
+  - **How the snapshot is written** (in SpringBoard):
+    - `+[PBUIPosterVariantViewController snapshotFormat]` is `+[PBUIImageOnDiskFormat defaultATX]`: ATX with ASTC 4 × 4 blocks and `kCGImagePropertyASTCPreTwiddle` YES. `-[PBUIImageEncoder saveImage:error:]` writes it through ImageIO.
+    - ImageIO's ATX writer compresses on the CPU (`at_encoder_compress_texels`). It then gives the blocks to an `ASTCTwiddler`, which gets the device's texture layout from `MTLCreateSystemDefaultDevice()` (`newTextureLayoutWithDescriptor:isHeapOrBufferBacked:`, then `copyFromLinearBytes:…toTextureMemory:`).
+    - SpringBoard has no device here: only backboardd is in `NativeAdrenoMetal.clients`. So the twiddler is empty: no watermark, no twiddled data, size 0.
+    - With no twiddled data, the writer still writes the pre-twiddled kind of chunk (`astc`), but puts the linear blocks in it. The header keeps the pre-twiddled flag, which comes from the option. The watermark stays zero: the header starts zeroed, and only a device writes it.
+    - **The file's size proves it:** pre-twiddled data starts at 16 KiB. 16,384 B + 2,747,808 B (282 × 609 blocks of 16 B, the linear size) + an 8-byte end makes 2,764,200 B, the size run 180 listed. Our layout's size (2,752,512 B) would have made 2,768,904 B.
+  - **Why backboardd shows it clean:** our plug-in's `MTLTextureLayout` for ASTC 4 × 4 is linear block rows, padded to a page (`NBLinearTextureLayout`, `BlockTextureMemory.h`). Linear blocks in a "pre-twiddled" file are exactly what it reads.
+  - **How SpringBoard reads it back** (ImageIO, for the CPU blur):
+    1. `ATXReadPlugin::initialize` sees the pre-twiddled flag and compares watermarks. Without a device the twiddler gives none, so its buffer stays zero; the file's is zero too. Result: "watermark OK".
+    2. `ASTCTextureImp::decodeASTCtoRGBX` takes the twiddled path, because `ImageIO_untwiddle_for_CG` is YES by default.
+    3. `decodeRGBXFromTwiddled` allocates a buffer of the twiddler's size (`malloc(0)`). It asks the twiddler to untwiddle the file into that buffer, which does nothing without a device. Then it decodes the buffer with `at_encoder_decompress_texels`. **The file's blocks are never read.**
+    4. The decoder reads whatever lies past an empty allocation, mostly zero memory. An all-zero ASTC block has a reserved block mode, and ASTC decodes such blocks as its error colour, opaque magenta (255, 0, 255). ImageIO's own fill for a failed decode is a light blue (`80a0fc`), not this.
+  - **What this means:**
+    - The purple blurs come from ImageIO decoding a pre-twiddled ATX in a process with no Metal device. This does not depend on the GPU or on hj-0023, and it has been so since the first boots: the purple kinds were already written before run 167a (89 `MediumGrayTintedBlur` files).
+    - It fits everything seen: a flat magenta source, purple only where PaperBoardUI blurs the snapshot, and the snapshot clean on the GPU.
+    - **Not read:**
+      - the bytes the decoder actually reads past the empty buffer (that is heap memory at run time);
+      - libate's error colour (taken from ASTC's rules);
+      - the file's own bytes. Its size and the code are the evidence.
+  - **Ways out, for a plan (nothing chosen):**
+    1. **A device in SpringBoard:** add SpringBoard to `NativeAdrenoMetal.clients` (considered before run 178).
+       - The twiddler then uses our layout. The old file's zero watermark no longer matches ours, so its read fails. `snapshotSource:failedToReadSnapshotAtURL:error:` calls `setNeedsNewSnapshot`, and a new snapshot is written in our layout.
+       - But it puts our plug-in and the GPU in a second process, with SpringBoard's sandbox, syscalls (run 164's rule is for backboardd) and memory. It also changes SpringBoardFoundation's materials, which render without a device today.
+    2. **`ImageIO_untwiddle_for_CG` set to NO for SpringBoard:**
+       - ImageIO then decodes pre-twiddled ATX as linear, which these files are.
+       - It is a setting, not Apple code. `IOPreferencesGetBoolean` first looks up a value by that name (YES, NO or a number), then preferences. Where exactly it looks is not yet read.
+       - It also changes how SpringBoard draws any truly twiddled ATX. SpringBoard cannot draw those correctly today either.
+    3. **Our plug-in in SpringBoard for texture layouts only** (a device that lays out textures and has no GPU): no GPU in a second process, but a new kind of device in the plug-in.
+    - Changing PaperBoardUI's format or ImageIO's code stays over the line.
+  - **Next, to be asked:** read where `IOPreferencesGetBoolean` looks (the environment, which preferences domain) and how SpringBoard's environment is set. Then a plan that chooses between 1, 2 and 3.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
