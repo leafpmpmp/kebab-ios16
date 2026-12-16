@@ -7403,6 +7403,11 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **What it leads to** (the plan's second case): keeping SpringBoard listed costs about 2–3.5 s to the lock screen on each boot. It fixes the app switcher's purple every time the switcher is used.
     - Either keep it listed now and put SpringBoard's 2 s device open on the speed list,
     - or first research what the 2 s are spent on. It is not the shader cache: SpringBoard compiles nothing.
+- **Decided: SpringBoard stays listed** (owner: "Keep it listed", 2026-12-16, after run 182). The app switcher's purple is fixed at a cost of about 2–3.5 s to the lock screen on each boot. The 2 s device open goes on the speed list (below), to be researched later.
+  - **Rule for every later overlay:** its `NativeAdrenoMetal.clients` lists `backboardd` and `SpringBoard`, one per line (generation 30's file, `work/gpu-overlay-src30/NativeAdrenoMetal.clients` on the Mac).
+    - The plug-in build's own file (`work/build/metal-kebab28/NativeAdrenoMetal.clients`) still lists backboardd only. A new plug-in build's file will too, unless the source changes. Don't pass it to `kebab-gpu-overlay.py` as it is.
+    - Check each new overlay record's clients entry against generation 30's (23 B, the two names).
+  - **Images:** run 182's B image, `p139g30l6d1c2b`, is the one with SpringBoard listed. The way-back base is still `p133g24l6d1c2b` (generation 24, not listed). On the base, SpringBoard has no device, and the lock snapshot is retaken at its size of 2,764,200 B.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
@@ -7417,7 +7422,8 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - A change of one register value per draw in the command stream, with a correctness risk for fetching draws, so it is asked first. An A/B run against hj-0009's.
   - Later: the completion waiter's arming (metal2vulkan); Turnip's 1 ms slices and the busy ANY waits.
   - hj-0008: move the shader cache's scan later (5.2 s in 138).
-  - Host time stamps on the console log, so boots can be timed. This is a tool change, not a phone step.
+  - **SpringBoard's device open (run 182): 2 s on its launch path**, about 2–3.5 s to the lock screen on each boot. Research first, read-only: what the plug-in does between `try-cache` and `device-ready` in a process with no shaders to load. SpringBoard compiles nothing, so it is not hj-0008's cache scan. Its own start log (the plug-in writes `initialization.log` beside its shader cache) is the first thing to read.
+  - Done (run 182): host time stamps on the console log (`kebab-console.py --times`) and `kebab-boot-times.py`, so boots can be timed.
   - The bridge's lock and its host copies are no longer worth doing for now (not the GPU's shadow copies above).
 - **Next: step 5**, the first light in backboardd: switch 2, so `AGXAccelerator` publishes the plug-in's names and backboardd loads it from the overlay, running only its self-test (generation 1 has no publish marker). This is a GPU step, asked for separately. It also shows whether AMFI treats the two files as platform code when they run.
 
