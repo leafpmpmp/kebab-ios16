@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Read a console SNAPLS listing (kebab 0103; PaperBoardUI's roots and the system containers, "sys N", 0106) from a log.
+"""Read a console SNAPLS listing (kebab 0103; PaperBoardUI's roots and the system containers, "sys N", 0106;
+PosterBoard's data store, "Library/Application Support/PRBPosterExtensionDataStore", 0107) from a log.
 
 Prints the listing's reference date (an overlay generation's folder on Preboot, generation 24 by default: staged
 in run 167a, the run that first booted hj-0023), then each root's files with their creation date, whether they
@@ -20,8 +21,8 @@ import sys
 import time
 from collections import Counter
 
-ROOT = re.compile(r'^KEBAB SNAPLS root (system|app \d+|sys \d+) (\S+)$')
-SUMMARY = re.compile(r'^KEBAB SNAPLS root (system|app \d+|sys \d+) (\S+): (.*)$')
+ROOT = re.compile(r'^KEBAB SNAPLS root (system|app \d+|sys \d+) ([^:]+)$')        # 0107: a root's name may have a space
+SUMMARY = re.compile(r'^KEBAB SNAPLS root (system|app \d+|sys \d+) ([^:]+): (.*)$')
 FILE = re.compile(r'^KEBAB SNAPLS f (.*) size (\d+) made (-?\d+) modified (-?\d+)$')
 OTHER = re.compile(r'^KEBAB SNAPLS ([do]) (.*) made (-?\d+) modified (-?\d+)( \(.*\))?$')
 CLOCK_SET = 1577836800  # 2020-01-01: a folder time before this was written before the phone's clock was set

@@ -7087,6 +7087,60 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - Reading the snapshot's bytes with a `SNAPGET`-like command. Its colour is already inferred from the blurs, and its format (`com.apple.atx`) is not yet known to be 0105's KTX, so its date comes first.
     - Moving the whole instance folder or the poster: that would lose the poster's own content.
   - **Risk:** one rename in PosterBoard's data store, a new place, so asked. PosterBoard's own clean-up (`_lock_reapSnapshots`) might remove a file it does not know, so the `.kebab-old` copy may not survive; PaperBoardUI takes a new snapshot either way. If the wallpaper misbehaves, `POSTERBACK` puts the file back. The base image never touches it.
+- **Built 0107, kernel 139 and the run 180 image** (owner: "Yes, build them", 2026-12-16). Not run.
+  - **0107** (`tools/patch-kebab-poster-aside.py`, `local-changes/0107-kebab-poster-aside.patch`; command 138) is as planned, with these details:
+    - **Where `SNAPLS` looks:** `Library/Application Support/PRBPosterExtensionDataStore` in each app container, after its PaperBoardUI roots. Then, after the mobile PaperBoardUI roots, in `/private/var/mobile`.
+      - A new count line after the apps' lines: `apps' PosterBoard: N with …`.
+      - After the limit in all, the system's store is not looked at.
+    - **How deep:** the walker takes a root's steps.
+      - With steps, it lists 8 levels and enters only the folder each level leads through (`Extensions` at level 2, `configurations` at 4, `versions` at 6; any name at 1, 3, 5 and 7).
+      - An entry it does not enter on the way prints `(off the way, not entered)`. Level 8's folders print `(deeper, not entered)`, as before.
+      - Other roots are listed as before.
+    - **`POSTERASIDE <name>` and `POSTERBACK <name>`:**
+      - **The name:** `RuntimeSnapshot`, then letters, digits, dots and dashes, at most 100 characters, up to the end of the line. It is checked and copied when the line arrives, and used once.
+      - **The search:**
+        - It walks every app's store, then the system's, along the same steps, each step found without following.
+        - At most 4,000 app containers, and at most 4,000 entries on the way in all the stores.
+        - A path with no room for `<name>.kebab-old` is counted as too long and not looked at.
+      - **The replies** give the counts (app containers, stores, entries, too long, instance folders with the file) and which name moved where. They never name a folder.
+        - Each line names at most two files, so a 100-character name never makes a line too long to print.
+      - Each command's request is kept apart from `SNAPASIDE`'s and `PBASIDE`'s.
+      - Both are matched as `POSTERASIDE ` and `POSTERBACK ` among the argument commands, after `SNAPGET`'s loop. No other command is in either, nor is either in another.
+    - The 0107 section sits after 0106's and before the sending helpers, so 0105's section stays the last in the file.
+  - **Host tests** (`tools/host-tests/snap-list`, now 0103 to 0107; 0107's section cut as `poster.inc`):
+    - **`poster-test.py`, the listing:** a made tree, 59 lines checked in order:
+      - an app's store with each kind of folder off the way (`DeletedExtensions`, `GalleryCache`, `Ext`, `descriptors`, `snapshots`), a file at level 2, and level 8's `contents` and `supplements`;
+      - an app whose store is a link, and one whose `Application Support` is a link;
+      - an app listed after a store, to show the steps end with it;
+      - the system's store with a link at each level from 1 to 8;
+      - an address in a snapshot's name (`0xHEX`), and the posters' UUIDs masked at depth.
+      - Also the system's store found only through a link: not listed.
+    - **`poster-test.py`, 57 move cases:**
+      - aside; aside then back; back with nothing taken since; aside of the system's;
+      - back with a snapshot taken since, with `.kebab-new` already there (it stops before the old one), and with the file there now a link or a folder;
+      - back with nothing set aside; aside with `.kebab-old` already there;
+      - none, two posters, and two versions of one poster;
+      - the same name off the way (gallery, `Ext`, `configurationsX`, `vers`, level 8) is never taken;
+      - 20 wrong names, aside and back (not `RuntimeSnapshot`, too short, empty, 101 characters, a slash, an underscore, a space, a carriage return, no end of line);
+      - a 100-character name; `RuntimeSnapshot` alone; only the first line used;
+      - a link at each of the ten steps from `Library` to the version; the app container a link; the app containers' folder a link; the snapshot a link or a folder;
+      - nothing asked; asked once, moved once; the requests not crossed with `SNAPASIDE` and `PBASIDE`, both ways;
+      - more than 4,000 app containers; more than 4,000 entries;
+      - a path with room for the name but not for the name set aside.
+    - **The main tree's listing and `pb-test.py`** also check the new lines, and that nothing is looked at after the limit.
+    - **Mutants:** 50 new code mutants (158 in all) and 16 new wiring mutants (61 in all), each caught. Three older code mutants were re-anchored, because 0107 changed or repeated their text.
+      - One mutant was dropped: removing the length check before the name's `memcmp`. No output changes, because the line's end always differs from the prefix inside the buffer, so the check only keeps `memcmp` within its bytes.
+    - **`kebab-snapls.py`:** reads root names with a space (two new cases; 13 pass).
+  - **Kernel 139:**
+    - `kernel.macho` `a70f4a19…`, prelink `20f93506…`, unmuted `48cff5fd…`.
+    - The Wi-Fi driver is linked (805 symbols) and the prelink checks passed.
+    - Warnings: 1,040 against 138's 1,020. Those on 0107's lines are the allocation macros' usual ones, on its allocation and free lines. None is in the walker, the name check or the wiring.
+  - **Image `out/kebab-p139g29l6d1c2b.img`** (`5e639ee5…`, 74,199,040 B):
+    - payload `7b642017…`, 67,608,576 B, two FAT copies, data from 0x102000, 469,504 B free (`build-records/payload-p139g29l6d1c2b.json`);
+    - ADT `220366cc…`, owner module `17aed32f…` and the 604 bytes of arguments are 138g29's;
+    - against `p138g29l6d1c2b`, the bytes that differ are all in the payload region, or the header's id.
+  - **Run 180's console lines:** `SNAPLS`, `POSTERASIDE <name>` with the name the listing shows, then as planned.
+    - Before sending, the name is checked: no other console command may appear in that line.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.

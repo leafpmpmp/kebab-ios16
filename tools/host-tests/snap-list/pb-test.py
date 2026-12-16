@@ -107,6 +107,7 @@ def listing_tree(root):
 
 
 R = 'Library/Caches/com.apple.PaperBoardUI'
+STORE = 'Library/Application Support/PRBPosterExtensionDataStore'     # kebab 0107
 NF = ': not a folder found without following, error 20'
 LISTING = [
     'KEBAB SNAPLS: now 1765800000',
@@ -123,11 +124,13 @@ LISTING = [
     'KEBAB SNAPLS apps: 2 containers, 0 with Library/SplashBoard, 0 with Library/Caches/Snapshots, '
     '0 with Library/SplashBoard.kebab-old, 0 with Library/SplashBoard.kebab-new',
     f"KEBAB SNAPLS apps' PaperBoardUI: 1 with {R}, 0 with {R}.kebab-old, 0 with {R}.kebab-new",
+    f"KEBAB SNAPLS apps' PosterBoard: 0 with {STORE}",
     f'KEBAB SNAPLS root system {R}',
     'KEBAB SNAPLS f x.cpbitmap size 5 made 1765200000 modified 1765200001',
     f'KEBAB SNAPLS root system {R}: 1 entries, 1 files, 5 bytes, files made 1765200000 to 1765200000',
     f'KEBAB SNAPLS root system {R}.kebab-old: not there, error 2',
     f'KEBAB SNAPLS root system {R}.kebab-new: not there, error 2',
+    f'KEBAB SNAPLS root system {STORE}: not there, error 2',
     f'KEBAB SNAPLS root sys 1 {R}{NF}',
     f'KEBAB SNAPLS root sys 1 {R}.kebab-old{NF}',
     f'KEBAB SNAPLS root sys 1 {R}.kebab-new{NF}',

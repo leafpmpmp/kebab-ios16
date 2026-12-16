@@ -1,7 +1,7 @@
 /*
- * kebab 0103 to 0106 host test: kebab_snap_list(), kebab_snap_move(), kebab_snap_get() and kebab_pb_move() as cut from
- * the patched kebab_log_pull.c (snap.inc; pb.inc; the sending helpers sent.inc and file_read() fileread.inc; get.inc),
- * over SNAP_TREE.
+ * kebab 0103 to 0107 host test: kebab_snap_list(), kebab_snap_move(), kebab_snap_get(), kebab_pb_move() and
+ * kebab_poster_move() as cut from the patched kebab_log_pull.c (snap.inc; pb.inc; poster.inc; the sending helpers sent.inc
+ * and file_read() fileread.inc; get.inc), over SNAP_TREE.
  *   test                   SNAPLS
  *   test aside|back TEXT   SNAPASIDE or SNAPBACK: TEXT is what follows the command in the console's buffer, copied
  *                          to a buffer of exactly its length (no NUL after it), then the move
@@ -17,6 +17,13 @@
  *   test pbtwice           PBASIDE, then its move again, nothing asked
  *   test pbcross           PBASIDE's arming, then SNAPASIDE's move (nothing asked of it), then PBASIDE's
  *   test snapcross TEXT    SNAPASIDE TEXT's arming, then PaperBoardUI's move (nothing asked of it), then SNAPASIDE's
+ *   test posteraside|posterback TEXT   POSTERASIDE or POSTERBACK, TEXT as for aside
+ *   test postermove        the poster's move, nothing asked
+ *   test postertwice TEXT  POSTERASIDE TEXT, then its move again, nothing asked
+ *   test postercross TEXT  POSTERASIDE TEXT's arming, then SNAPASIDE's and PaperBoardUI's moves (nothing asked of them),
+ *                          then the poster's
+ *   test crossposter TEXT  SNAPASIDE TEXT's and PBASIDE's arming, then the poster's move (nothing asked of it), then
+ *                          SNAPASIDE's and PaperBoardUI's
  */
 #include <stdarg.h>
 #include <stdlib.h>
@@ -45,6 +52,7 @@ say(const char *format, ...)
 
 #include "snap.inc"
 #include "pb.inc"
+#include "poster.inc"
 #include "sent.inc"
 #include "fileread.inc"
 #include "get.inc"
@@ -69,6 +77,17 @@ arm_get(const char *text)
 
 	memcpy(buf, text, length);
 	kebab_snap_get_arm(buf, (uint32_t)length);
+	free(buf);
+}
+
+static void
+arm_poster(bool back, const char *text)
+{
+	size_t length = strlen(text);
+	char *buf = malloc(length > 0 ? length : 1);
+
+	memcpy(buf, text, length);
+	kebab_poster_move_arm(back, buf, (uint32_t)length);
 	free(buf);
 }
 
@@ -121,9 +140,30 @@ main(int argc, char **argv)
 		arm(false, argv[2]);
 		kebab_pb_move();
 		kebab_snap_move();
+	} else if (argc == 3 && (strcmp(argv[1], "posteraside") == 0 || strcmp(argv[1], "posterback") == 0)) {
+		arm_poster(argv[1][6] == 'b', argv[2]);
+		kebab_poster_move();
+	} else if (argc == 2 && strcmp(argv[1], "postermove") == 0) {
+		kebab_poster_move();
+	} else if (argc == 3 && strcmp(argv[1], "postertwice") == 0) {
+		arm_poster(false, argv[2]);
+		kebab_poster_move();
+		kebab_poster_move();
+	} else if (argc == 3 && strcmp(argv[1], "postercross") == 0) {
+		arm_poster(false, argv[2]);
+		kebab_snap_move();
+		kebab_pb_move();
+		kebab_poster_move();
+	} else if (argc == 3 && strcmp(argv[1], "crossposter") == 0) {
+		arm(false, argv[2]);
+		kebab_pb_move_arm(false);
+		kebab_poster_move();
+		kebab_snap_move();
+		kebab_pb_move();
 	} else {
 		fprintf(stderr, "usage: test [aside|back|twice|get|gettwice|getstale|getmove|snapcross TEXT | move | getnone |\n"
-		    "            pbaside | pbback | pbmove | pbtwice | pbcross]\n");
+		    "            pbaside | pbback | pbmove | pbtwice | pbcross |\n"
+		    "            posteraside|posterback|postertwice|postercross|crossposter TEXT | postermove]\n");
 		return 2;
 	}
 	fflush(stdout);

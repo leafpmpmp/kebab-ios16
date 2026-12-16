@@ -1,10 +1,11 @@
 #!/bin/bash
-# kebab 0103 to 0106 host test: bash build.sh PATCHED_TREE WORKDIR (WORKDIR empty or absent). gcc, ASan/UBSan, python3.
+# kebab 0103 to 0107 host test: bash build.sh PATCHED_TREE WORKDIR (WORKDIR empty or absent). gcc, ASan/UBSan, python3.
 # Cuts the snapshot section from the patched kebab_log_pull.c and runs SNAPLS over a made folder tree (make-tree.py)
 # through kshim.h's stand-ins, checks what it prints (check.py), and runs SNAPASIDE and SNAPBACK over the trees of
 # move-test.py, and SNAPGET over the trees of get-test.py (0105, with the sending helpers and file_read() cut too),
-# and SNAPLS's PaperBoardUI roots, PBASIDE and PBBACK over the trees of pb-test.py (0106, its section cut as pb.inc);
-# then mutants of the sections, each of which must fail one of them; then the wiring.
+# and SNAPLS's PaperBoardUI roots, PBASIDE and PBBACK over the trees of pb-test.py (0106, its section cut as pb.inc),
+# and SNAPLS's PosterBoard data store, POSTERASIDE and POSTERBACK over the trees of poster-test.py (0107, its section cut
+# as poster.inc); then mutants of the sections, each of which must fail one of them; then the wiring.
 set -u
 TREE="$1"; W="$2"; HERE="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$W" && [ -z "$(ls -A "$W")" ] || { echo "work dir not empty"; exit 1; }
@@ -15,7 +16,8 @@ def cut(a, b, name, keep_b=False):
     assert t.count(a) == 1 and t.count(b) == 1 and t.index(a) < t.index(b), name
     open(sys.argv[2] + '/' + name, 'w').write(t[t.index(a):t.index(b) + (len(b) if keep_b else 0)])
 cut('/* ---- kebab 0103: the snapshot listing ---- */', '/* ---- kebab 0106: PaperBoardUI', 'snap.inc')
-cut('/* ---- kebab 0106: PaperBoardUI', '/* ---- what is sent', 'pb.inc')
+cut('/* ---- kebab 0106: PaperBoardUI', '/* ---- kebab 0107: the poster', 'pb.inc')
+cut('/* ---- kebab 0107: the poster', '/* ---- what is sent', 'poster.inc')
 cut('/* ---- what is sent', '/* ---- the file ---- */', 'sent.inc')
 cut('static int\nfile_read(', '\treturn error != 0 ? error : residual != 0 ? EIO : 0;\n}\n', 'fileread.inc', True)
 cut('/* ---- kebab 0105: one app', '/* ---- end of kebab 0105 ---- */', 'get.inc')
@@ -28,12 +30,13 @@ run() {  # run DIR: DIR/snap.inc built, run over a fresh tree, and checked
   python3 -I "$HERE/check.py" "$1/out.txt" "$1/expect.json" > "$1/check.log" 2>&1 || return 1
   python3 -I "$HERE/move-test.py" "$1/test" "$1/mt" > "$1/move.log" 2>&1 || return 1
   python3 -I "$HERE/get-test.py" "$1/test" "$HERE/../../kebab-snapget.py" "$1/gt" > "$1/get.log" 2>&1 || return 1
-  python3 -I "$HERE/pb-test.py" "$1/test" "$1/pt" > "$1/pb.log" 2>&1
+  python3 -I "$HERE/pb-test.py" "$1/test" "$1/pt" > "$1/pb.log" 2>&1 || return 1
+  python3 -I "$HERE/poster-test.py" "$1/test" "$1/qt" > "$1/poster.log" 2>&1
 }
-INCS="snap.inc pb.inc sent.inc fileread.inc get.inc"
+INCS="snap.inc pb.inc poster.inc sent.inc fileread.inc get.inc"
 mkdir -p "$W/real" && for i in $INCS; do cp "$W/$i" "$W/real/"; done
-if run "$W/real"; then tail -n 1 "$W/real/check.log"; tail -n 1 "$W/real/move.log"; tail -n 1 "$W/real/get.log"; tail -n 1 "$W/real/pb.log"; else
-  echo "FAIL"; cat "$W/real/check.log" "$W/real/move.log" "$W/real/get.log" "$W/real/pb.log" 2>/dev/null | head -n 30; exit 1; fi
+if run "$W/real"; then for l in check move get pb poster; do tail -n 1 "$W/real/$l.log"; done; else
+  echo "FAIL"; cat "$W/real/check.log" "$W/real/move.log" "$W/real/get.log" "$W/real/pb.log" "$W/real/poster.log" 2>/dev/null | head -n 30; exit 1; fi
 missed=0; count=0
 mutant() {  # mutant NAME OLD NEW [FILE]: OLD must appear once in FILE (snap.inc)
   local d="$W/m-$1" f="${4:-snap.inc}"
@@ -47,7 +50,7 @@ if t.count(sys.argv[2]) != 1:
 open(sys.argv[1], 'w').write(t.replace(sys.argv[2], sys.argv[3]))
 PY
   if run "$d" > "$d/why.txt" 2>&1; then echo "  mutant $1: NOT caught"; missed=1; fi
-  rm -rf "$d/tree" "$d/mt" "$d/gt" "$d/pt"
+  rm -rf "$d/tree" "$d/mt" "$d/gt" "$d/pt" "$d/qt"
 }
 T=$'\t'; NL=$'\n'
 mutant uuid-off 'if (snap_uuid_at(in + i, n - i)) {' 'if (0 && snap_uuid_at(in + i, n - i)) {'
@@ -58,7 +61,7 @@ mutant hex-17 '#define SNAP_HEX_RUN    16u' '#define SNAP_HEX_RUN    17u'
 mutant printable "c >= 0x20 && c < 0x7f ? (char)c : '?'" '(char)c'
 mutant follow-entry 'vnode_lookup(w->path, VNODE_LOOKUP_NOFOLLOW, &vp, w->context)) != 0) {' 'vnode_lookup(w->path, 0, &vp, w->context)) != 0) {'
 mutant follow-steps 'error = vnode_lookup(w->path, VNODE_LOOKUP_NOFOLLOW, &vp, w->context);' 'error = vnode_lookup(w->path, 0, &vp, w->context);'
-mutant depth-plus-1 'if (folder && w->depth < SNAP_DEPTH) {' 'if (folder && w->depth <= SNAP_DEPTH) {'
+mutant depth-plus-1 'if (w->depth >= snap_depth(w)) {' 'if (w->depth > snap_depth(w)) {'
 mutant root-limit-off 'if (w->entries >= SNAP_ROOT_MOST) {' 'if (0) {'
 mutant all-limit-off 'if (w->all >= SNAP_ALL_MOST) {' 'if (0) {'
 mutant root-limit-stops-all "w->root_full = true;${NL}${T}${T}return 1;" "w->root_full = w->full = true;${NL}${T}${T}return 1;"
@@ -140,10 +143,10 @@ mutant pb-systems-unlisted 'if (!w->full && (error = snap_read_folder(w, snap_sy
 mutant pb-systems-after-full 'if (!w->full && (error = snap_read_folder(w, snap_systems, snap_system_each)) != 0) {' 'if ((error = snap_read_folder(w, snap_systems, snap_system_each)) != 0) {'
 mutant pb-mobile-after-full 'for (unsigned r = 0; r < SNAP_PB_ROOTS && !w->full; r++) {' 'for (unsigned r = 0; r < SNAP_PB_ROOTS; r++) {'
 mutant pb-sys-named 'snprintf(who, sizeof(who), "sys %u", w->systems);' 'snprintf(who, sizeof(who), "%.*s", (int)length, name);'
-mutant pb-root-unfollowed "${T}error = snap_folder_steps(w);${NL}${T}if (error == ENOENT) {${NL}${T}${T}return 0;" "${T}error = 0;${NL}${T}if (error == ENOENT) {${NL}${T}${T}return 0;"
+mutant pb-root-unfollowed "name, snap_pb_roots[r]);${NL}${T}error = snap_folder_steps(w);" "name, snap_pb_roots[r]);${NL}${T}error = 0;"
 mutant pb-uncounted "${T}with[r]++;${NL}${T}snap_root(w, who, snap_pb_roots[r]);" "${T}snap_root(w, who, snap_pb_roots[r]);"
 mutant pb-one-root '#define SNAP_PB_ROOTS   (sizeof(snap_pb_roots) / sizeof(snap_pb_roots[0]))' '#define SNAP_PB_ROOTS   1u'
-mutant pb-full-goes-on 'return w->full ? 1 : 0;' 'return 0;'
+mutant pb-full-goes-on "snap_root(w, who, snap_pb_roots[r]);${NL}${T}return w->full ? 1 : 0;" "snap_root(w, who, snap_pb_roots[r]);${NL}${T}return 0;"
 # kebab 0106: PBASIDE and PBBACK (pb.inc)
 B=pb.inc
 mutant pb-arm-ignored 'if (pb_wrong != NULL) {' 'if (0) {' $B
@@ -164,6 +167,59 @@ mutant pb-put-missing "vnode_put(vp);${NL}${T}${T}if (!folder) {" "if (!folder) 
 mutant pb-apps-looked-at 'snap_read_folder(w, snap_systems, pb_find_each)' 'snap_read_folder(w, snap_apps, pb_find_each)' $B
 mutant pb-found-in-apps 'snprintf(w->found, MAXPATHLEN, "%s/%.*s", snap_systems, (int)length, name);' 'snprintf(w->found, MAXPATHLEN, "%s/%.*s", snap_apps, (int)length, name);' $B
 mutant pb-old-is-new 'static const char pb_old[] = "Library/Caches/com.apple.PaperBoardUI.kebab-old";' 'static const char pb_old[] = "Library/Caches/com.apple.PaperBoardUI.kebab-new";' $B
+# kebab 0107: SNAPLS's PosterBoard data store (snap.inc)
+mutant poster-steps-off 'if (w->steps == NULL || (step = w->steps[w->depth - 1]) == NULL) {' 'if (1) {'
+mutant poster-step-prefix 'return strlen(step) == length && memcmp(step, name, length) == 0;' 'return memcmp(step, name, length) == 0;'
+mutant poster-depth-5 'return w->steps != NULL ? SNAP_POSTER_DEPTH : SNAP_DEPTH;' 'return SNAP_DEPTH;'
+mutant poster-depth-9 '#define SNAP_POSTER_DEPTH 8u' '#define SNAP_POSTER_DEPTH 9u'
+mutant poster-enter-any 'enter = folder && snap_enters(w, name, length);' 'enter = folder;'
+mutant poster-steps-kept "snap_root(w, who, snap_poster_root);${NL}${T}w->steps = NULL;" "snap_root(w, who, snap_poster_root);"
+mutant poster-off-unsaid '" (off the way, not entered)"' '""'
+mutant poster-apps-unlisted 'if (snap_poster_in(w, who, snap_apps, name, length, &w->apps_poster_with)) {' 'if (0) {'
+mutant poster-apps-uncounted "${T}(*with)++;${NL}" ""
+mutant poster-mobile-unlisted 'snap_poster_listed(w, "system");' ';'
+mutant poster-mobile-after-full "/* kebab 0107: PosterBoard's data store in /private/var/mobile */${NL}${T}if (!w->full) {" "/* kebab 0107: PosterBoard's data store in /private/var/mobile */${NL}${T}if (1) {"
+mutant poster-mobile-unfollowed "if ((error = snap_folder_steps(w)) != 0) {${NL}${T}${T}${T}say(\"KEBAB SNAPLS root system %s: not there, error %d\\n\", snap_poster_root" "if ((error = 0) != 0) {${NL}${T}${T}${T}say(\"KEBAB SNAPLS root system %s: not there, error %d\\n\", snap_poster_root"
+mutant poster-root-unfollowed "name, snap_poster_root);${NL}${T}error = snap_folder_steps(w);" "name, snap_poster_root);${NL}${T}error = 0;"
+# kebab 0107: POSTERASIDE and POSTERBACK (poster.inc)
+Q=poster.inc
+mutant poster-prefix-off 'memcmp(text, poster_prefix, sizeof(poster_prefix) - 1) != 0) {' '0) {' $Q
+mutant poster-101 'n > POSTER_NAME_MOST ||' 'n > POSTER_NAME_MOST + 1 ||' $Q
+mutant poster-100 'n > POSTER_NAME_MOST ||' 'n >= POSTER_NAME_MOST ||' $Q
+mutant poster-slash "c == '.' ||${NL}${T}${T}    c == '-')) {" "c == '.' ||${NL}${T}${T}    c == '-' || c == '/')) {" $Q
+mutant poster-underscore "c == '.' ||${NL}${T}${T}    c == '-')) {" "c == '.' ||${NL}${T}${T}    c == '-' || c == '_')) {" $Q
+mutant poster-no-eol "if (n >= length) {${NL}${T}${T}poster_wrong = \"no end of line\";" "if (0) {${NL}${T}${T}poster_wrong = \"no end of line\";" $Q
+mutant poster-past-length "while (n < length && text[n] != '\\n') {" "while (text[n] != '\\n') {" $Q
+mutant poster-wrong-ignored 'if (poster_wrong != NULL) {' 'if (0) {' $Q
+mutant poster-asked-twice "poster_wrong = \"nothing asked\";${NL}${T}poster_name[0] = 0;" "poster_name[0] = 0;" $Q
+mutant poster-asked-at-start 'static const char *poster_wrong = "nothing asked";' 'static const char *poster_wrong;' $Q
+mutant poster-two 'if (w->full || w->matches != 1) {' 'if (w->full || w->matches < 1) {' $Q
+mutant poster-full-ignored 'if (w->full || w->matches != 1) {' 'if (w->matches != 1) {' $Q
+mutant poster-apps-unlimited 'if (++w->apps > SNAP_CONTAINERS_MOST) {' 'if (++w->apps > SNAP_CONTAINERS_MOST * 2) {' $Q
+mutant poster-entries-unlimited 'if (++w->entries > POSTER_ENTRIES_MOST) {' 'if (++w->entries > POSTER_ENTRIES_MOST * 2) {' $Q
+mutant poster-find-steps-off 'if (step != NULL && (strlen(step) != length || memcmp(step, name, length) != 0)) {' 'if (0) {' $Q
+mutant poster-find-step-prefix 'if (step != NULL && (strlen(step) != length || memcmp(step, name, length) != 0)) {' 'if (step != NULL && memcmp(step, name, length) != 0) {' $Q
+mutant poster-find-follows 'if (vnode_lookup(w->path, VNODE_LOOKUP_NOFOLLOW, &vp, w->context) != 0) {' 'if (vnode_lookup(w->path, 0, &vp, w->context) != 0) {' $Q
+mutant poster-file-follows "if (vnode_lookup(w->path, VNODE_LOOKUP_NOFOLLOW, &vp, w->context) == 0) {${NL}${T}${T}${T}bool file" "if (vnode_lookup(w->path, 0, &vp, w->context) == 0) {${NL}${T}${T}${T}bool file" $Q
+mutant poster-not-regular 'if (file && ++w->matches == 1) {' 'if (++w->matches == 1) {' $Q
+mutant poster-depth-short 'if (folder && w->depth < SNAP_POSTER_DEPTH - 1) {' 'if (folder && w->depth < SNAP_POSTER_DEPTH - 2) {' $Q
+mutant poster-depth-long 'if (folder && w->depth < SNAP_POSTER_DEPTH - 1) {' 'if (folder && w->depth < SNAP_POSTER_DEPTH) {' $Q
+mutant poster-store-unfollowed "if (snap_folder_steps(w) != 0) {${NL}${T}${T}return;" "if (0) {${NL}${T}${T}return;" $Q
+mutant poster-mobile-skipped "snap_poster_root);${NL}${T}${T}poster_store(w);" "snap_poster_root);" $Q
+mutant poster-move-mobile-after-full "if (!w->full) {${NL}${T}${T}snprintf(w->path, MAXPATHLEN, \"%s/%s\", snap_mobile, snap_poster_root);" "if (1) {${NL}${T}${T}snprintf(w->path, MAXPATHLEN, \"%s/%s\", snap_mobile, snap_poster_root);" $Q
+mutant poster-too-long-off 'if (at + 1 + length + 1 + strlen(poster_old) >= MAXPATHLEN) {' 'if (0) {' $Q
+mutant poster-too-long-name 'if (at + 1 + length + 1 + strlen(poster_old) >= MAXPATHLEN) {' 'if (at + 1 + length + 1 + strlen(w->under) >= MAXPATHLEN) {' $Q
+mutant poster-back-under 'w->under = poster_back ? poster_old : poster_name;' 'w->under = poster_name;' $Q
+mutant poster-aside-reversed '(void)poster_rename(verb, w, "it", poster_name, poster_old);' '(void)poster_rename(verb, w, "it", poster_old, poster_name);' $Q
+mutant poster-back-goes-on "say(\"KEBAB POSTERBACK %s: nothing changed\\n\", poster_name);${NL}${T}${T}${T}goto end;" "say(\"KEBAB POSTERBACK %s: nothing changed\\n\", poster_name);" $Q
+mutant poster-back-new-kept 'if (poster_rename(verb, w, "the one taken since", poster_name, poster_new) != 0) {' 'if (0) {' $Q
+mutant poster-back-link-moved "if (!file) {${NL}${T}${T}${T}say(\"KEBAB POSTERBACK" "if (!file && 0) {${NL}${T}${T}${T}say(\"KEBAB POSTERBACK" $Q
+mutant poster-back-lookup-follows 'if ((error = vnode_lookup(w->path, VNODE_LOOKUP_NOFOLLOW, &vp, w->context)) == 0) {' 'if ((error = vnode_lookup(w->path, 0, &vp, w->context)) == 0) {' $Q
+mutant poster-back-put-missing "vnode_put(vp);${NL}${T}${T}if (!file) {" "if (!file) {" $Q
+mutant poster-find-put-missing "vnode_put(vp);${NL}${T}if (folder && w->depth" "if (folder && w->depth" $Q
+mutant poster-path-kept "${T}w->path[at] = 0;${NL}${T}return w->full ? 1 : 0;" "${T}return w->full ? 1 : 0;" $Q
+mutant poster-found-not-freed 'kfree_data(w->found, MAXPATHLEN);' ';' $Q
+mutant poster-old-is-new 'static const char poster_old_end[] = ".kebab-old";' 'static const char poster_old_end[] = ".kebab-new";' $Q
 [ "$missed" = 0 ] || { echo "FAIL: a mutant was missed"; exit 1; }
 echo "snap list host: $count mutants, each caught"
 python3 -I "$HERE/check.py" --wiring "$TREE" || exit 1

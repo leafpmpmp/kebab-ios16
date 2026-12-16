@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""kebab 0103 to 0106 host test checks.
+"""kebab 0103 to 0107 host test checks.
 
 check.py OUT.txt EXPECT.json   the listing against what make-tree.py says it must be
 check.py --wiring TREE         SNAPLS's wiring (0103), SNAPASIDE's and SNAPBACK's (0104), SNAPGET's (0105) and
-                               PBASIDE's and PBBACK's (0106) in the
+                               PBASIDE's and PBBACK's (0106) and POSTERASIDE's and POSTERBACK's (0107) in the
                                patched kebab_usb.c, kebab_log_pull.c and vfs_syscalls.c, then mutants of each
 """
 import json
@@ -348,11 +348,112 @@ PULL_MUTANTS_0106 = [
 ]
 
 
+# kebab 0107: POSTERASIDE and POSTERBACK carry a file name, armed where they are seen
+POSTER_SENT = ['POSTERASIDE RuntimeSnapshot-home\n', 'POSTERBACK RuntimeSnapshot-home\n',
+               'POSTERASIDE RuntimeSnapshot-lock\n', 'POSTERBACK RuntimeSnapshot-lock\n']
+POSTER_START, POSTER_END = '/* ---- kebab 0107: the poster', '/* ---- end of kebab 0107 ---- */'
+
+
+def poster_loop(word, back):
+    w = 'sizeof("%s ") - 1' % word
+    return ('\t\tfor (uint32_t i = 0; i + %s <= received; i++) {\n'
+            '\t\t\tif (!memcmp(buf + i, "%s ", %s)) {\n'
+            '\t\t\t\tkebab_poster_move_arm(%s, buf + i + %s,\n'
+            '\t\t\t\t    received - i - (uint32_t)(%s));\n'
+            '\t\t\t\treturn UD_POSTER_MOVE;\n'
+            '\t\t\t}\n'
+            '\t\t}\n') % (w, word, w, 'true' if back else 'false', w, w)
+
+
+def wiring_0107(usb, pull, vfs):
+    errors = []
+    defines = re.findall(r'#define (UD_\w+) (\d+)u', usb)
+    numbers = {}
+    for name, value in defines:
+        numbers.setdefault(value, []).append(name)
+    if ('UD_POSTER_MOVE', '138') not in defines or numbers.get('138') != ['UD_POSTER_MOVE']:
+        errors.append('UD_POSTER_MOVE is not 138 alone')
+    for word, back in (('POSTERASIDE', False), ('POSTERBACK', True)):
+        if usb.count(poster_loop(word, back)) != 1:
+            errors.append('the %s loop is not there once, as written' % word)
+    if usb.count('return UD_POSTER_MOVE;') != 2 or usb.count('kebab_poster_move_arm(') != 3:
+        errors.append('UD_POSTER_MOVE returned or armed elsewhere')
+    commands = re.findall(r'ud_command_seen\(buf, received, "([^"]*)"', usb) + re.findall(r'memcmp\(buf \+ i, "([^"]*)"', usb)
+    commands = [c.replace('\\n', '\n') for c in commands]
+    for ours in ('POSTERASIDE ', 'POSTERBACK '):
+        if commands.count(ours) != 1:
+            errors.append('%r not once' % ours)
+    for c in commands:
+        if c in ('POSTERASIDE ', 'POSTERBACK '):
+            continue
+        if any(c in x for x in POSTER_SENT) or any(x in c for x in ('POSTERASIDE ', 'POSTERBACK ')):
+            errors.append('%r and a line run 180 may send overlap' % c)
+    here, getting = usb.find('\n\t\t/* kebab 0107: POSTERASIDE'), usb.find('memcmp(buf + i, "SNAPGET ", ')
+    if here < 0 or getting < 0 or here < getting:
+        errors.append('the POSTERASIDE loops are not after the SNAPGET loop, among the argument commands')
+    if usb.count('command == UD_POSTER_MOVE') != 1 or not re.search(
+            r'\} else if \(command == UD_POSTER_MOVE\) \{[^\n]*\n\t\tkebab_poster_move\(\);\n\t\tkebab_usb_log_flush\(\);\n\t\} else if',
+            usb):
+        errors.append('the dispatch is not kebab_poster_move() and a flush')
+    for decl in ('extern void kebab_poster_move_arm(bool back, const char *text, uint32_t length);',
+                 'extern void kebab_poster_move(void);'):
+        if usb.count(decl) != 1:
+            errors.append('no %s' % decl)
+    for head in ('void\nkebab_poster_move_arm(bool back, const char *text, uint32_t length)\n{',
+                 'void\nkebab_poster_move(void)\n{'):
+        if pull.count('\n' + head) != 1 or pull.count('\n' + head.split('\n')[1] + '\n') != 1:
+            errors.append('%s is not defined once, not static' % head.split('(')[0].split('\n')[1])
+    if pull.count(POSTER_START) != 1 or pull.count(POSTER_END) != 1 or not (
+            pull.index(PB_END) < pull.index(POSTER_START) < pull.index(POSTER_END) < pull.index('/* ---- what is sent')):
+        errors.append('the 0107 section is not one, after 0106 and before what is sent')
+    else:
+        section = pull[pull.index(POSTER_START):pull.index(POSTER_END)]
+        for w in WRITES:
+            if w in section and w != 'snap_rename_in(':
+                errors.append('the 0107 section has %s' % w)
+        if section.count('snap_rename_in(') != 1 or section.count('poster_rename(') != 4:
+            errors.append('the 0107 section renames other than through poster_rename(), three times')
+        lookups = section.split('vnode_lookup(')[1:]
+        if len(lookups) != 3 or not all(x.startswith('w->path, VNODE_LOOKUP_NOFOLLOW,') for x in lookups):
+            errors.append('a lookup in the 0107 section that may follow')
+        if 'VNOP_OPEN' in section or 'file_read(' in section or 'vn_rdwr' in section:
+            errors.append('the 0107 section opens or reads a file')
+    return errors
+
+
+USB_MUTANTS_0107 = [
+    ('0107 number shared', '#define UD_POSTER_MOVE 138u', '#define UD_POSTER_MOVE 137u'),
+    ('0107 aside armed as back', 'kebab_poster_move_arm(false, buf', 'kebab_poster_move_arm(true, buf'),
+    ('0107 back armed as aside', 'kebab_poster_move_arm(true, buf', 'kebab_poster_move_arm(false, buf'),
+    ('0107 returns a bundle move', '\t\t\t\treturn UD_POSTER_MOVE;\n\t\t\t}\n\t\t}\n\t\t/* kebab 0049',
+     '\t\t\t\treturn UD_SNAP_MOVE;\n\t\t\t}\n\t\t}\n\t\t/* kebab 0049'),
+    ('0107 the argument shifted', 'buf + i + sizeof("POSTERBACK ") - 1,', 'buf + i + sizeof("POSTERBACK "),'),
+    ('0107 no space', 'memcmp(buf + i, "POSTERASIDE ", sizeof("POSTERASIDE ") - 1)', 'memcmp(buf + i, "POSTERASIDE", sizeof("POSTERASIDE") - 1)'),
+    ('0107 no flush', '\t\tkebab_poster_move();\n\t\tkebab_usb_log_flush();\n', '\t\tkebab_poster_move();\n'),
+    ('0107 wrong call', '\t\tkebab_poster_move();\n\t\tkebab_usb_log_flush();\n', '\t\tkebab_pb_move();\n\t\tkebab_usb_log_flush();\n'),
+    ('0107 a command inside the line', '"PBBACK\\n", sizeof("PBBACK\\n")', '"-home\\n", sizeof("-home\\n")'),
+    ('0107 no extern', 'extern void kebab_poster_move(void);', 'extern void kebab_poster_moves(void);'),
+]
+PULL_MUTANTS_0107 = [
+    ('0107 static move', '\nvoid\nkebab_poster_move(void)\n{', '\nstatic void\nkebab_poster_move(void)\n{'),
+    ('0107 a removal', '\tw->context = vfs_context_current();\n\tsnprintf(poster_old,',
+     '\tw->context = vfs_context_current();\n\t(void)VNOP_REMOVE;\n\tsnprintf(poster_old,'),
+    ('0107 a following lookup', 'if ((error = vnode_lookup(w->path, VNODE_LOOKUP_NOFOLLOW, &vp, w->context)) == 0) {\n\t\tbool file',
+     'if ((error = vnode_lookup(w->path, 0, &vp, w->context)) == 0) {\n\t\tbool file'),
+    ('0107 another rename', '\tw->context = vfs_context_current();\n\tsnprintf(poster_old,',
+     '\tw->context = vfs_context_current();\n\t(void)kebab_snap_rename(w->context, w->path, w->path);\n\tsnprintf(poster_old,'),
+    ('0107 a read', '\tw->context = vfs_context_current();\n\tsnprintf(poster_old,',
+     '\tw->context = vfs_context_current();\n\t(void)VNOP_OPEN;\n\tsnprintf(poster_old,'),
+    ('0107 after what is sent', POSTER_END, '/* ---- end of kebab 0107 -- */'),
+]
+
+
 def wiring_all(tree):
     usb = open(tree + '/bsd/dev/kebab_usb.c').read()
     pull = open(tree + '/bsd/dev/kebab_log_pull.c').read()
     vfs = open(tree + '/bsd/vfs/vfs_syscalls.c').read()
-    errors = wiring(usb, pull) + wiring_0104(usb, pull, vfs) + wiring_0105(usb, pull, vfs) + wiring_0106(usb, pull, vfs)
+    errors = (wiring(usb, pull) + wiring_0104(usb, pull, vfs) + wiring_0105(usb, pull, vfs) + wiring_0106(usb, pull, vfs) +
+              wiring_0107(usb, pull, vfs))
     if errors:
         print('wiring FAIL: ' + '; '.join(errors))
         return 1
@@ -360,7 +461,8 @@ def wiring_all(tree):
     groups = [(USB_MUTANTS, 'usb', wiring), (PULL_MUTANTS, 'pull', wiring), (USB_MUTANTS_0104, 'usb', wiring_0104),
               (PULL_MUTANTS_0104, 'pull', wiring_0104), (VFS_MUTANTS_0104, 'vfs', wiring_0104),
               (USB_MUTANTS_0105, 'usb', wiring_0105), (PULL_MUTANTS_0105, 'pull', wiring_0105),
-              (USB_MUTANTS_0106, 'usb', wiring_0106), (PULL_MUTANTS_0106, 'pull', wiring_0106)]
+              (USB_MUTANTS_0106, 'usb', wiring_0106), (PULL_MUTANTS_0106, 'pull', wiring_0106),
+              (USB_MUTANTS_0107, 'usb', wiring_0107), (PULL_MUTANTS_0107, 'pull', wiring_0107)]
     count = 0
     for mutants, where, check in groups:
         for name, old, new in mutants:

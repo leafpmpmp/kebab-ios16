@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kebab 0103 and 0106: tools/kebab-snapls.py on made-up console logs.   usage: tool-test.py KEBAB_SNAPLS_PY"""
+"""kebab 0103, 0106 and 0107: tools/kebab-snapls.py on made-up console logs.   usage: tool-test.py KEBAB_SNAPLS_PY"""
 import os
 import subprocess
 import sys
@@ -37,6 +37,10 @@ SECOND = [FIRST[0],
           (APP, 'Snapshots/a/UUID@3x.ktx', 2000, 1765795000, 1765799999),      # rewritten in place
           (APP, 'Snapshots/a/downscaled/UUID@3x.ktx', 700, 1765799000, 1765799001)]   # replaced
 NOTE = 'KEBAB SNAPLS root system Library/Caches/Snapshots: not there, error 2'
+STORE = 'app 3 Library/Application Support/PRBPosterExtensionDataStore'     # kebab 0107: a name with a space
+STORE_FILES = [(STORE, '61/Extensions/com.apple.PhotosUIPrivate.PhotosPosterProvider/configurations/UUID/versions/3/'
+                       'RuntimeSnapshot-home', 812345, 1765020000, 1765020001)]
+STORE_NOTE = 'KEBAB SNAPLS root app 4 Library/Application Support/PRBPosterExtensionDataStore: not a folder found without following, error 20'
 PB_FILES = [(PB, 'PosterViewController-0xHEX/MappedImageCache/Variant-home/CachedSnapshot-UltraLightTintedBlur_tinted_'
                  '2010:0:0:0.0:80:0.0:0.0.cpbitmap', 96884, 1765030000, 1765030001),
             (PB, 'PosterViewController-0xHEX/MappedImageCache/Variant-home/CachedSnapshot-MediumGrayTintedBlur_tinted_'
@@ -101,6 +105,17 @@ cases = [
         'MappedImageCache/Variant-home/CachedSnapshot-MediumGrayTintedBlur_tinted_2020:0:0:0.0:10:0.5:0.6.cpbitmap',
         'totals: 5 files in 3 roots; 2 made before the reference, 3 after, 0 unknown; 2 of them made in this boot'],
      ['NO SUMMARY', 'note: root sys 3']),
+    ('PosterBoard\'s store, a name with a space', run(listing(FIRST + STORE_FILES, [STORE_NOTE]), '--at', '1765700000'), 0, [
+        STORE + ': 2 entries, 1 files, 0 bytes, files made 1 to 2',
+        '  before 2025-12-06 11:20:00  size   812345  modified 2025-12-06 11:20:01  61/Extensions/'
+        'com.apple.PhotosUIPrivate.PhotosPosterProvider/configurations/UUID/versions/3/RuntimeSnapshot-home',
+        'note: root app 4 Library/Application Support/PRBPosterExtensionDataStore: not a folder found without following, error 20',
+        'totals: 4 files in 3 roots; 2 made before the reference, 2 after, 0 unknown'],
+     ['NO SUMMARY', 'note: root app 3']),
+    ('PosterBoard\'s store in the diff', run(listing(FIRST) + listing(FIRST + STORE_FILES), '--diff'), 0, [
+        'diff with listing 1: 0 files gone, 1 new or changed',
+        '  + ' + STORE + ' 61/Extensions/com.apple.PhotosUIPrivate.PhotosPosterProvider/configurations/UUID/versions/3/'
+        'RuntimeSnapshot-home  size 812345  made 2025-12-06 11:20:00'], []),
 ]
 failed = 0
 for name, (code, out), want_code, wants, unwanted in cases:
