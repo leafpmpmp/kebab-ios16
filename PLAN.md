@@ -7408,6 +7408,11 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - The plug-in build's own file (`work/build/metal-kebab28/NativeAdrenoMetal.clients`) still lists backboardd only. A new plug-in build's file will too, unless the source changes. Don't pass it to `kebab-gpu-overlay.py` as it is.
     - Check each new overlay record's clients entry against generation 30's (23 B, the two names).
   - **Images:** run 182's B image, `p139g30l6d1c2b`, is the one with SpringBoard listed. The way-back base is still `p133g24l6d1c2b` (generation 24, not listed). On the base, SpringBoard has no device, and the lock snapshot is retaken at its size of 2,764,200 B.
+- **New base image: `p139g30l6d1c2b`** (owner: "Yes, make it base", 2026-12-16). This is the image the phone returns to between runs, and each run's way back.
+  - It is kernel 139 with overlay generation 30 (SpringBoard listed), owner module 28 and the `l6d1c2b` arguments; `615ce6bd…`, 74,199,040 B.
+  - It has booted cleanly six times: 181b, 182b0–b3, and now `p182d`. On `p182d`, generation 30 mounted, `GPUBOOT` passed 21 steps, and SpringBoard opened its device (`device-ready` 1.8 s after `try-cache`). No deaths, refusals or panics. The phone is left on it.
+  - **The older fallback** is `p133g24l6d1c2b` (kernel 133, generation 24, SpringBoard not listed; purple in the app switcher). Generation 24 stays on Preboot for it.
+  - A run's "back on the base image" step now means `p139g30l6d1c2b`. Plans written before this entry say `p133g24l6d1c2b`.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
