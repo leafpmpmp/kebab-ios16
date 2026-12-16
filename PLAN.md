@@ -7356,6 +7356,26 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - Both images and both generations have run before. Nothing is written but boot_b, as in every run.
     - A fault in the console change could lose a log. Its host test comes first, and boot A0 shows it working before anything is timed.
     - `FBCOLOR?` once a second costs about 11 % of one CPU core while it polls (113 ms a read). The cost is the same in both arms.
+- **Built the run 182 timing tools** (owner: "Yes, build them", 2026-12-16). No kernel, overlay or image change.
+  - **`tools/kebab-console.py --times FILE`:** after each write to the log, one line "WALL MONO SIZE". The writing moved into a small `Capture` class; the log's bytes are unchanged.
+  - **`tools/kebab-boot-times.py`:**
+    - For one boot, with zero at the arrival of `GPUBOOT: end`, it gives:
+      - backboardd's, SpringBoard's and PosterBoard's starts, named by that boot's `PROC?`;
+      - the `ACCEL?` kernel times moved to the zero;
+      - each `FBCOLOR?` poll, paired in order with its "sent" note;
+      - "lock screen up": the first poll with a non-zero swap, the panel on, and under 10 % pure black, together with the poll before it;
+      - the counts of deaths, `deny(1)` lines and panics.
+    - `--up` exits 0 once the lock screen is up, for the polling loop.
+    - Several `ARM:LOG` arguments add a summary per arm: each value, lowest, highest and mean. `--json` gives the same as data.
+    - The side file defaults to the log's name with `.times`.
+  - **Host test** (`tools/host-tests/boot-times/test.py`): 30 checks, all passing.
+    - The console's writer on temporary files, appending to an existing log.
+    - Made-up boots written as the console writes them: lines held for a later chunk, replies arriving after the next poll was sent, and a panel-off poll.
+    - A log without times, `--up` before and after, and the summary across arms.
+    - Run 181b's real log when it is present (it is not committed): kernel times +18.06 s (backboardd's first AGX open), +18.89 s and +20.98 s (SpringBoard's `try-cache` and `device-ready`).
+    - Seven broken copies of the tools (the black limit, the poll pairing, the arrival lookup, the zero, the panel-off rule, the first start, the console's size) each fail it.
+  - **On the real port:** the phone idle on the base image, with a new console (`p181d.log`, nothing sent). 66 entries over 14 s, entries 0.2 s apart while lines flow, and the last size equals the log's.
+  - **Next: run 182**, as planned above. It is asked separately.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
