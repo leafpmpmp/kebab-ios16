@@ -7303,6 +7303,59 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
   - **What it leads to** (the plan's first case): the diagnosis holds and the change fixes it. Next, decide whether SpringBoard stays listed, given what it costs.
     - Known costs: 66,144 KiB of GPU memory held for the whole boot, and 2.1 s from `try-cache` to `device-ready` during SpringBoard's start.
     - Not measured: whether that start delays the lock screen or the unlock.
+- **Plan: keep SpringBoard listed, and time what it costs at startup (run 182)** (owner: "Yes, plan it", 2026-12-16). Nothing built.
+  - **Read first** (the logs of runs 178–181; no phone step):
+    - **The console log has no times during startup.** It carries host times only on its own notes (the port opening and each command sent), to the second. Between the port opening and the first command, about 85 s, there is no time at all. So runs 180b and 181b cannot be compared now. The speed list already names the fix: host time stamps on the console log.
+    - **Kernel times the log does carry:**
+      - `GPUBOOT: end`: started at 42.8–42.9 s, chain 0.33–0.73 s (five boots).
+      - backboardd's first AGX open (`ACCEL:` type 0x1): 61.3–61.9 s.
+      - In 181b only, SpringBoard's `try-cache` at 62.1 s and `device-ready` at 64.2 s.
+      - The `FB PERF` lines start only when frames flow after the unlock, so they don't help at startup.
+    - **`FBCOLOR?` can mark the lock screen.** It reads the panel's own pixels (1080 × 2400, every second pixel of every second row, in 113 ms). It gives the last copied swap (0 before backboardd presents) and the counts of pure white and pure black pixels.
+    - **Process starts:** each is a `KEBAB EXEC HEADER: pid=N` line. Only `PROC?` names the pids. 181b's names SpringBoard 27, backboardd 57 and PosterBoard 232; the older logs have no listing, so each boot needs its own.
+  - **The change: tools only.** No kernel, overlay or image build.
+    1. **`tools/kebab-console.py --times FILE`:**
+       - After each write to the log (a chunk from the port, or one of its notes), it appends one line to FILE: wall-clock seconds, monotonic seconds, and the log's size.
+       - The log's bytes stay untouched, so every existing reader works as before.
+       - Chunks come at least every 0.2 s (the port's read timeout), so a line's arrival is known to about 0.2 s.
+    2. **`tools/kebab-boot-times.py LOG --times FILE`**, for one boot, with zero at the arrival of `GPUBOOT: end`:
+       - backboardd's, SpringBoard's and PosterBoard's starts, named through that boot's `PROC?`.
+       - Each `FBCOLOR?` poll: when it was sent, the swap and the pure-black share.
+       - **Lock screen up:** the first poll with a non-zero swap and under 10 % pure black.
+       - The kernel times from `ACCEL?`, moved to the same zero as kernel ms − (start_ms + chain_ms).
+       - A summary across boots: each value, then per arm the lowest, highest and mean.
+    3. **Host tests:**
+       - The console's writer, on temporary files.
+       - The reader on run 181b's log, with a made-up times file and without one (kernel times only).
+  - **Run 182** (asked separately). The phone stays locked, so nobody needs to unlock it. Someone should still be near it: the working rule is to watch the phone while it runs.
+    - **The arms:**
+      - **A:** run 180's `p139g29l6d1c2b`, generation 29, SpringBoard not listed.
+      - **B:** run 181's `p139g30l6d1c2b`, generation 30.
+      - Same kernel 139, plug-in, owner module and arguments; only the client list differs. Both images are built and have run, and both generations are on Preboot.
+    - **The boots:** each arm is flashed once, then booted 4 times (`FASTBOOT` and `fastboot reboot`, no flash in between).
+      - Boot 0 is a warm-up: it may retake the lock snapshot for its own reader. Its lock screen also gets a camera frame, to check the "lock screen up" rule against the phone.
+      - Boots 1–3 are timed.
+      - Each boot gets a new console log with `--times` (`p182a0` … `p182b3`).
+    - **In each boot:**
+      - From 15 s after `GPUBOOT: end`, `FBCOLOR?` once a second until the lock screen is up, then two more.
+      - Then `PROC?` and `ACCEL?`.
+      - Then the counts of process deaths, `deny(1)` lines and panics.
+    - **After boot 3 of each arm:** `SNAPLS`, to check the timed boots did not retake the lock snapshot (its date must be the warm-up's or earlier), and a camera frame.
+    - **Back on `p133g24l6d1c2b`.** About 10 boots in all, 2–3 minutes each.
+  - **What each answer leads to:**
+    - **The lock screen is up no later in B** (the arms' ranges overlap, or the means are within 0.5 s): SpringBoard stays listed. Generation 30's client list carries into every later overlay, and images are built on generation 30 from now on.
+    - **B is later by about the device's open** (around 2 s, ranges apart): the open is on SpringBoard's launch path. Your call: accept it, or first research what the 2.1 s from `try-cache` to `device-ready` are spent on. Candidates are the shader-cache scan, as hj-0008 found in backboardd, and Turnip's setup.
+    - **B is much later, or a timed boot retakes a snapshot:** read the logs before deciding.
+    - **A death, a refusal or a panic:** back to the base image; the console log names it.
+  - **Costs already known from run 181:**
+    - 66,144 KiB of GPU memory held by SpringBoard for the whole boot, and a second GPU address space.
+    - SpringBoard drew nothing on the GPU, so no frame cost is expected.
+    - `CAEnableIOSurfaceCompression` is set to false in SpringBoard's preferences; the setting persists.
+    - Not measured by this plan: the unlock.
+  - **Risks** (low):
+    - Both images and both generations have run before. Nothing is written but boot_b, as in every run.
+    - A fault in the console change could lose a log. Its host test comes first, and boot A0 shows it working before anything is timed.
+    - `FBCOLOR?` once a second costs about 11 % of one CPU core while it polls (113 ms a read). The cost is the same in both arms.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
