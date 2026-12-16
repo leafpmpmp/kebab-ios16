@@ -6988,6 +6988,34 @@ The review covered 0049–0064 (the kernel's GPU driver as it stands after stage
     - The magenta is in the blurred picture under the tint: grey 248 at 80 % over pure magenta (`f9c6f9`), grey 128 at 60 % (`b34db3`).
     - The blur is rendered outside backboardd, in a process with no GPU device here (backboardd never draws one).
   - **Next, to be asked:** read on the Mac (read-only) `PBUICachedSnapshotEffectProvider` and the renderer it uses for these blurs (`PBUICALocalRenderer`'s `CIContext` and `CARenderer`, or `PBUICARemoteRenderer`), and what each does with no Metal device. Then a plan.
+- **Research: where PaperBoardUI's purple blurs come from** (owner: "Yes, read it", 2026-12-16; read-only: PaperBoardUI, FrontBoard, FrontBoardServices, PosterBoardServices, PosterBoard and UIKitCore in `work/dsc-20H392`, and PosterBoard.app on the 20H392 system image already mounted read-only).
+  - **Who makes them:** SpringBoard's `PBUIPosterVariantViewController`, one per poster variant (home, lock). `initWithScene:cache:` gives it a `PBUICachedSnapshotEffectProvider`, whose cache is the `PosterViewController-%p-…` folder. The address changes with each launch, so every boot starts an empty cache.
+  - **The blur is drawn on the CPU:**
+    - `compositeImage:effectConfiguration:` takes `PBUIMaterialCompositor` only when the configuration has a material recipe (`requiresMaterialKitRendering`, field 0x58). That compositor sends a MaterialKit request to `PBUICARemoteRenderer`.
+    - With a recipe, the cache key is `<style>_<Unspecified|Dark|Light>`. These files' keys have the other form, `<style>_tinted_<backdrop numbers>`, so they come from `PBUIBackdropCompositor`.
+    - That is UIKit's `-[UIImage _applyBackdropViewSettings:includeTints:includeBlur:allowImageResizing:]` with UIKit's backdrop styles 2010, 2020 and 2030, drawn in `UIGraphicsBeginImageContextWithOptions` bitmap contexts. No GPU and no remote renderer are involved.
+    - So a flat result needs a flat source. The blur keeps a flat picture flat, and the tint then gives exactly the colours seen (`f9c6f9`, `b34db3`). The source picture is opaque magenta (255, 0, 255) everywhere.
+  - **The source is the poster's snapshot:**
+    - `-[PBUIPosterVariantViewController snapshot]` returns its snapshot source's image: a file `RuntimeSnapshot-<variant>` in the ATX format (`com.apple.atx`), next to `RuntimeSnapshotMetadata-<variant>`.
+    - Both are in the poster's instance folder (`scene.pr_posterPath.instanceURL`): PosterBoard's data store, `PRBPosterExtensionDataStore/…/configurations/<id>/versions/<n>/`. Which container holds that store on the Data volume is not yet read.
+    - **It is taken again only when needed:**
+      - a flag (`needsSnapshot`, `setNeedsNewSnapshot`, `evaluateSnapshotPreconditions`);
+      - a version kept in an xattr on the file (`snapshotVersionForURL:`, `setSnapshotVersionForURL:`);
+      - the file is excluded from backup.
+      - So one snapshot can serve many boots, while the blurs are made again in each boot.
+    - **How it is taken:**
+      1. `[scene createSnapshot]` goes through FrontBoard's `FBSceneSnapshot`, then FrontBoardServices' `_FBSSnapshot`, to `CARenderServerCreateSnapshots`. backboardd's render server draws the poster scene's layers into an IOSurface, on our GPU path.
+      2. SpringBoard reads that IOSurface's bytes on the CPU (`pbui_imageWithIOSurface:scale:orientation:`, after `lockWithOptions:seed:`).
+    - Legacy posters take another path: the wallpaper image file, treated by `PBUICARemoteRenderer`. This poster is a scene, so not that path.
+  - **What this means:** the magenta is in the poster's snapshot, which backboardd drew. Two possibilities:
+    1. **An old snapshot,** taken before hj-0023 (run 167), when new render targets started magenta. A snapshot target that nothing drew over would be flat magenta, exactly. It has been reused since, so every boot's blurs come out purple. This is the plan's first question, asked of the file one step up.
+    2. **A snapshot taken again that still comes back magenta:** a path hj-0023 does not cover, for example the IOSurface's CPU view not getting what the GPU drew.
+    - The snapshot's date decides between them, as the blurs' dates did; its bytes would settle it.
+  - **Next, to be asked:** a plan for the poster's snapshot.
+    - First, find which container holds `PRBPosterExtensionDataStore` (read on the Mac).
+    - Then a read-only listing of it, so the `RuntimeSnapshot` files are dated. It is deeper than 5 levels, so `SNAPLS`'s walker needs a deeper limit for this root.
+    - Possibly reading the home snapshot with a `SNAPGET`-like command, if the ATX format turns out to be 0105's KTX with LZFSE-compressed ASTC.
+    - If it is old: set it aside, as run 176 did for the launch images, so PaperBoardUI takes a new one under today's GPU.
 - **Next, to be asked (speed):**
   - **The three thirds of the 2D work (run 149):**
     - GMEM (run 150): every pass clear left the 2D engine, but GMEM's loads, stores and replays cost as much; no gain. Parked.
